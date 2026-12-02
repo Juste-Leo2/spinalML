@@ -243,6 +243,20 @@ Contributions are welcome! Whether you are adding support for a new FPGA board t
 - **[SpinalHDL](https://github.com/SpinalHDL/SpinalHDL)**: For providing an unmatched, expressive hardware description language that makes digital design concise, modular, and robust.
 - **The [Yosys](https://github.com/YosysHQ/yosys) & Open-Source FPGA Community**: For building phenomenal open-source synthesis, PnR, and bitstream tools (`yosys`, `nextpnr`, `openFPGALoader`).
 
+<table>
+  <tr>
+    <td align="center" width="180">
+      <a href="https://www.pcbway.com/">
+        <img src="docs/pcbway.jpg" alt="PCBWay Logo" width="140" />
+      </a>
+    </td>
+    <td>
+      Supported by <a href="https://www.pcbway.com/">PCBWay</a> for upcoming custom FPGA hardware prototypes.
+    </td>
+  </tr>
+</table>
+
+
 ### Generative AI & Development Transparency
 
 SpinalML is an individual student project. Designing a full-stack hardware ML acceleration library from scratch—spanning Scala/SpinalHDL RTL primitives, custom DMA streaming engines, automated CLI build pipelines, verification testbenches, and physical board deployment—would have been practically impossible for a single student to accomplish without the leverage of modern Generative AI.
