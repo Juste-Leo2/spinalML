@@ -35,6 +35,15 @@ NEW_REPLACEMENT = """            else:
                     attr_vals.append(AttrVal(f'IRBY_IREG{pair_idx}{r}L_{pair_idx * 4 + r_offset}', "ENABLE"))
                     attr_vals.append(AttrVal(f'IRNS_IREG{pair_idx}{r}L_{pair_idx * 4 + r_offset}', "ENABLE"))"""
 
+UPSTREAM_FIXED = """            else:
+                attr_off = 0 if r == 'A' else 2
+                if is_even:
+                    attr_vals.append(AttrVal(f'IRBY_IREG{pair_idx}{r}H_{pair_idx * 4 + attr_off + 1}', "ENABLE"))
+                    attr_vals.append(AttrVal(f'IRNS_IREG{pair_idx}{r}H_{pair_idx * 4 + attr_off + 1}', "ENABLE"))
+                else:
+                    attr_vals.append(AttrVal(f'IRBY_IREG{pair_idx}{r}L_{pair_idx * 4 + attr_off}', "ENABLE"))
+                    attr_vals.append(AttrVal(f'IRNS_IREG{pair_idx}{r}L_{pair_idx * 4 + attr_off}', "ENABLE"))"""
+
 
 def find_apycula_files() -> List[Path]:
     """Locates every bundled apycula/gowin_pack.py (any vendored python version)."""
@@ -69,7 +78,7 @@ def ensure_apycula_patched(dry_run: bool = False, debug: bool = False,
         except Exception as e:
             statuses.append(f"{apycula_file}: unreadable ({e})")
             continue
-        if NEW_REPLACEMENT in content:
+        if NEW_REPLACEMENT in content or UPSTREAM_FIXED in content:
             statuses.append(f"{apycula_file}: already-patched")
             continue
         if OLD_TARGET not in content:

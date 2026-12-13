@@ -102,15 +102,17 @@ def load_board_config(board_name_or_path: str) -> Dict[str, Any]:
     raw_ddr = raw_memory.get("ddr", {})
     raw_onchip_addr = raw_memory.get("onchip_addr", {})
 
-    default_cst_rel = raw_build.get("default_cst")
-    default_cst_path = None
-    if default_cst_rel:
-        if (project_root / default_cst_rel).exists():
-            default_cst_path = (project_root / default_cst_rel).resolve()
-        elif (BUNDLE_DIR / default_cst_rel).exists():
-            default_cst_path = (BUNDLE_DIR / default_cst_rel).resolve()
-        else:
-            default_cst_path = (project_root / default_cst_rel).resolve()
+    def _resolve_board_asset(rel_path: Optional[str]) -> Optional[Path]:
+        if not rel_path:
+            return None
+        for root_cand in (project_root, BUNDLE_DIR):
+            cand = root_cand / rel_path
+            if cand.exists():
+                return cand.resolve()
+        return (project_root / rel_path).resolve()
+
+    default_cst_path = _resolve_board_asset(raw_build.get("default_cst"))
+    default_sdc_path = _resolve_board_asset(raw_build.get("default_sdc"))
 
 
     config = {
@@ -140,9 +142,11 @@ def load_board_config(board_name_or_path: str) -> Dict[str, Any]:
         },
         "build": {
             "synth_cmd": raw_build.get("synth_cmd", "synth_gowin" if data.get("vendor") == "Gowin" else "synth"),
+            "preserve_keep_regs": bool(raw_build.get("preserve_keep_regs", False)),
             "pnr_tool": raw_build.get("pnr_tool", "nextpnr-himbaechel"),
             "pnr_args": raw_build.get("pnr_args", []),
             "default_cst": default_cst_path,
+            "default_sdc": default_sdc_path,
             "pack_tool": raw_build.get("pack_tool", "gowin_pack"),
             "pack_args": raw_build.get("pack_args", []),
             "bitstream_name": raw_build.get("bitstream_name", "top.fs" if data.get("vendor") == "Gowin" else "top.bit")

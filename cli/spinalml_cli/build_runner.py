@@ -253,24 +253,40 @@ def _alias_variants(port: str):
 def adapt_constraints_for_ports(original_cst: Optional[Path], ports: List[str], target_cst: Path):
     """Generic engine: adapts the BOARD .cst to the top module's actual port names.
 
-    Data (pins, IO_TYPE, pull) comes from the board .cst itself; only name
-    resolution is conventional (exact match first, then alias key: io_-prefix
-    and case/underscore agnostic, e.g. io_uartRx -> uart_rx). No hardcoded pins.
-    - Every top port resolving to a board signal is emitted with the board's pin+attrs.
+    Data (pins, IO_TYPE, pull, INS_LOC, CLOCK_LOC) comes from the board .cst itself;
+    only name resolution is conventional (exact match first, then alias key: io_-prefix
+    and case/underscore agnostic, e.g. io_uartRx -> uart_rx), supporting both scalar
+    signals and bit-indexed buses (e.g. DDR3_A[0] for vector port DDR3_A).
+    - Every top port resolving to board signal(s) is emitted with board pin+attrs.
+    - Non-pin placement/clock routing directives (INS_LOC / CLOCK_LOC) are preserved.
     - Top ports with no board signal: loud warning (left unconstrained, as before).
     - No top port resolving to the board clock: loud error (unbuildable).
     """
     if not original_cst or not original_cst.exists():
         return
 
-    board_pins = _parse_board_cst(original_cst.read_text(encoding="utf-8", errors="ignore"))
+    cst_text = original_cst.read_text(encoding="utf-8", errors="ignore")
+    board_pins = _parse_board_cst(cst_text)
     if not board_pins:
         console.print(f"[bold red]Error:[/] no IO_LOC found in board constraints {original_cst}.")
         raise typer.Exit(code=1)
 
-    by_alias: Dict[str, str] = {}
+    extra_directives = [
+        line.strip()
+        for line in cst_text.splitlines()
+        if re.match(r'^\s*(?:INS_LOC|CLOCK_LOC)\b', line)
+    ]
+
+    # Group scalar ("clk") and bus ("DDR3_A[13]") board signals by base name.
+    base_entries: Dict[str, List[Tuple[str, str]]] = {}
     for sig in board_pins:
-        by_alias.setdefault(_alias_key(sig), sig)
+        m_idx = re.match(r'^(.*?)(\[\d+\])$', sig)
+        base, idx = (m_idx.group(1), m_idx.group(2)) if m_idx else (sig, "")
+        base_entries.setdefault(base, []).append((idx, sig))
+
+    by_alias: Dict[str, str] = {}
+    for base in base_entries:
+        by_alias.setdefault(_alias_key(base), base)
 
     adapted_lines = [
         "// Auto-adapted physical constraints for top module ports",
@@ -279,24 +295,30 @@ def adapt_constraints_for_ports(original_cst: Optional[Path], ports: List[str], 
     unmapped: List[str] = []
     clk_mapped = False
     for port in ports:
-        sig = port if port in board_pins else None
-        if sig is None:
+        base = port if port in base_entries else None
+        if base is None:
             for variant in _alias_variants(port):
                 if variant in by_alias:
-                    sig = by_alias[variant]
+                    base = by_alias[variant]
                     break
-        if sig is not None and _alias_key(port) != _alias_key(sig):
-            console.print(f"[dim]CST alias: top port '{port}' -> board signal '{sig}'[/dim]")
-        if sig is None:
+        if base is not None and _alias_key(port) != _alias_key(base):
+            console.print(f"[dim]CST alias: top port '{port}' -> board signal '{base}'[/dim]")
+        if base is None:
             unmapped.append(port)
             continue
-        pin = board_pins[sig]["pin"]
-        attrs = board_pins[sig].get("attrs", "")
-        adapted_lines.append(f'IO_LOC "{port}" {pin};')
-        if attrs:
-            adapted_lines.append(f'IO_PORT "{port}" {attrs};')
-        if _alias_key(sig) == "clk":
+        for idx, sig in base_entries[base]:
+            port_sig = f"{port}{idx}"
+            pin = board_pins[sig]["pin"]
+            attrs = board_pins[sig].get("attrs", "")
+            adapted_lines.append(f'IO_LOC "{port_sig}" {pin};')
+            if attrs:
+                adapted_lines.append(f'IO_PORT "{port_sig}" {attrs};')
+        if _alias_key(base) in ("clk", "sysclk"):
             clk_mapped = True
+
+    if extra_directives:
+        adapted_lines.append("// Placement and clock routing directives preserved from board .cst")
+        adapted_lines.extend(extra_directives)
 
     if unmapped:
         console.print(f"[bold yellow]Warning:[/] top ports with no board pin, left unconstrained: "
@@ -533,7 +555,25 @@ def _execute_yosys_synthesis(
 
     selected_v_files = filter_unique_verilog_files(v_files, actual_top)
     v_args = " ".join([f'"{str(vf).replace(chr(92), "/")}"' for vf in selected_v_files])
-    yosys_script = f"read_verilog -sv {v_args}; {synth_cmd_name} -top {actual_top} -json \"{str(synth_json).replace(chr(92), '/')}\""
+    synth_json_posix = str(synth_json).replace(chr(92), "/")
+    preserve_keep = bool(board_cfg.get("build", {}).get("preserve_keep_regs", False))
+    if preserve_keep and "synth_gowin" in synth_cmd_name:
+        m_fam = re.search(r'-family\s+(\S+)', synth_cmd_name)
+        yosys_family = m_fam.group(1) if m_fam else (
+            "gw2a" if str(board_cfg.get("family", "")).upper().startswith("GW2A") else "gw1n"
+        )
+        # Preserve (* keep = 1 *) registers across submodules before coarse optimization.
+        yosys_script = (
+            f"read_verilog -specify -DTIMING=1 -lib +/gowin/cells_sim.v; "
+            f"read_verilog -specify -DTIMING=1 -lib +/gowin/cells_xtra_{yosys_family}.v; "
+            f"read_verilog -sv {v_args}; "
+            f"hierarchy -check -top {actual_top}; "
+            f"proc; "
+            f"setattr -set keep 1 */w:* */a:keep=1 %i %ci; "
+            f'{synth_cmd_name} -top {actual_top} -run coarse: -json "{synth_json_posix}"'
+        )
+    else:
+        yosys_script = f'read_verilog -sv {v_args}; {synth_cmd_name} -top {actual_top} -json "{synth_json_posix}"'
 
     yosys_args = [str(yosys_bin), "-p", yosys_script]
     log_file.write(f"Source Verilog files detected: {[f.name for f in v_files]}\n")
@@ -607,14 +647,19 @@ def _execute_nextpnr(
     pnr_json = hw_build_dir / "pnr.json"
     pnr_report_path = hw_build_dir / "pnr_report.json"
 
+    extra_pnr_args = list(board_cfg.get("build", {}).get("pnr_args", []))
+    default_sdc = board_cfg.get("build", {}).get("default_sdc")
     pnr_args = [
         str(pnr_bin),
         "--json", str(synth_json),
         "--write", str(pnr_json),
-        "--freq", str(final_clk_mhz),
-        "--report", str(pnr_report_path)
+        "--report", str(pnr_report_path),
     ]
-    pnr_args.extend(board_cfg.get("build", {}).get("pnr_args", []))
+    if default_sdc and Path(default_sdc).exists() and "--sdc" not in extra_pnr_args:
+        pnr_args.extend(["--sdc", str(default_sdc)])
+    else:
+        pnr_args.extend(["--freq", str(final_clk_mhz)])
+    pnr_args.extend(extra_pnr_args)
 
     if adapted_cst.exists() and "himbaechel" in pnr_tool_name:
         pnr_args.extend(["--vopt", f"cst={str(adapted_cst)}"])
