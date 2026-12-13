@@ -106,12 +106,46 @@ class UartSoC[T <: Data](
     val bridge = new UartBridge(
       outCount = outCount,
       wordWidth = axiConfig.dataWidth,
-      version = version
+      version = version,
+      enableMemDump = externalDram
     )
 
     // AXI master: accelerator <-> internal memory (read path + write-back)
-    mem.io.axi.ar <> acc.io.axiMaster.ar
-    mem.io.axi.r  <> acc.io.axiMaster.r
+    if (externalDram) {
+      val dbgReadActive = RegInit(False)
+      bridge.io.dbgMemReq.ready := !dbgReadActive && !acc.io.axiMaster.ar.valid && mem.io.axi.ar.ready
+      when(bridge.io.dbgMemReq.fire) {
+        dbgReadActive := True
+      }
+      when(dbgReadActive && mem.io.axi.r.fire && mem.io.axi.r.payload.last) {
+        dbgReadActive := False
+      }
+
+      mem.io.axi.ar.valid := acc.io.axiMaster.ar.valid || (!dbgReadActive && bridge.io.dbgMemReq.valid)
+      mem.io.axi.ar.payload.assignAllByName(acc.io.axiMaster.ar.payload)
+      when(!acc.io.axiMaster.ar.valid && !dbgReadActive && bridge.io.dbgMemReq.valid) {
+        mem.io.axi.ar.payload.addr   := bridge.io.dbgMemReq.payload.resized
+        mem.io.axi.ar.payload.id     := 0
+        mem.io.axi.ar.payload.len    := 0
+        mem.io.axi.ar.payload.size   := log2Up(axiConfig.dataWidth / 8)
+        mem.io.axi.ar.payload.burst  := B"01"
+        mem.io.axi.ar.payload.lock   := 0
+        mem.io.axi.ar.payload.cache  := 0
+        mem.io.axi.ar.payload.prot   := 0
+        mem.io.axi.ar.payload.qos    := 0
+        mem.io.axi.ar.payload.region := 0
+      }
+      acc.io.axiMaster.ar.ready := mem.io.axi.ar.ready
+
+      bridge.io.dbgMemRsp.valid   := dbgReadActive && mem.io.axi.r.valid
+      bridge.io.dbgMemRsp.payload := mem.io.axi.r.payload.data
+      acc.io.axiMaster.r.valid    := !dbgReadActive && mem.io.axi.r.valid
+      acc.io.axiMaster.r.payload  := mem.io.axi.r.payload
+      mem.io.axi.r.ready          := Mux(dbgReadActive, True, acc.io.axiMaster.r.ready)
+    } else {
+      mem.io.axi.ar <> acc.io.axiMaster.ar
+      mem.io.axi.r  <> acc.io.axiMaster.r
+    }
     mem.io.axi.aw <> acc.io.axiMaster.aw
     mem.io.axi.w  <> acc.io.axiMaster.w
     mem.io.axi.b  <> acc.io.axiMaster.b
