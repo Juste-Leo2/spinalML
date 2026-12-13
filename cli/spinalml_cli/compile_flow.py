@@ -97,10 +97,20 @@ def resolve_target(opts: dict) -> dict:
         os.environ["SPINALML_ROUNDING"] = rounding_value
 
     model_params = detect_model_parameters(opts["file"])
+    ddr_cfg = board_cfg.get("memory", {}).get("ddr", {})
+    ddr_active = bool(ddr_cfg.get("present", False))
+    content_text = opts["file"].read_text(encoding="utf-8", errors="ignore")
+    has_axi_cfg_param = bool(re.search(r'(?:case\s+)?class\s+\w+\s*\([^)]*\baxiConfig\b', content_text, re.DOTALL))
+
     final_clk = parse_frequency(opts["clk"]) if opts["clk"] else board_cfg["clk_freq"]
     final_baud = opts["baud"] if opts["baud"] is not None else board_cfg["baud_rate"]
     final_out_count = opts["out_count"] if opts["out_count"] is not None else model_params.get("out_count", 10)
-    final_word_width = opts["word_width"] if opts["word_width"] is not None else model_params.get("word_width", 64)
+    if opts["word_width"] is not None:
+        final_word_width = opts["word_width"]
+    elif ddr_active and (has_axi_cfg_param or "word_width" not in model_params):
+        final_word_width = int(ddr_cfg.get("dataWidth", 128))
+    else:
+        final_word_width = model_params.get("word_width", 64)
     final_bram_words = opts["bram_words"] if opts["bram_words"] is not None else board_cfg.get("bram_words", 4096)
 
     dsp_status = "Disabled (LUTs only)" if opts["no_dsp"] else f"Enabled ({vendor} DSP mapping)"
@@ -179,11 +189,33 @@ def build_autorunner(opts: dict, tgt: dict, entry: dict, workspace_src: Path) ->
 
     soc_snippet = ""
     if opts["soc"] and entry["is_accelerator"]:
-        soc_snippet = f"""
+        board_cfg = tgt["board_cfg"]
+        ddr_cfg = board_cfg.get("memory", {}).get("ddr", {})
+        top_module = board_cfg.get("build", {}).get("top_module")
+        has_axi_cfg = bool(re.search(
+            r'(?:case\s+)?class\s+' + re.escape(comp_name) + r'\s*\([^)]*\baxiConfig\b',
+            entry["content"],
+            re.DOTALL,
+        ))
+        acc_ctor_args = "axiConfig = cfg" if has_axi_cfg else ""
+        if ddr_cfg.get("present") and top_module == "TangPrimer20kDdr3SoC":
+            soc_snippet = f"""
+  println(s"[AutoRunner] Generating complete turnkey TangPrimer20kDdr3SoC top-level in '{target_dir}'...")
+  val cfg = spinal.lib.bus.amba4.axi.Axi4Config(addressWidth = 32, dataWidth = {final_word_width}, idWidth = 4)
+  spinalConfig.generateVerilog(new spinalML.io.TangPrimer20kDdr3SoC(
+    acceleratorFactory = () => new {comp_name}({acc_ctor_args}),
+    clkFreq = BigInt({final_clk}),
+    baudRate = BigInt({final_baud}),
+    axiConfig = cfg,
+    outCount = {final_out_count}
+  ))
+"""
+        else:
+            soc_snippet = f"""
   println(s"[AutoRunner] Generating complete turnkey UartSoC top-level in '{target_dir}'...")
   val cfg = spinal.lib.bus.amba4.axi.Axi4Config(addressWidth = 32, dataWidth = {final_word_width}, idWidth = 4)
   spinalConfig.generateVerilog(new spinalML.io.UartSoC(
-    acceleratorFactory = () => new {comp_name}(),
+    acceleratorFactory = () => new {comp_name}({acc_ctor_args}),
     clkFreq = BigInt({final_clk}),
     baudRate = BigInt({final_baud}),
     axiConfig = cfg,

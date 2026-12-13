@@ -141,6 +141,7 @@ def load_board_config(board_name_or_path: str) -> Dict[str, Any]:
             },
         },
         "build": {
+            "top_module": raw_build.get("top_module"),
             "synth_cmd": raw_build.get("synth_cmd", "synth_gowin" if data.get("vendor") == "Gowin" else "synth"),
             "preserve_keep_regs": bool(raw_build.get("preserve_keep_regs", False)),
             "pnr_tool": raw_build.get("pnr_tool", "nextpnr-himbaechel"),

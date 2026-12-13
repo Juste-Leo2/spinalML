@@ -36,12 +36,14 @@ class UartSoC[T <: Data](
   val memoryAdapterFactory: Option[(Axi4Config) => spinalML.memory.MemoryAdapter] = None,
   val outCount: Int   = 10,
   val version: Int    = 0x01,
-  val target: Target  = Target.FPGA()
+  val target: Target  = Target.FPGA(),
+  val externalDram: Boolean = false
 ) extends Component {
   val io = new Bundle {
     val resetN = in(Bool())
     val uartRx = in(Bool())
     val uartTx = out(Bool())
+    val ddrMaster = externalDram generate master(Axi4(axiConfig))
   }
 
   // Power-On Reset: on FPGA, bitstream boot initialization without creating any external reset port.
@@ -87,8 +89,19 @@ class UartSoC[T <: Data](
     val mem = memoryAdapterFactory match {
       case Some(factory) => factory(axiConfig)
       case None =>
-        if (target.isAsic) new spinalML.memory.SramAsicAdapter(axiConfig, memoryWords, imgBase, weightBase)
+        if (externalDram) new spinalML.memory.DdrAdapter(axiConfig, imgBase, weightBase)
+        else if (target.isAsic) new spinalML.memory.SramAsicAdapter(axiConfig, memoryWords, imgBase, weightBase)
         else new spinalML.memory.BramAdapter(axiConfig, memoryWords, imgBase, weightBase)
+    }
+    if (externalDram) {
+      mem match {
+        case d: spinalML.memory.DdrAdapter =>
+          io.ddrMaster <> d.extIo.ddrMaster
+        case _ =>
+          throw new IllegalArgumentException(
+            "UartSoC(externalDram = true) requires memoryAdapterFactory to return a DdrAdapter"
+          )
+      }
     }
     val bridge = new UartBridge(
       outCount = outCount,

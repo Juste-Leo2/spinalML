@@ -23,6 +23,7 @@
     }
   },
   "build": {
+    "top_module": "TangPrimer20kDdr3SoC",
     "synth_cmd": "synth_gowin -family gw2a",
     "preserve_keep_regs": true,
     "pnr_tool": "nextpnr-himbaechel",

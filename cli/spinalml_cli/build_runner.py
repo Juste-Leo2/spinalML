@@ -513,7 +513,7 @@ def _prepare_sources_and_constraints(
         console.print(f"[bold red]Error: No .v files found in directory {src_p}[/bold red]")
         return None, None, None
 
-    actual_top, ports = detect_top_module(v_files, top_name)
+    actual_top, ports = detect_top_module(v_files, top_name or board_cfg.get("build", {}).get("top_module"))
 
     final_clk_hz = parse_frequency(clk_override) if clk_override else board_cfg["clk_freq"]
     final_clk_mhz = final_clk_hz / 1_000_000.0
