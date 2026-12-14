@@ -37,7 +37,8 @@ case class Model(
       outChannels = 2, 
       kernelSize = 5,
       customType = Some(I16()),
-      customWeightType = Some(I4())
+      customWeightType = Some(I4()),
+      weightLanes = 5
     ),
     ReLU(),
     MaxPool2D(poolSize = 2, stride = 2),
