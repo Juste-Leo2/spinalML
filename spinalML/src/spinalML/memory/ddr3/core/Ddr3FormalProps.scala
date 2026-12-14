@@ -44,12 +44,21 @@ private[ddr3] object Ddr3FormalProps {
         when(state === Ddr3State.WRITE && !trainDone && cycle === config.RCD / 4 + 1) {
           assert(A(config.RCD % 4)(12) && !A(config.RCD % 4)(10))
         }
-        // P9: no DQ/DQS bus contention outside write drive windows.
+        // P9: no DQ/DQS bus contention outside write drive windows and DQS clamps (pre-READ + periodic REFRESH).
         val wc = (config.RCD + config.CWL) / 4
         when(!(state === Ddr3State.WRITE && ((trainDone && (cycle === wc + 1 || cycle === wc + 2)) || (!trainDone && (st1Valid || st2Valid || st3Valid))))) {
           assert(dq_oen === B"4'b1111")
         }
-        when(!(state === Ddr3State.WRITE_LEVELING) && !(state === Ddr3State.WRITE && ((trainDone && (cycle === wc + 1 || cycle === wc + 2 || cycle === wc + 3)) || (!trainDone && (st1Valid || st2Valid || st3Valid || (wrCooldown =/= 0)))))) {
+        val preReadClamp = (state === Ddr3State.READ) && (past(state) =/= Ddr3State.READ)
+        val refreshDqsClamp = (state === Ddr3State.REFRESH) && (cycle === 2 || cycle === 3)
+        when(preReadClamp || refreshDqsClamp) {
+          assert(dqs_oen === B"4'b0000" && dqs_out === 0)
+          if (config.isSimulation) { assert(io.phy.dqs_read === 0) } else { assert(!dqs_read_lo && !dqs_read_hi) }
+        }
+        when(!(state === Ddr3State.WRITE_LEVELING) &&
+             !preReadClamp &&
+             !refreshDqsClamp &&
+             !(state === Ddr3State.WRITE && ((trainDone && (cycle === wc + 1 || cycle === wc + 2 || cycle === wc + 3)) || (!trainDone && (st1Valid || st2Valid || st3Valid || (wrCooldown =/= 0)))))) {
           assert(dqs_oen === B"4'b1111")
         }
         // P10: mode-register program order MR2 -> MR3 -> MR1 -> MR0.

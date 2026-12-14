@@ -386,6 +386,29 @@ class Ddr3ControllerCore(val config: Ddr3Config = Ddr3Config()) extends Componen
     cycle := 0
   }
 
+  /** Drives DDR3_DQS low (`0`) for one cycle to prevent Hi-Z differential drift. */
+  def clampDqsLow(): Unit = {
+    dqs_oen := B"4'b0000"
+    dqs_out := 0
+  }
+
+  /**
+   * Transitions into READ while pinning WPOINT/RPOINT (HOLD=1) and clamping
+   * DDR3_DQS low for 1 pclk while dqs_en is still closed: prevents Hi-Z DQS
+   * drift after long idle periods from firing a spurious WPOINT edge before
+   * the DRAM READ preamble arrives.
+   */
+  def enterRead(startCycle: UInt): Unit = {
+    setDqsHold(True)
+    clampDqsLow()
+    rdStreamOpen  := True
+    rdHavePending := False
+    rdExtraCnt    := 0
+    rdRspLeft     := 1
+    state         := Ddr3State.READ
+    cycle         := startCycle
+  }
+
   // Monitor rburst strobe
   when(io.phy.rburst(0)) { rburst_seen(0) := True }
   when(io.phy.rburst(1)) { rburst_seen(1) := True }
@@ -1530,13 +1553,7 @@ class Ddr3ControllerCore(val config: Ddr3Config = Ddr3Config()) extends Componen
               state         := Ddr3State.WRITE
               cycle         := (isRowHit ? U(config.RCD / 4, 7 bits) | U(1, 7 bits))
             } otherwise {
-              setDqsHold(True)
-              rdStreamOpen  := True
-              rdHavePending := False
-              rdExtraCnt    := 0
-              rdRspLeft     := 1
-              state         := Ddr3State.READ
-              cycle         := (isRowHit ? U(config.RCD / 4, 7 bits) | U(1, 7 bits))
+              enterRead(isRowHit ? U(config.RCD / 4, 7 bits) | U(1, 7 bits))
             }
           }
         }
@@ -1565,13 +1582,7 @@ class Ddr3ControllerCore(val config: Ddr3Config = Ddr3Config()) extends Componen
               state         := Ddr3State.WRITE
               cycle         := 1
             } otherwise {
-              setDqsHold(True)
-              rdStreamOpen  := True
-              rdHavePending := False
-              rdExtraCnt    := 0
-              rdRspLeft     := 1
-              state         := Ddr3State.READ
-              cycle         := 1
+              enterRead(U(1, 7 bits))
             }
           } otherwise {
             setCmd(0, CMD_AutoRefresh, B"3'b0", B"0".resized)
@@ -1820,6 +1831,11 @@ class Ddr3ControllerCore(val config: Ddr3Config = Ddr3Config()) extends Componen
       }
 
       is(Ddr3State.REFRESH) {
+        // Re-clamp DQS low every 7.8 us refresh (tRFC dead time, zero DRAM traffic)
+        // so differential DQS lines never float in Hi-Z across long idle periods.
+        when(cycle === 1 || cycle === 2) {
+          clampDqsLow()
+        }
         // Wait full tRFC (not just tRC): the next ACT too early corrupts DRAM contents.
         when(cycle === config.RFC / 4) {
           busy  := False
