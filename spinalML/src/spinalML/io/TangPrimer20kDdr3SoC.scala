@@ -14,12 +14,12 @@ import spinalML.nn.Accelerator
  * Layer-3 Board SoC top for Tang Primer 20K (Gowin GW2A-LV18PG256C8/I7) with DDR3 SDRAM.
  *
  * Wraps:
- * - `TangPrimer20kDdr3` (Gowin_rPLL 303.75 MHz / 75.94 MHz + POR + Ddr3Axi4, default 128-bit AXI4)
+ * - `TangPrimer20kDdr3` (Gowin_rPLL 303.75 MHz / 75.94 MHz + POR + Ddr3Lite burst controller)
  * - `UartSoC` with `DdrAdapter` (`externalDram = true`)
  *
  * By default (`useAsyncAxiClock = true`), the Accelerator + UART SoC run on the board's 27 MHz
- * `sys_clk` domain and cross cleanly to the 75.94 MHz DDR3 controller via `Axi4CC`, keeping ML
- * datapath timing slack comfortable on GW2A-18C while `UartSoC` remains held in reset until DDR3
+ * `sys_clk` domain and cross cleanly to the 75.94 MHz DDR3 controller via `Axi4ToDdrBurst`
+ * + `StreamFifoCC`, keeping ML datapath timing slack comfortable on GW2A-18C while `UartSoC` remains held in reset until DDR3
  * calibration (`init_done`) finishes. Physical port names and instance hierarchy (`ddr3.*`)
  * match `boards/constraints/tang-primer-20k-ddr3.cst` and `.sdc`.
  */
@@ -73,11 +73,13 @@ class TangPrimer20kDdr3SoC[T <: Data](
     )
   } else null
 
+  val burstConfig = Ddr3Lite.defaultBurstConfig(wordBits = axiConfig.dataWidth)
+
   // Keep instance name `ddr3` to match CLOCK_LOC and SDC hierarchical net paths.
   val ddr3 = new TangPrimer20kDdr3(
-    axiConfig      = axiConfig,
-    config         = ddrConfig,
-    axiClockDomain = Option(asyncHostDomain)
+    burstConfig = burstConfig,
+    config      = ddrConfig,
+    rdFifoDepth = 32
   )
   ddr3.io.sys_clk    := io.sys_clk
   ddr3.io.sys_resetn := io.sys_resetn
@@ -124,7 +126,40 @@ class TangPrimer20kDdr3SoC[T <: Data](
     soc.io.resetN := initReady
     soc.io.uartRx := io.uart_rxp
     io.uart_txp   := soc.io.uartTx
-    ddr3.io.axi   <> soc.io.ddrMaster
+
+    val axiToBurst = new Axi4ToDdrBurst(axiConfig, burstConfig)
+    axiToBurst.io.axi <> soc.io.ddrMaster
+
+    if (useAsyncAxiClock) {
+      val cmdCc = new StreamFifoCC(
+        dataType  = DdrBurstCmd(burstConfig),
+        depth     = 4,
+        pushClock = hostClockDomain,
+        popClock  = ddr3.controllerClockDomain
+      )
+      cmdCc.io.push   <> axiToBurst.io.burst.cmd
+      ddr3.io.bus.cmd <> cmdCc.io.pop
+
+      val wCc = new StreamFifoCC(
+        dataType  = DdrBurstWData(burstConfig),
+        depth     = 8,
+        pushClock = hostClockDomain,
+        popClock  = ddr3.controllerClockDomain
+      )
+      wCc.io.push       <> axiToBurst.io.burst.wdata
+      ddr3.io.bus.wdata <> wCc.io.pop
+
+      val rCc = new StreamFifoCC(
+        dataType  = Bits(burstConfig.wordBits bits),
+        depth     = 8,
+        pushClock = ddr3.controllerClockDomain,
+        popClock  = hostClockDomain
+      )
+      rCc.io.push              <> ddr3.io.bus.rdata
+      axiToBurst.io.burst.rdata <> rCc.io.pop
+    } else {
+      ddr3.io.bus <> axiToBurst.io.burst
+    }
   }
 
   io.led(0)          := !ddr3.io.pll_lock

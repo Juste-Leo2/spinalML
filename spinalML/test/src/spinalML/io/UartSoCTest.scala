@@ -8,8 +8,8 @@ import spinal.core.sim._
 import spinal.lib._
 import spinal.lib.bus.amba4.axi.{Axi4CC, Axi4Config}
 import spinalML.examples.Mnistw4a8
-import spinalML.dtypes.{BF16, I16, I8}
-import spinalML.nn.{Accelerator, AvgPool1D, Conv1D, Flatten, Linear, ReLU, Requantize}
+import spinalML.dtypes.{BF16, FP8_E4M3, I4, I16, I8}
+import spinalML.nn.{Accelerator, AvgPool1D, Cast, Conv1D, Conv2D, Flatten, Linear, MaxPool2D, ReLU, Requantize}
 import spinalML.replica.{ModelReplica, WeightMemoryLayout}
 import spinalML.Target
 
@@ -63,9 +63,10 @@ class UartSoCTest extends AnyFunSuite {
       s"Elaboration must reject 16-bit logits with a clear message, got: $ex / ${ex.getCause}")
   }
 
-  test("uart_soc 128-bit DdrAdapter + Axi4CC + Ddr3Axi4Bridge E2E (Universal1DDemo)") {
+  test("uart_soc 128-bit DdrAdapter + Axi4ToDdrBurst + StreamFifoCC + Ddr3BurstBridge E2E (Universal1DDemo)") {
     val cfg = Axi4Config(addressWidth = 32, dataWidth = 128, idWidth = 4)
     val ddrCfg = ddr3.Ddr3Config.simulation()
+    val burstCfg = ddr3.Ddr3Lite.defaultBurstConfig(wordBits = 128)
     val modelSpec = Seq(
       Conv1D(inChannels = 2, outChannels = 2, kernelSize = 3, customType = Some(I16())),
       AvgPool1D(poolSize = 2, stride = 2),
@@ -90,14 +91,12 @@ class UartSoCTest extends AnyFunSuite {
       val coreCd = ClockDomain(ddrClk, reset = !resetN, config = ClockDomainConfig(resetKind = ASYNC, resetActiveLevel = HIGH))
 
       val bridge = coreCd {
-        val b = new ddr3.Ddr3Axi4Bridge(cfg, ddrCfg)
+        val b = new ddr3.Ddr3BurstBridge(burstCfg, ddrCfg)
         b.io.init_done := True
         req <> b.io.req
         b.io.rsp <> rsp
         b
       }
-      val cc = new Axi4CC(cfg, hostCd, coreCd, 8, 8, 16, 16, 8)
-      cc.io.output <> bridge.io.axi
 
       val socArea = hostCd {
         val soc = new UartSoC(
@@ -111,7 +110,21 @@ class UartSoCTest extends AnyFunSuite {
         soc.io.resetN := resetN
         soc.io.uartRx := uartRx
         uartTx := soc.io.uartTx
-        cc.io.input <> soc.io.ddrMaster
+
+        val axiToBurst = new ddr3.Axi4ToDdrBurst(cfg, burstCfg)
+        axiToBurst.io.axi <> soc.io.ddrMaster
+
+        val cmdCc = new StreamFifoCC(ddr3.DdrBurstCmd(burstCfg), 4, hostCd, coreCd)
+        cmdCc.io.push   <> axiToBurst.io.burst.cmd
+        bridge.io.bus.cmd <> cmdCc.io.pop
+
+        val wCc = new StreamFifoCC(ddr3.DdrBurstWData(burstCfg), 8, hostCd, coreCd)
+        wCc.io.push         <> axiToBurst.io.burst.wdata
+        bridge.io.bus.wdata <> wCc.io.pop
+
+        val rCc = new StreamFifoCC(Bits(burstCfg.wordBits bits), 8, coreCd, hostCd)
+        rCc.io.push              <> bridge.io.bus.rdata
+        axiToBurst.io.burst.rdata <> rCc.io.pop
         soc
       }
     }
@@ -243,6 +256,188 @@ class UartSoCTest extends AnyFunSuite {
       })
       println(s"[SIM RESULT] got=$got expected=$expected")
       assert(got == expected, s"128-bit DDR3 E2E mismatch: got $got expected $expected")
+    }
+  }
+
+  test("uart_soc 128-bit MNIST W4A8 E2E (Axi4ToDdrBurst + StreamFifoCC + Ddr3BurstBridge)") {
+    val cfg = Axi4Config(addressWidth = 32, dataWidth = 128, idWidth = 4)
+    val ddrCfg = ddr3.Ddr3Config.simulation()
+    val burstCfg = ddr3.Ddr3Lite.defaultBurstConfig(wordBits = 128)
+    val modelSpec = Seq(
+      Conv2D(inChannels = 1, outChannels = 2, kernelSize = 5, customType = Some(I16()), customWeightType = Some(I4()), weightLanes = 5),
+      ReLU(),
+      MaxPool2D(poolSize = 2, stride = 2),
+      Cast(FP8_E4M3(), runtimeScale = true),
+      Flatten(),
+      Linear(inFeatures = 288, outFeatures = 10, customWeightType = Some(FP8_E4M3()), weightLanes = 4)
+    )
+    val inputShape = Seq(28, 28, 1)
+
+    class SimTop extends Component {
+      val socClk   = in Bool()
+      val ddrClk   = in Bool()
+      val resetN   = in Bool()
+      val uartRx   = in Bool()
+      val uartTx   = out Bool()
+      val req      = master Stream(ddr3.Ddr3Req(ddrCfg))
+      val rsp      = slave Flow(ddr3.Ddr3Rsp())
+
+      val hostCd = ClockDomain(socClk, reset = !resetN, config = ClockDomainConfig(resetKind = ASYNC, resetActiveLevel = HIGH))
+      val coreCd = ClockDomain(ddrClk, reset = !resetN, config = ClockDomainConfig(resetKind = ASYNC, resetActiveLevel = HIGH))
+
+      val bridge = coreCd {
+        val b = new ddr3.Ddr3BurstBridge(burstCfg, ddrCfg)
+        b.io.init_done := True
+        req <> b.io.req
+        b.io.rsp <> rsp
+        b
+      }
+
+      val socArea = hostCd {
+        val soc = new UartSoC(
+          acceleratorFactory = () => new Accelerator(I8(), inputShape, modelSpec, axiConfig = cfg, temporal = 16),
+          clkFreq = 27000000,
+          baudRate = 1152000,
+          axiConfig = cfg,
+          memoryWords = 0,
+          externalDram = true
+        )
+        soc.io.resetN := resetN
+        soc.io.uartRx := uartRx
+        uartTx := soc.io.uartTx
+
+        val axiToBurst = new ddr3.Axi4ToDdrBurst(cfg, burstCfg)
+        axiToBurst.io.axi <> soc.io.ddrMaster
+
+        val cmdCc = new StreamFifoCC(ddr3.DdrBurstCmd(burstCfg), 4, hostCd, coreCd)
+        cmdCc.io.push <> axiToBurst.io.burst.cmd
+        bridge.io.bus.cmd <> cmdCc.io.pop
+
+        val wCc = new StreamFifoCC(ddr3.DdrBurstWData(burstCfg), 8, hostCd, coreCd)
+        wCc.io.push <> axiToBurst.io.burst.wdata
+        bridge.io.bus.wdata <> wCc.io.pop
+
+        val rCc = new StreamFifoCC(Bits(burstCfg.wordBits bits), 8, coreCd, hostCd)
+        rCc.io.push <> bridge.io.bus.rdata
+        axiToBurst.io.burst.rdata <> rCc.io.pop
+        soc
+      }
+    }
+
+    var weightBytes: Array[Byte] = null
+    var imageBytes: Array[Byte] = null
+    var expected: Seq[Int] = null
+
+    SimConfig.withVerilator.compile {
+      val dut = new SimTop()
+      val packed = WeightMemoryLayout.buildDeterministicWeights(modelSpec, I8(), cfg)
+      println(s"[MNIST 128] totalBytes=${packed.totalBytes} layers=" + packed.layers.map(l => s"${l.name}(w=${l.weightOffset},b=${l.biasOffset})").mkString(","))
+      val inInts = (0 until inputShape.product).map(idx => (((idx * 7 + 3) % 15) - 7).toLong)
+      val imgWords = spinalML.harness.MemoryHarness.packBytes(inInts.map(_.toInt))
+      expected = ModelReplica.forwardWithTrace(modelSpec, inputShape, ModelReplica.IntTensor(inputShape, inInts, 8), packed).logits.map { v =>
+        val f = spinalML.replica.HWArithmetic.fromDouble(v, 4, 3)
+        val raw = (if (f.s) 0x80 else 0) | ((f.e & 0xF) << 3) | (f.m & 0x7)
+        raw
+      }
+      def wordsToBytes(words: Seq[BigInt]): Array[Byte] = words.flatMap(w => (0 until 8).map(b => ((w >> (8 * b)) & 0xFF).toByte)).toArray
+      weightBytes = wordsToBytes(packed.words)
+      imageBytes = wordsToBytes(imgWords)
+      dut
+    }.doSim { dut =>
+      val clkSoc = ClockDomain(dut.socClk)
+      val clkDdr = ClockDomain(dut.ddrClk)
+      clkSoc.forkStimulus(37037)
+      clkDdr.forkStimulus(13168)
+
+      dut.resetN #= false
+      dut.uartRx #= true
+      dut.req.ready #= true
+      dut.rsp.valid #= false
+      dut.rsp.payload.rdata #= 0
+      clkSoc.waitSampling(10)
+      dut.resetN #= true
+      clkSoc.waitSampling(300)
+
+      val mem = scala.collection.mutable.Map[BigInt, BigInt]()
+      fork {
+        while (true) {
+          clkDdr.waitSampling()
+          dut.rsp.valid #= false
+          if (dut.req.valid.toBoolean && dut.req.ready.toBoolean) {
+            val addr = dut.req.payload.addr.toBigInt
+            if (dut.req.payload.write.toBoolean) {
+              val wdata = dut.req.payload.wdata.toBigInt
+              val wstrb = dut.req.payload.wstrb.toInt
+              val old = mem.getOrElse(addr, BigInt(0))
+              var nw = old
+              for (b <- 0 until 16) {
+                if (((wstrb >> b) & 1) != 0) {
+                  val mask = BigInt(0xFF) << (8 * b)
+                  nw = (nw & ~mask) | (wdata & mask)
+                }
+              }
+              mem(addr) = nw
+            } else {
+              dut.rsp.valid #= true
+              dut.rsp.payload.rdata #= mem.getOrElse(addr, BigInt(0))
+            }
+          }
+        }
+      }
+
+      val cyclesPerBit = 27000000 / 1152000
+      def sendByte(b: Int): Unit = {
+        dut.uartRx #= false
+        clkSoc.waitSampling(cyclesPerBit)
+        for (i <- 0 until 8) {
+          dut.uartRx #= (((b >> i) & 1) != 0)
+          clkSoc.waitSampling(cyclesPerBit)
+        }
+        dut.uartRx #= true
+        clkSoc.waitSampling(cyclesPerBit)
+      }
+      def recvByte(): Int = {
+        var waitCycles = 0
+        while (dut.uartTx.toBoolean && waitCycles < cyclesPerBit * 5000) {
+          clkSoc.waitSampling()
+          waitCycles += 1
+        }
+        assert(!dut.uartTx.toBoolean, "UART TX start bit timeout")
+        clkSoc.waitSampling(cyclesPerBit + cyclesPerBit / 2)
+        var v = 0
+        for (i <- 0 until 8) {
+          if (dut.uartTx.toBoolean) v |= (1 << i)
+          clkSoc.waitSampling(cyclesPerBit)
+        }
+        v
+      }
+      def writeCmd(addr: Int, data: Array[Byte]): Unit = {
+        sendByte(0x57)
+        for (b <- 0 until 4) sendByte((addr >> (8 * b)) & 0xFF)
+        for (b <- 0 until 4) sendByte((data.length >> (8 * b)) & 0xFF)
+        for (byte <- data) sendByte(byte & 0xFF)
+        clkSoc.waitSampling(50)
+      }
+      def csrCmd(addr: Int, value: Int): Unit = {
+        sendByte(0x43)
+        for (b <- 0 until 4) sendByte((addr >> (8 * b)) & 0xFF)
+        for (b <- 0 until 4) sendByte((value >> (8 * b)) & 0xFF)
+        clkSoc.waitSampling(20)
+      }
+
+      sendByte(0x56)
+      assert(recvByte() == 1)
+      writeCmd(0x10000, imageBytes)
+      writeCmd(0x20000, weightBytes)
+      csrCmd(0x08, 0x10000)
+      csrCmd(0x0C, 0x20000)
+      csrCmd(0x30, 0x38)
+      csrCmd(0x00, 0x01)
+      clkSoc.waitSampling(10000)
+      sendByte(0x52)
+      val got = (0 until 10).map(_ => recvByte())
+      println(s"[MNIST 128 SIM] got=${got.map(b => f"0x$b%02x")} expected=${expected.map(b => f"0x$b%02x")}")
+      assert(got == expected, s"MNIST 128-bit E2E mismatch: got=$got expected=$expected")
     }
   }
 }

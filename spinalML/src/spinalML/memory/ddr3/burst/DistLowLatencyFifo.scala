@@ -5,7 +5,7 @@ import spinal.lib._
 
 /**
  * Zero-latency FIFO forced to distributed LUTRAM (syn_ramstyle = "distributed")
- * so Gowin synthesis never packs registered AXI outputs into slow BSRAM DO latches.
+ * so Gowin synthesis never packs registered stream outputs into slow BSRAM DO latches.
  * Full/empty/occupancy are pure flip-flops for high Fmax timing closure.
  */
 class DistLowLatencyFifo[T <: Data](dataType: HardType[T], depth: Int) extends Component {

@@ -31,17 +31,62 @@ object Ddr3State extends SpinalEnum {
   val RST_WAIT, CKE_WAIT, CONFIG, ZQCL, WRITE_LEVELING, READ_CALIB, IDLE, READ, WRITE, PRECHARGE, REFRESH = newElement()
 }
 
-/** Native 128-bit DDR3 controller request (1 BL8 x16 burst). */
+/** Native DDR3 controller request (1 BL8 burst = config.wordBits). */
 case class Ddr3Req(config: Ddr3Config) extends Bundle {
   val write = Bool()
   val addr  = UInt(config.addrWidth bits)
-  val wdata = Bits(128 bits)
-  val wstrb = Bits(16 bits)
+  val wdata = Bits(config.wordBits bits)
+  val wstrb = Bits(config.strbWidth bits)
 }
 
-/** Native 128-bit DDR3 controller read response. */
-case class Ddr3Rsp() extends Bundle {
-  val rdata = Bits(128 bits)
+/** Native DDR3 controller read response (1 BL8 burst). */
+case class Ddr3Rsp(wordBits: Int = 128) extends Bundle {
+  val rdata = Bits(wordBits bits)
+}
+
+/**
+ * Parameterized native stream-burst bus configuration.
+ * Decouples the user / ML accelerator interface from the physical chip width:
+ * - wordBits = 128: native 1x DDR3 x16 (0 gearbox overhead)
+ * - wordBits = 256: wide bus (e.g. future 2x DDR3 x16 chips in parallel)
+ * - wordBits = 64 / 32: narrow host/UART/peripheral bus
+ */
+case class MemBurstConfig(
+  wordBits: Int  = 128,
+  addrBits: Int  = 27,
+  countBits: Int = 16
+) {
+  require(wordBits >= 8 && (wordBits & (wordBits - 1)) == 0,
+    s"MemBurstConfig.wordBits must be a power of 2 >= 8, got $wordBits")
+  require(addrBits > 0, s"addrBits must be > 0, got $addrBits")
+  require(countBits > 0, s"countBits must be > 0, got $countBits")
+
+  def bytePerWord: Int = wordBits / 8
+}
+
+/** Single sequential burst descriptor (write/read `count` words of `wordBits` starting at `addr`). */
+case class DdrBurstCmd(cfg: MemBurstConfig) extends Bundle {
+  val write = Bool()
+  val addr  = UInt(cfg.addrBits bits)
+  val count = UInt(cfg.countBits bits)
+}
+
+/** Single write beat on `DdrBurstPort` carrying data and byte-enable strobe. */
+case class DdrBurstWData(cfg: MemBurstConfig) extends Bundle {
+  val data = Bits(cfg.wordBits bits)
+  val strb = Bits(cfg.bytePerWord bits)
+}
+
+/** Lightweight 3-stream DDR3 burst port (replaces heavy 5-channel AXI4). */
+case class DdrBurstPort(cfg: MemBurstConfig) extends Bundle with IMasterSlave {
+  val cmd   = Stream(DdrBurstCmd(cfg))
+  val wdata = Stream(DdrBurstWData(cfg))
+  val rdata = Stream(Bits(cfg.wordBits bits))
+
+  override def asMaster(): Unit = {
+    master(cmd, wdata)
+    slave(rdata)
+  }
 }
 
 /** Grouped initialization, calibration, and debug status outputs. */

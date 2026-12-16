@@ -11,22 +11,26 @@ case class Ddr3Config(
   rowWidth: Int       = 14,
   colWidth: Int       = 10,
   bankWidth: Int      = 3,
+  dqWidth: Int        = 16,
   isSimulation: Boolean = false,
   pclkHz: Int         = 75937500,
   refreshIntervalNs: Int = 7800,
-  maxOutstanding: Int = 8,
   enableDebug: Boolean = false
 ) {
   require(rowWidth >= 12 && rowWidth <= 16, s"Invalid rowWidth=$rowWidth")
   require(colWidth >= 8 && colWidth <= 12, s"Invalid colWidth=$colWidth")
   require(bankWidth == 3, s"DDR3 requires bankWidth=3, got $bankWidth")
+  require(dqWidth >= 8 && dqWidth % 8 == 0 && (dqWidth & (dqWidth - 1)) == 0,
+    s"dqWidth must be a power-of-2 multiple of 8, got $dqWidth")
   require(pclkHz > 0, s"pclkHz must be positive, got $pclkHz")
-  require(
-    maxOutstanding == 2 || maxOutstanding == 4 || maxOutstanding == 8 || maxOutstanding == 16,
-    s"maxOutstanding must be 2, 4, 8, or 16, got $maxOutstanding"
-  )
 
-  /** Block address width (1 block = 128 bits = 16 bytes = 1 BL8 x16 burst). */
+  /** Native controller word width in bits (dqWidth * BL8 = 128 for 1x x16 DDR3, 256 for 2x x16). */
+  def wordBits: Int = dqWidth * 8
+
+  /** Byte-enable strobe width for one native DDR3 burst block. */
+  def strbWidth: Int = wordBits / 8
+
+  /** Block address width (1 block = wordBits = 1 BL8 burst). */
   def addrWidth: Int = rowWidth + colWidth + bankWidth
 
   // Timing constants in CK cycles (DDR3-800 conservative margin)
@@ -73,16 +77,16 @@ object Ddr3Config {
     rowWidth: Int       = 14,
     colWidth: Int       = 10,
     bankWidth: Int      = 3,
+    dqWidth: Int        = 16,
     pclkHz: Int         = 75937500,
-    maxOutstanding: Int = 8,
     enableDebug: Boolean = false
   ): Ddr3Config = Ddr3Config(
     rowWidth = rowWidth,
     colWidth = colWidth,
     bankWidth = bankWidth,
+    dqWidth = dqWidth,
     isSimulation = false,
     pclkHz = pclkHz,
-    maxOutstanding = maxOutstanding,
     enableDebug = enableDebug
   )
 
@@ -91,12 +95,12 @@ object Ddr3Config {
     rowWidth: Int       = 14,
     colWidth: Int       = 10,
     bankWidth: Int      = 3,
-    maxOutstanding: Int = 8
+    dqWidth: Int        = 16
   ): Ddr3Config = Ddr3Config(
     rowWidth = rowWidth,
     colWidth = colWidth,
     bankWidth = bankWidth,
-    isSimulation = true,
-    maxOutstanding = maxOutstanding
+    dqWidth = dqWidth,
+    isSimulation = true
   )
 }

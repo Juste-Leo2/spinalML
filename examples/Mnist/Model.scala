@@ -24,7 +24,7 @@ import spinalML.dtypes._
  * }}}
  */
 case class Model(
-  override val axiConfig: Axi4Config = Axi4Config(addressWidth = 32, dataWidth = 64, idWidth = 4),
+  override val axiConfig: Axi4Config = Axi4Config(addressWidth = 32, dataWidth = 128, idWidth = 4),
   override val tileHeight: Int = -1,
   override val temporal: Int = 16
 ) extends Accelerator(

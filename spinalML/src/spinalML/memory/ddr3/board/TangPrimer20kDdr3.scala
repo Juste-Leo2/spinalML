@@ -2,40 +2,33 @@ package ddr3
 
 import spinal.core._
 import spinal.lib._
-import spinal.lib.bus.amba4.axi._
 
 /**
- * Plug-and-play DDR3 AXI4 subsystem for Tang Primer 20K (Gowin GW2A-LV18PG256C8/I7).
+ * Plug-and-play Lite DDR3 subsystem for Tang Primer 20K (Gowin GW2A-LV18PG256C8/I7).
  *
  * Includes:
  * - Gowin_rPLL (27 MHz oscillator -> 303.75 MHz DDR3 clock + 90-deg CK + 75.9375 MHz system pclk)
  * - Autonomous 65535-cycle Power-On-Reset counter gated with PLL lock and sys_resetn
- * - Ddr3Axi4 controller supporting 32, 64 (default), or 128-bit AXI4 + optional Axi4CC CDC
- *
- * User logic can either run inside `controllerClockDomain` (clk_out / rstn_out) or supply
- * its own `axiClockDomain = Some(myClockDomain)` for automatic AXI4 clock-domain crossing.
+ * - Ddr3Lite controller exposing a parameterized `DdrBurstPort` (default 128-bit native burst)
  */
 class TangPrimer20kDdr3(
-  val axiConfig: Axi4Config = Ddr3Axi4.defaultAxiConfig(),
+  val burstConfig: MemBurstConfig = Ddr3Lite.defaultBurstConfig(),
   val config: Ddr3Config = Ddr3Config.tangPrimer20k(),
-  val axiClockDomain: Option[ClockDomain] = None
+  val rdFifoDepth: Int = 32
 ) extends Component {
   val io = new Bundle {
-    // Board inputs (27 MHz crystal + active-low reset button)
     val sys_clk    = in Bool()
     val sys_resetn = in Bool()
 
-    // Ready-to-use system clock, active-low reset, and grouped status
     val clk_out    = out Bool()
     val rstn_out   = out Bool()
     val pll_lock   = out Bool()
     val init_done  = out Bool()
+    val busy       = out Bool()
     val status     = out(Ddr3Status())
 
-    // AXI4 slave port (in controllerClockDomain by default, or axiClockDomain when set)
-    val axi        = slave(Axi4(axiConfig))
+    val bus        = slave(DdrBurstPort(burstConfig))
 
-    // Physical DDR3 pins (matches tang20k.cst)
     val pad        = master(Ddr3Pins(config.rowWidth, config.bankWidth))
   }
 
@@ -76,14 +69,15 @@ class TangPrimer20kDdr3(
     config = ClockDomainConfig(resetKind = ASYNC, resetActiveLevel = HIGH)
   )
 
-  // 3. AXI4 DDR3 Controller
-  val ddr3 = new Ddr3Axi4(axiConfig, config, axiClockDomain)
+  // 3. Lite Stream-Burst DDR3 Controller
+  val ddr3 = new Ddr3Lite(burstConfig, config, rdFifoDepth)
   ddr3.io.pclk   := pclk
   ddr3.io.fclk   := fclk
   ddr3.io.ck     := ck
   ddr3.io.resetn := globalResetn
 
-  ddr3.io.axi <> io.axi
+  ddr3.io.bus <> io.bus
+  io.busy     := ddr3.io.busy
   io.pad      <> ddr3.io.pad
 
   io.init_done               := ddr3.io.init_done
@@ -102,16 +96,16 @@ class TangPrimer20kDdr3(
 
 object TangPrimer20kDdr3 {
   def apply(
-    dataWidth: Int = 64,
-    addressWidth: Int = 32,
-    idWidth: Int = 4,
-    axiClockDomain: Option[ClockDomain] = None,
-    config: Ddr3Config = Ddr3Config.tangPrimer20k()
+    wordBits: Int = 128,
+    addrBits: Int = 27,
+    countBits: Int = 16,
+    config: Ddr3Config = Ddr3Config.tangPrimer20k(),
+    rdFifoDepth: Int = 32
   ): TangPrimer20kDdr3 = {
     new TangPrimer20kDdr3(
-      axiConfig = Ddr3Axi4.defaultAxiConfig(dataWidth, addressWidth, idWidth),
+      burstConfig = MemBurstConfig(wordBits, addrBits, countBits),
       config = config,
-      axiClockDomain = axiClockDomain
+      rdFifoDepth = rdFifoDepth
     )
   }
 }
