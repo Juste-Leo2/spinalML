@@ -1,7 +1,7 @@
 {
   "tools": {
     "oss-cad-suite": {
-      "windows-x64": "https://github.com/Juste-Leo2/spinalML-toolchain/releases/download/2026-12-12-ddr3/oss-cad-suite-windows-x64-20261212ddr3.tgz",
+      "windows-x64": "https://github.com/Juste-Leo2/spinalML-toolchain/releases/download/2026-12-16-2048-ddr3/oss-cad-suite-windows-x64-202612162048ddr3.tgz",
       "linux-x64": "https://github.com/YosysHQ/oss-cad-suite-build/releases/download/2026-09-06/oss-cad-suite-linux-x64-20260906.tgz",
       "linux-arm64": "https://github.com/YosysHQ/oss-cad-suite-build/releases/download/2026-09-06/oss-cad-suite-linux-arm64-20260906.tgz",
       "darwin-arm64": "https://github.com/YosysHQ/oss-cad-suite-build/releases/download/2026-09-06/oss-cad-suite-darwin-arm64-20260906.tgz",

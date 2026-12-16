@@ -259,6 +259,117 @@ class UartSoCTest extends AnyFunSuite {
     }
   }
 
+  test("uart_soc 128-bit BramAdapter E2E (generic 1D accelerator, non-16B-aligned writes)") {
+    val cfg = Axi4Config(addressWidth = 32, dataWidth = 128, idWidth = 4)
+    val modelSpec = Seq(
+      Conv1D(inChannels = 2, outChannels = 2, kernelSize = 3, customType = Some(I16())),
+      AvgPool1D(poolSize = 2, stride = 2),
+      ReLU(),
+      Flatten(),
+      Linear(inFeatures = 6, outFeatures = 2, customType = Some(I16())),
+      Requantize(shift = 1, targetType = I8())
+    )
+    val inputShape = Seq(8, 2)
+
+    var weightBytes: Array[Byte] = null
+    var imageBytes: Array[Byte] = null
+    var expected: Seq[Int] = null
+
+    SimConfig.withVerilator.compile {
+      val dut = new UartSoC(
+        acceleratorFactory = () => new Accelerator(I8(), inputShape, modelSpec, axiConfig = cfg),
+        clkFreq            = 27000000,
+        baudRate           = 1152000,
+        axiConfig          = cfg,
+        memoryWords        = 2048,
+        target             = Target.FPGA(),
+        externalDram       = false
+      )
+      val packed   = WeightMemoryLayout.buildDeterministicWeights(modelSpec, I8(), cfg)
+      val inInts   = (0 until inputShape.product).map(idx => (((idx * 5 + 1) % 15) - 7).toLong)
+      val imgWords = spinalML.harness.MemoryHarness.packBytes(inInts.map(_.toInt))
+      expected     = ModelReplica.forwardWithTrace(modelSpec, inputShape, ModelReplica.IntTensor(inputShape, inInts, 8), packed).logits.map(_.toInt)
+      def wordsToBytes(words: Seq[BigInt]): Array[Byte] = words.flatMap(w => (0 until 8).map(b => ((w >> (8 * b)) & 0xFF).toByte)).toArray
+      weightBytes  = wordsToBytes(packed.words)
+      imageBytes   = wordsToBytes(imgWords)
+      dut
+    }.doSim { dut =>
+      val clk = dut.clockDomain
+      clk.forkStimulus(37037)
+      dut.io.resetN #= false
+      dut.io.uartRx #= true
+      clk.waitSampling(10)
+      dut.io.resetN #= true
+      clk.waitSampling(300) // wait for BOOT POR (255 cycles)
+
+      val cyclesPerBit = 27000000 / 1152000
+      def sendByte(b: Int): Unit = {
+        dut.io.uartRx #= false
+        clk.waitSampling(cyclesPerBit)
+        for (i <- 0 until 8) {
+          dut.io.uartRx #= (((b >> i) & 1) != 0)
+          clk.waitSampling(cyclesPerBit)
+        }
+        dut.io.uartRx #= true
+        clk.waitSampling(cyclesPerBit)
+      }
+      def recvByte(): Int = {
+        var waitCycles = 0
+        while (dut.io.uartTx.toBoolean && waitCycles < cyclesPerBit * 5000) {
+          clk.waitSampling()
+          waitCycles += 1
+        }
+        assert(!dut.io.uartTx.toBoolean, "UART TX start bit timeout")
+        clk.waitSampling(cyclesPerBit + cyclesPerBit / 2)
+        var v = 0
+        for (i <- 0 until 8) {
+          if (dut.io.uartTx.toBoolean) v |= (1 << i)
+          clk.waitSampling(cyclesPerBit)
+        }
+        v
+      }
+      def writeCmd(addr: Int, data: Array[Byte]): Unit = {
+        sendByte(0x57) // 'W'
+        for (b <- 0 until 4) sendByte((addr >> (8 * b)) & 0xFF)
+        for (b <- 0 until 4) sendByte((data.length >> (8 * b)) & 0xFF)
+        for (byte <- data) sendByte(byte & 0xFF)
+        clk.waitSampling(50)
+      }
+      def csrCmd(addr: Int, value: Int): Unit = {
+        sendByte(0x43) // 'C'
+        for (b <- 0 until 4) sendByte((addr >> (8 * b)) & 0xFF)
+        for (b <- 0 until 4) sendByte((value >> (8 * b)) & 0xFF)
+        clk.waitSampling(20)
+      }
+
+      sendByte(0x56) // 'V'
+      assert(recvByte() == 1)
+
+      // Split at a 16-byte beat boundary and test a partial-length (<16 B) final UART 'W' write
+      writeCmd(0x10000, imageBytes)
+      val splitAt = if (weightBytes.length > 16) 16 else 0
+      if (splitAt > 0) {
+        writeCmd(0x20000, weightBytes.slice(0, splitAt))
+      }
+      writeCmd(0x20000 + splitAt, weightBytes.slice(splitAt, weightBytes.length))
+      // Partial-beat (<16B) UART 'W' into unused scratch slot ensures BramAdapter byte-strobe termination
+      writeCmd(0x10800, Array[Byte](1, 2, 3, 4, 5))
+
+      csrCmd(0x08, 0x10000)
+      csrCmd(0x0C, 0x20000)
+      csrCmd(0x00, 0x01)
+      clk.waitSampling(500)
+
+      sendByte(0x52) // 'R'
+      val got = (0 until 2).map { _ =>
+        val raw = recvByte()
+        if (raw > 127) raw - 256 else raw
+      }
+      println(s"[BRAM 128-BIT SIM] got=$got expected=$expected")
+      assert(got == expected, s"128-bit BramAdapter E2E mismatch: got $got expected $expected")
+    }
+  }
+
   test("uart_soc 128-bit MNIST W4A8 E2E (Axi4ToDdrBurst + StreamFifoCC + Ddr3BurstBridge)") {
     val cfg = Axi4Config(addressWidth = 32, dataWidth = 128, idWidth = 4)
     val ddrCfg = ddr3.Ddr3Config.simulation()
