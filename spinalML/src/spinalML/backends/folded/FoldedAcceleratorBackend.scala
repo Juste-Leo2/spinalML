@@ -6,13 +6,13 @@ import spinal.core._
 import spinal.lib._
 import spinal.lib.bus.amba4.axi._
 import spinalML.dtypes.FloatML
-import spinalML.nn.LayerSpec
+import spinalML.nn.{AcceleratorBackend, AcceleratorBackendIo, LayerSpec}
 
 /**
- * `EngineMode.GemmFolded` execution backend wrapped by [[spinalML.nn.Accelerator]].
+ * Time-multiplexed (`EngineMode.GemmFolded`) execution backend wrapped by [[spinalML.nn.Accelerator]].
  *
- * Isolates folded planning, DDR weight/input DMA, and 1-lane `outStream` serialization
- * from the spatial `Sequential` backend.
+ * Hosts [[GemmFoldedEngine]], elaborates the tiled [[FoldedPlan]], and serializes `macK`-wide
+ * engine outputs into a 1-lane stream while trimming trailing padding lanes.
  */
 case class FoldedAcceleratorBackend[T <: Data](
   dataType: HardType[T],
@@ -22,7 +22,7 @@ case class FoldedAcceleratorBackend[T <: Data](
   engineConfig: EngineConfig,
   axiConfig: Axi4Config,
   accBits: Int = 32
-) extends Component {
+) extends Component with AcceleratorBackend {
 
   val plan: FoldedPlan = FoldedPlanner.plan(
     dataType = dataType,
@@ -43,17 +43,14 @@ case class FoldedAcceleratorBackend[T <: Data](
     if (prof.isFloat) HardType(FloatML(prof.expBits, prof.mantBits)).asInstanceOf[HardType[Data]]
     else HardType(SInt(accBits bits)).asInstanceOf[HardType[Data]]
 
-  val io = new Bundle {
-    val start          = spinal.core.in(Bool())
-    val imgBaseAddr    = spinal.core.in(UInt(axiConfig.addressWidth bits))
-    val weightBaseAddr = spinal.core.in(UInt(axiConfig.addressWidth bits))
-    val outBaseAddr    = spinal.core.in(UInt(axiConfig.addressWidth bits))
-    val writeToDdr     = spinal.core.in(Bool())
-    val axiMaster      = master(Axi4(axiConfig))
-    val outStream      = master(Stream(Vec(dataType, 1)))
-    val busy           = spinal.core.out(Bool())
-    val done           = spinal.core.out(Bool())
-  }
+  override val outDataType: HardType[Data] = dataType.asInstanceOf[HardType[Data]]
+  override val outShapeEff: Seq[Int]       = plan.outputShape
+  override val outLanesEff: Int            = 1
+  override val weightBytesFit: Long        = plan.totalBlobBytes.toLong
+  override val spillBytesFit: Long         = 0L
+
+  val io = AcceleratorBackendIo(outDataType, outLanesEff, axiConfig)
+  override def backendIo: AcceleratorBackendIo[Data] = io
 
   val engine = GemmFoldedEngine(
     dataType = dataType.asInstanceOf[HardType[Data]],
@@ -62,19 +59,7 @@ case class FoldedAcceleratorBackend[T <: Data](
     axiConfig = axiConfig
   )
 
-  engine.io.start         := io.start
-  engine.io.inputDdrAddr  := io.imgBaseAddr
-  engine.io.weightDdrAddr := io.weightBaseAddr
-  engine.io.outputDdrAddr := io.outBaseAddr
-  engine.io.writeToDdr    := io.writeToDdr
-  engine.io.loadFromDdr   := True
-  engine.io.inStream.valid := False
-  engine.io.inStream.payload.foreach(_ := B(0, elemBits bits))
-  io.axiMaster <> engine.io.axiMaster
-
-  // Serialize macK-wide engine output words into 1-lane Tensor beats and
-  // discard any trailing padding lanes past `totalOutElems`, keeping
-  // UartSoC / UniversalTestHarness / CSR RUN multi-frame coherence exact.
+  // Serialize macK-wide engine words into 1-lane beats and drop trailing padding past totalOutElems
   val outHoldBuf    = Vec(Reg(Bits(elemBits bits)) init (0), macK)
   val outHoldValid  = RegInit(False)
   val outLaneIdx    = Reg(UInt(log2Up(macK max 2) bits)) init (0)
@@ -82,7 +67,20 @@ case class FoldedAcceleratorBackend[T <: Data](
   val streamDoneReg = RegInit(False)
   streamDoneReg := False
 
-  when(io.start && !engine.io.busy && !outHoldValid) {
+  val backendBusy = engine.io.busy || outHoldValid
+  io.start.ready := !backendBusy
+
+  engine.io.start          := io.start.fire
+  engine.io.inputDdrAddr   := io.imgBaseAddr
+  engine.io.weightDdrAddr  := io.weightBaseAddr
+  engine.io.outputDdrAddr  := io.outBaseAddr
+  engine.io.writeToDdr     := io.writeToDdr
+  engine.io.loadFromDdr    := True
+  engine.io.inStream.valid := False
+  engine.io.inStream.payload.foreach(_ := B(0, elemBits bits))
+  io.axiMaster <> engine.io.axiMaster
+
+  when(io.start.fire) {
     outElemIdx := 0
     outLaneIdx := 0
   }
@@ -114,6 +112,8 @@ case class FoldedAcceleratorBackend[T <: Data](
     }
   }
 
-  io.busy := engine.io.busy || outHoldValid
-  io.done := Mux(io.writeToDdr, engine.io.done, streamDoneReg)
+  io.busy    := backendBusy
+  io.done    := Mux(io.writeToDdr, engine.io.done, streamDoneReg)
+  io.dmaBusy := io.writeToDdr && backendBusy
+  io.dmaDone := io.writeToDdr && io.done
 }
