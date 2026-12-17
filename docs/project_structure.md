@@ -12,13 +12,16 @@ To serve both as a bit-exact FPGA emulator and as standard-cell RTL ready for AS
 
 ```text
 ┌────────────────────────────────────────────────────────────────────────┐
-│  LAYER 1: SPINALML ALGORITHMIC CORE (100% Portable RTL)                │
-│  - Valid/ready streaming handshakes (`Stream[Tensor]`), backpressure   │
-│  - Generic arithmetic operators (Conv2D, Matmul, Activations)          │
-│  - Universal SIMD datapath (configurable `lanes: Int`)                 │
-│  - Target trait (`Target.FPGA` / `Target.ASIC`)                        │
-│  - ZERO vendor primitives (no hardcoded Gowin/Xilinx/Altera macros)    │
-│  - ZERO hardcoded memory addresses or physical mappings                │
+│  LAYER 1: SPINALML ALGORITHMIC CORE & EXECUTION BACKENDS (Portable RTL)│
+│  - Declarative High-Level API (`nn/`: `Accelerator`, `LayerSpec`,      │
+│    `DagDSL`, `MemorySpec`, `RuntimeArtifact`)                          │
+│  - Two decoupled execution backends selectable via `EngineConfig`:     │
+│    * `backends/dataflow/` : Spatial per-layer streaming (`Sequential`) │
+│    * `backends/folded/`   : Bounded-area time-multiplexed GEMM +       │
+│      Vector/SFU + PostQuant + DDR3 spill engine (`GemmFoldedEngine`)   │
+│  - Shared SIMD/quantized primitives (`dtypes/`, `ops/`, `dsp/`,        │
+│    `activations/`, `poolings/`, `layers/`, `attention/`, `utils/`)     │
+│  - Target trait (`Target.FPGA` / `Target.ASIC`) — ZERO vendor macros   │
 ├────────────────────────────────────────────────────────────────────────┤
 │  LAYER 2: ABSTRACT MEMORY ADAPTER (`MemoryAdapter`)                    │
 │  - Abstract memory interface feeding Layer 1                           │
@@ -76,39 +79,49 @@ spinalML/
 │   └── bugs/                   # Hardware post-mortems and bug reports
 │
 ├── examples/                   # End-to-end applications
-│   └── Mnist/                  # Mixed-precision W4A8 CNN on Tang Primer 20K
-│       ├── Model.scala         # Hardware accelerator description
-│       ├── inference.py        # Gradio web canvas & real-time UART client
-│       ├── Mnist_weights.npz   # Trained quantized model weights
-│       └── top.fs              # Pre-compiled bitstream
+│   ├── Mnist/                  # Mixed-precision W4A8 CNN (Dataflow + unified Folded/Dataflow client)
+│   │   ├── Model.scala         # Spatial Dataflow accelerator description
+│   │   ├── inference.py        # Gradio web canvas & real-time UART client (`--engine folded|dataflow`)
+│   │   ├── Mnist_weights.npz   # Trained quantized model weights
+│   │   └── top.fs              # Pre-compiled bitstream
+│   └── MnistFolded/            # Bounded-area W4A8 MNIST on Tang Primer 20K DDR3 (`GemmFolded`)
+│       └── Model.scala         # `EngineConfig.tang20kCompact` folded accelerator description
 │
 ├── scripts/                    # Hardware host utilities
 │   └── test_hardware_1d.py     # Host script for UART physical FPGA inference
 │
 ├── spinalML/
 │   ├── src/spinalML/           # Hardware RTL source code
-│   │   ├── dtypes/             # Numerical types (FloatML, BF16, FP8, I4, I8, I16, I32)
-│   │   ├── dsp/                # Hardware arithmetic & Target trait (FPGA / ASIC)
+│   │   ├── dtypes/             # Numerical types (FloatML, BF16, FP8, FP4, I4, I8, I16, I32, U4, U8)
+│   │   ├── arithmetic/         # Arithmetic config and multipliers (`HardwareMul`)
+│   │   ├── dsp/                # Hardware DSP wrappers & Target config (FPGA / ASIC)
 │   │   ├── tensors/            # Tensor[T] abstraction and streaming interfaces
 │   │   ├── interfaces/         # AXI4, AXI4-Lite, and AXI4-Stream converters
+│   │   ├── utils/              # Float helpers, LUT/PWL generators, memory layout, SimLog
 │   │   ├── ops/                # Primitive mathematical and tensor operations
-│   │   │   ├── add.scala, mul.scala, sub.scala, div.scala
-│   │   │   ├── matmul.scala, dot.scala, scale_add.scala
-│   │   │   ├── exp.scala, sqrt.scala, rsqrt.scala, cast.scala
-│   │   │   ├── reshape.scala, flatten.scala, repack.scala, transpose.scala
-│   │   │   └── seq2col.scala, im2col.scala
 │   │   ├── activations/        # ReLU, LeakyReLU, Sigmoid, Tanh, Softmax
 │   │   ├── poolings/           # MaxPool1D, AvgPool1D, MaxPool2D, AvgPool2D
-│   │   ├── layers/             # Conv1D, Conv2D, Linear, BatchNorm, LayerNorm
-│   │   ├── nn/                 # High-level declarative API (Sequential, Accelerator)
-│   │   ├── memory/             # DMA engines (DMAReader, DMAWriter, LineBuffer2D, StreamDoubleBuffer)
+│   │   ├── layers/             # Conv1D, Conv2D, Linear, BatchNorm, LayerNorm, Requantize
+│   │   ├── attention/          # Attention primitives (`AttentionCore`, `ClassicalAttention`)
+│   │   ├── nn/                 # High-level API (`Accelerator`, `AcceleratorBackend`, `LayerSpec`,
+│   │   │                       # `DagDSL`, `MemorySpec`, `CsrMap`, `RuntimeArtifact`)
+│   │   ├── backends/
+│   │   │   ├── dataflow/       # Spatial backend (`DataflowAcceleratorBackend`, `Sequential`, `SpillPassController`)
+│   │   │   └── folded/         # Time-multiplexed backend (`EngineConfig`, `FoldedAcceleratorBackend`,
+│   │   │                       # `GemmFoldedEngine`, `GemmEngine`, `AddrGen2D`, `PreQuant`, `PostQuant`,
+│   │   │                       # `VectorSfuCore`, `SharedSfuUnit`, `VectorAluUnit`,
+│   │   │                       # `FoldedPlanner`, `FoldedWeightPacker`, `FoldedPassDesc`, `FoldedProfile`)
+│   │   ├── memory/             # DMA engines, BRAM/DDR/ASIC SRAM adapters, and DDR3 controller (`memory/ddr3/`)
+│   │   ├── io/                 # SoC tops (`UartSoC`, `TangPrimer20kDdr3SoC`, `UartBridge`, `AxiReadMem`)
 │   │   └── examples/           # Standalone Scala RTL generation templates
 │   │
 │   └── test/src/spinalML/      # Testbenches & verification
 │       ├── ops/, layers/, ...  # Unit tests mirroring src/
+│       ├── engine/             # Folded backend tests (`GemmEngineTest`, `AddrGen2DAndQuantTest`,
+│       │                       # `VectorSfuTest`, `GemmFoldedEngineTest`, `FoldedAcceleratorTest`, `FoldedMultiTopologyTest`)
 │       ├── harness/            # Universal SoC simulation harness & memory models
 │       ├── replica/            # Bit-exact software reference oracles
-│       └── symbolicTest/       # Formal verification specs (SymbiYosys + CVC4/Z3)
+│       └── symbolicTest/       # Formal verification specs (SymbiYosys + CVC4, incl. `symbolicTest/engine/`)
 │
 └── tests/
     ├── universal/              # Canonical hardware models for FPGA deployment

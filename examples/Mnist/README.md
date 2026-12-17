@@ -1,12 +1,12 @@
 # MNIST Hardware Accelerator on Sipeed Tang Primer 20K
 
-This example demonstrates a complete, end-to-end Machine Learning accelerator for handwritten digit recognition (**MNIST**) synthesized and deployed on the **Sipeed Tang Primer 20K** FPGA (Gowin GW2A-18).
+This example demonstrates a complete, end-to-end Machine Learning accelerator for handwritten digit recognition (**MNIST**) synthesized and deployed on the **Sipeed Tang Primer 20K** FPGA (Gowin GW2A-18C) without external DDR3.
 
 It features:
-1. A **hardware neural network accelerator in Scala** ([`Model.scala`](Model.scala)) described with the SpinalML High-Level API.
-2. A **pre-compiled bitstream** ([`top.fs`](top.fs)) ready to flash directly to your Tang Primer 20K board.
-3. A **Gradio web interface with Canvas** ([`inference.py`](inference.py)) to draw digits with a mouse or stylus in real time.
-4. A **real-time UART host client** streaming drawings to the physical FPGA and running a side-by-side comparison against a local NumPy reference model.
+1. A **hardware neural network accelerator in Scala** ([`Model.scala`](Model.scala)) using the bounded-area `GemmFolded` engine (`EngineConfig.tang20kCompact`).
+2. A **pre-compiled no-DDR bitstream** ([`top.fs`](top.fs)) and runtime bundle ([`config.json`](config.json) + [`weights.bin`](weights.bin), 6,304 bytes) ready to flash directly to your Tang Primer 20K board.
+3. A **Gradio web interface with Canvas** ([`inference.py`](inference.py)) to draw digits with a mouse or stylus in real time (plus a deterministic `--selftest-only` CLI check).
+4. A **real-time UART host client** streaming drawings to on-chip FPGA BRAM and running a bit-exact side-by-side comparison against a local NumPy W4A8 RNE replica.
 
 ![SpinalML MNIST Hardware vs Software Inference Demo](example.png)
 
@@ -18,67 +18,57 @@ The accelerator implements a compact, hardware-optimized Convolutional Neural Ne
 
 ```mermaid
 flowchart LR
-    A["Input\n28x28 (I8)"] --> B["Conv2D\n1→2, 5x5 (INT4)"]
+    A["Input<br/>28x28 (I8)"] --> B["Conv2D<br/>1->2, 5x5 (W4A8)"]
     B --> C["ReLU"]
-    C --> D["MaxPool2D\n2x2, stride 2"]
-    D --> E["Cast\nFP8 E4M3"]
-    E --> F["Flatten\n(288)"]
-    F --> G["Linear\n288→10 (FP8)"]
-    G --> H["Logits Output\n(10 classes)"]
+    C --> D["MaxPool2D<br/>2x2, stride 2"]
+    D --> E["Flatten<br/>(288, I8)"]
+    E --> F["Linear<br/>288->10 (W4A8)"]
+    F --> G["Logits Output<br/>10x I8 (scale=0.25)"]
 ```
 
 
 > [!NOTE]
-> The FPGA accelerator outputs raw **FP8_E4M3 logits**. Softmax probability normalization is computed on the host side in [`inference.py`](inference.py) to display confidence scores in the UI, avoiding unnecessary hardware exponentiation/division logic.
+> The accelerator outputs raw **INT8 (`I8`) logits** with fixed scale `0.25` (RNE post-quantization rounding). Softmax probability normalization is computed on the host side in [`inference.py`](inference.py), which matches the FPGA hardware bit-for-bit (`max|dLogit| = 0.0000` on selftest).
 
-- **Mixed-Precision Benefits**: INT4 convolution weights drastically minimize BRAM footprint while FP8 dense layers preserve dynamic range for final classification.
-- **Approximations & Numerical Behavior**: Because fixed-point quantization and rounding approximations are applied across the INT4/INT16/FP8 pipeline, the FPGA output and the floating-point reference are not strictly bit-exact on every fringe input. However, the predicted classes align with high confidence, demonstrating how effectively low-bit quantization operates in real-time edge silicon.
+- **Bounded-Area `GemmFolded` Engine**: One time-multiplexed `GemmEngine` (`macN=4, macK=4`) + `AddrGen2D` + `PostQuant` + `VectorSfuCore` executes both Conv2D and Linear passes while storing activations and weights in on-chip BRAM (`6,304` bytes packed in `weights.bin`).
+- **Bit-Exact W4A8 Pipeline**: Hardware and the host NumPy replica share the exact `I8` activations, `I4` weights, and round-to-nearest-even (`RNE`) requantization shifts, giving `0.0000` logit delta across all 10 classes.
 
 > [!TIP]
-> **Model Capacity & Accuracy:** This accelerator is an ultra-compact lightweight network (only 2 convolution channels and ~2.9 KB of total parameters) designed to run entirely on on-chip FPGA memory without external DRAM. Because of this small footprint, atypical, noisy, or off-center handwriting styles may occasionally lead to false predictions. Drawing clearly in the center of the canvas yields the best results.
+> **Model Capacity & Accuracy:** This accelerator is an ultra-compact network (only 2 convolution channels, 6,304 bytes total in `weights.bin`) designed to fit comfortably in on-chip FPGA BRAM without external DRAM. Clear, centered digits on the canvas yield the best predictions.
 
 ---
 
 ## 2. Hardware Resource Utilization (Tang Primer 20K)
 
-Synthesized using **Yosys** and placed & routed via **nextpnr-himbaechel** for the Gowin GW2A-LV18PG256C8/I7:
+Synthesized using **Yosys** (`synth_gowin -family gw2a`) and placed & routed via **nextpnr-himbaechel** (`GW2A-LV18PG256C8/I7`, `GW2A-18C`):
 
 ### Tang Primer 20K (On-Chip BRAM, `--board tang-primer-20k`)
 
 | Resource | Used | Capacity | Utilization | Status |
 | :--- | :---: | :---: | :---: | :---: |
-| **Logic (LUT4)** | **10,265** | 20,736 | **49.5 %** | OK |
-| **Registers (FF)** | **5,197** | 15,552 | **33.4 %** | OK |
-| **Block RAM (BSRAM)** | **27** | 46 | **58.7 %** | OK |
-| **DSP (MULT)** | **25** | 48 | **52.1 %** (`MULT18X18`) | OK |
+| **Logic (LUT4)** | **7,996** | 20,736 | **38.6 %** | OK |
+| **Registers (FF)** | **3,081** | 15,552 | **19.8 %** | OK |
+| **Block RAM (BSRAM)** | **32** | 46 | **69.6 %** | OK |
+| **DSP (MULT)** | **16** | 48 | **33.3 %** (`MULT18X18`) | OK |
 
-*Numbers from the 2026-09-24 UartSoC `-nodsp` rebuild, validated on hardware (25 `MULT18X18` DSPs).*
+*Measured from the 2026-12-18 `GemmFolded` no-DDR `UartSoC` build (64-bit AXI + 4,096-word `BramAdapter`, `pnr_report.json`; plus 2,386 ALU, 85 RAM16SDP4, 671 MUX2_LUT5, 115 MUX2_LUT6, 44 MUX2_LUT7, 16 MUX2_LUT8), verified bit-exact on `COM8` (`max|dLogit| = 0.0000`).*
 
 #### Timing & Performance Summary (BRAM)
 - **Target Clock**: 27.00 MHz
-- **Estimated Fmax**: **36.42 MHz** (Timing constraints MET, +9.42 MHz slack)
-- **Bitstream Size**: **7,091 KiB (~6.93 MiB)** (`top.fs`)
-- **Inference Latency**:
-  - **~180 ms total roundtrip over UART** (a large portion of this duration is taken up by serial communication: transferring the 784-byte image and retrieving logits at 115,200 baud).
-  - **~440 ms on first run** (includes automatic one-time upload of the 2,936-byte weight payload into FPGA BRAM).
+- **Estimated Fmax**: **38.14 MHz** (Timing constraints MET, +11.14 MHz slack)
+- **Bitstream Size**: **7,093.4 KiB** (`top.fs`)
+- **Runtime Artifacts**: `config.json` (840 B) + `weights.bin` (6,304 B), uploaded over UART at 115,200 baud (`img_base_addr = 0x10000`, `weight_base_addr = 0x20000`).
 
-### Tang Primer 20K DDR3 (External 128 MB DDR3, `--board tang-primer-20k-ddr3`)
+### Tang Primer 20K DDR3 (Optional External 128 MB DDR3, `--board tang-primer-20k-ddr3`)
 
 | Resource | Used | Capacity | Utilization | Status |
 | :--- | :---: | :---: | :---: | :---: |
-| **Logic (LUT4)** | **14,160** | 20,736 | **68.3 %** | OK |
-| **Registers (FF)** | **6,887** | 15,552 | **44.3 %** | OK |
-| **Block RAM (BSRAM)** | **11** | 46 | **23.9 %** | OK |
-| **DSP (MULT)** | **5** | 48 | **10.4 %** (`MULT18X18`) | OK |
+| **Logic (LUT4)** | **12,985** | 20,736 | **62.6 %** | OK |
+| **Registers (FF)** | **5,912** | 15,552 | **38.0 %** | OK |
+| **Block RAM (BSRAM)** | **16** | 46 | **34.8 %** | OK |
+| **DSP (MULT)** | **16** | 48 | **33.3 %** (`MULT18X18`) | OK |
 
-*Numbers from the 2026-12-16 `TangPrimer20kDdr3SoC` build (128-bit `ddr3-lite` controller + `Axi4ToDdrBurst`, `pnr_report.json`), validated on hardware. Moving the host weight/image memory from on-chip BRAM to external DDR3 reduces BSRAM usage from 27 (58.7 %) down to 11 (23.9 %).*
-
-#### Timing & Performance Summary (DDR3)
-- **Clock Domains** (nextpnr post-route Fmax):
-  - `ddr3.io_sys_clk`: **29.44 MHz** (constraint: 12.00 MHz, PASS)
-  - `ddr3.ddr3.area_bridge.io_pclk`: **87.03 MHz** (constraint: 75.94 MHz, PASS)
-  - `ddr3.ddr3.area_ctrl.io_fclk`: **623.83 MHz** (constraint: 303.77 MHz, PASS)
-- **Bitstream Size**: **7,093.4 KiB (~6.93 MiB)** (`top.fs`)
+*Measured from `cli/main.py build examples/Mnist/Model.scala --board tang-primer-20k-ddr3` (128-bit `ddr3-lite` controller, estimated `89.86 MHz` on `27.00 MHz` constraint, `7,093.4 KiB` bitstream), verified bit-exact on `COM8` (`max|dLogit| = 0.0000` with 128-bit aligned `weights.bin`).*
 
 ---
 
@@ -128,9 +118,15 @@ python cli/main.py flash --board tang-primer-20k-ddr3 --sram
 
 ---
 
-## 5. Run the Interactive Web Demo
+## 5. Run the Interactive Web Demo or CLI Self-Test
 
-Launch the Gradio drawing application from the repository root:
+Verify hardware bit-exactness on the pre-loaded selftest digit (`3`) from the repository root:
+
+```bash
+python examples/Mnist/inference.py --selftest-only --port COM8
+```
+
+Or launch the Gradio drawing application:
 
 ```bash
 python examples/Mnist/inference.py
@@ -138,5 +134,5 @@ python examples/Mnist/inference.py
 
 1. Open your browser at **`http://127.0.0.1:7860`**.
 2. Select your FPGA serial port (e.g. `COM8` on Windows or `/dev/ttyUSB0` on Linux).
-3. Click **"Connect & Load Weights"** to initialize communication and upload weights into BRAM.
-4. Draw any digit (0–9) on the canvas: the physical Tang Primer 20K FPGA and the software reference will classify your drawing side-by-side in real time!
+3. Click **"Connect & Load Weights"** to initialize communication and upload `weights.bin` into BRAM.
+4. Draw any digit (0-9) on the canvas: the physical Tang Primer 20K FPGA and the NumPy W4A8 reference will classify your drawing side-by-side in real time!
