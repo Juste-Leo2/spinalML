@@ -81,15 +81,15 @@ case class VectorAluUnit[T <: Data](
   }
 
   private def addElem(lhs: T, rhs: T): T = (lhs, rhs) match {
-    case (vx: SInt, va: SInt)       => (vx + va).resized.asInstanceOf[T]
-    case (vx: UInt, va: UInt)       => (vx + va).resized.asInstanceOf[T]
+    case (vx: SInt, va: SInt)       => (vx + va).resize(bitW).asInstanceOf[T]
+    case (vx: UInt, va: UInt)       => (vx + va).resize(bitW).asInstanceOf[T]
     case (vx: FloatML, va: FloatML) => MlFloat.add(vx, va).asInstanceOf[T]
     case _                          => throw new IllegalArgumentException("VectorAluUnit: unsupported dtype")
   }
 
   private def subElem(lhs: T, rhs: T): T = (lhs, rhs) match {
-    case (vx: SInt, va: SInt) => (vx - va).resized.asInstanceOf[T]
-    case (vx: UInt, va: UInt) => (vx - va).resized.asInstanceOf[T]
+    case (vx: SInt, va: SInt) => (vx - va).resize(bitW).asInstanceOf[T]
+    case (vx: UInt, va: UInt) => (vx - va).resize(bitW).asInstanceOf[T]
     case (vx: FloatML, va: FloatML) =>
       val negR = FloatML(va.expBits, va.mantBits)
       negR.sign     := !va.sign
@@ -100,8 +100,8 @@ case class VectorAluUnit[T <: Data](
   }
 
   private def mulElem(lhs: T, rhs: T): T = (lhs, rhs) match {
-    case (vx: SInt, va: SInt)       => (vx * va).resized.asInstanceOf[T]
-    case (vx: UInt, va: UInt)       => (vx * va).resized.asInstanceOf[T]
+    case (vx: SInt, va: SInt)       => (vx * va).resize(bitW).asInstanceOf[T]
+    case (vx: UInt, va: UInt)       => (vx * va).resize(bitW).asInstanceOf[T]
     case (vx: FloatML, va: FloatML) => MlFloat.mul(vx, va).asInstanceOf[T]
     case _                          => throw new IllegalArgumentException("VectorAluUnit: unsupported dtype")
   }

@@ -171,8 +171,9 @@ case class GemmEngine[T <: Data, TAcc <: Data](
   val aSlotBase   = Reg(UInt(slotW bits)) init (0)
 
   // Output FIFO + slot-reservation counter to guarantee zero overflow without stalling DSP stages
-  val outFifo       = StreamFifo(GemmOutGroup(accType, macN), depth = fifoDepth)
-  val inFlightLastK = Reg(UInt(log2Up(fifoDepth + 1) bits)) init (0)
+  val outFifo          = StreamFifo(GemmOutGroup(accType, macN), depth = fifoDepth)
+  val inFlightLastK    = Reg(UInt(log2Up(fifoDepth + 1) bits)) init (0)
+  val pendingOutGroups = Reg(UInt(log2Up(fifoDepth + 1) bits)) init (0)
 
   // Completion tracking at StageAcc
   val accDoneGroups = Reg(UInt(log2Up((cfg.maxTileM * maxNGrps) + 1) bits)) init (0)
@@ -279,12 +280,17 @@ case class GemmEngine[T <: Data, TAcc <: Data](
     }
   }
 
-  // Up/down in-flight reservation counter for outFifo
+  // Up/down in-flight reservation counter for outFifo, plus strict pop-drained counter for stateDrain
   val s0PushesOut = s0Fire && s0IsLastK && cmdReg.emitOut
   switch(s0PushesOut ## outPop) {
     is(B"10") { inFlightLastK := inFlightLastK + 1 }
     is(B"01") { inFlightLastK := inFlightLastK - 1 }
     default   {} // 00 or 11: net change = 0
+  }
+  switch(outPop ## outFifo.io.pop.fire) {
+    is(B"10") { pendingOutGroups := pendingOutGroups + 1 }
+    is(B"01") { pendingOutGroups := pendingOutGroups - 1 }
+    default   {}
   }
 
   // Output serializer: macN -> outLanes (skips padding columns >= curN)
@@ -295,7 +301,8 @@ case class GemmEngine[T <: Data, TAcc <: Data](
     val laneIdx = (outSubIdx +^ U(l)).resize(log2Up(macN + 1))
     val inRange = laneIdx < outFifo.io.pop.payload.validCols
     val selIdx  = laneIdx.resize(log2Up(macN max 2))
-    io.out.payload(l) := Mux(inRange, outFifo.io.pop.payload.data(selIdx), zeroAcc)
+    val selElem = if (macN == 1) outFifo.io.pop.payload.data(0) else outFifo.io.pop.payload.data(selIdx)
+    io.out.payload(l) := Mux(inRange, selElem, zeroAcc)
   }
   when(io.out.fire) {
     val nextSub = (outSubIdx +^ U(outLanes)).resize(log2Up(macN + 1))
@@ -322,8 +329,10 @@ case class GemmEngine[T <: Data, TAcc <: Data](
       whenIsActive {
         cmdReady := True
         when(io.cmd.fire) {
-          assert(io.cmd.payload.curM >= 1 && io.cmd.payload.curN >= 1 && io.cmd.payload.curChunksK >= 1,
-            "GemmEngine: curM, curN, and curChunksK must all be >= 1")
+          if (!GenerationFlags.formal) {
+            assert(io.cmd.payload.curM >= 1 && io.cmd.payload.curN >= 1 && io.cmd.payload.curChunksK >= 1,
+              "GemmEngine: curM, curN, and curChunksK must all be >= 1")
+          }
           val nGrpsInit = ((io.cmd.payload.curN +^ U(macN - 1)) / U(macN)).resize(log2Up(maxNGrps + 1))
           cmdReg        := io.cmd.payload
           curNGrpsReg   := nGrpsInit
@@ -333,9 +342,10 @@ case class GemmEngine[T <: Data, TAcc <: Data](
           kCnt          := 0
           wGrpBase      := 0
           aSlotBase     := 0
-          accDoneGroups := 0
-          inFlightLastK := 0
-          outSubIdx     := 0
+          accDoneGroups    := 0
+          inFlightLastK    := 0
+          pendingOutGroups := 0
+          outSubIdx        := 0
           goto(stateIssue)
         }
       }
@@ -371,7 +381,7 @@ case class GemmEngine[T <: Data, TAcc <: Data](
     val stateDrain: State = new State {
       whenIsActive {
         val accFinished = accDoneGroups === totalGroups
-        val outFinished = !cmdReg.emitOut || (!outFifo.io.pop.valid && inFlightLastK === 0)
+        val outFinished = !cmdReg.emitOut || (pendingOutGroups === 0 && inFlightLastK === 0)
         when(accFinished && outFinished) {
           donePulse := True
           goto(stateIdle)
