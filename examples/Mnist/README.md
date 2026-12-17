@@ -43,6 +43,8 @@ flowchart LR
 
 Synthesized using **Yosys** and placed & routed via **nextpnr-himbaechel** for the Gowin GW2A-LV18PG256C8/I7:
 
+### Tang Primer 20K (On-Chip BRAM, `--board tang-primer-20k`)
+
 | Resource | Used | Capacity | Utilization | Status |
 | :--- | :---: | :---: | :---: | :---: |
 | **Logic (LUT4)** | **10,265** | 20,736 | **49.5 %** | OK |
@@ -52,13 +54,31 @@ Synthesized using **Yosys** and placed & routed via **nextpnr-himbaechel** for t
 
 *Numbers from the 2026-09-24 UartSoC `-nodsp` rebuild, validated on hardware (25 `MULT18X18` DSPs).*
 
-### Timing & Performance Summary
+#### Timing & Performance Summary (BRAM)
 - **Target Clock**: 27.00 MHz
 - **Estimated Fmax**: **36.42 MHz** (Timing constraints MET, +9.42 MHz slack)
 - **Bitstream Size**: **7,091 KiB (~6.93 MiB)** (`top.fs`)
 - **Inference Latency**:
   - **~180 ms total roundtrip over UART** (a large portion of this duration is taken up by serial communication: transferring the 784-byte image and retrieving logits at 115,200 baud).
   - **~440 ms on first run** (includes automatic one-time upload of the 2,936-byte weight payload into FPGA BRAM).
+
+### Tang Primer 20K DDR3 (External 128 MB DDR3, `--board tang-primer-20k-ddr3`)
+
+| Resource | Used | Capacity | Utilization | Status |
+| :--- | :---: | :---: | :---: | :---: |
+| **Logic (LUT4)** | **14,160** | 20,736 | **68.3 %** | OK |
+| **Registers (FF)** | **6,887** | 15,552 | **44.3 %** | OK |
+| **Block RAM (BSRAM)** | **11** | 46 | **23.9 %** | OK |
+| **DSP (MULT)** | **5** | 48 | **10.4 %** (`MULT18X18`) | OK |
+
+*Numbers from the 2026-12-16 `TangPrimer20kDdr3SoC` build (128-bit `ddr3-lite` controller + `Axi4ToDdrBurst`, `pnr_report.json`), validated on hardware. Moving the host weight/image memory from on-chip BRAM to external DDR3 reduces BSRAM usage from 27 (58.7 %) down to 11 (23.9 %).*
+
+#### Timing & Performance Summary (DDR3)
+- **Clock Domains** (nextpnr post-route Fmax):
+  - `ddr3.io_sys_clk`: **29.44 MHz** (constraint: 12.00 MHz, PASS)
+  - `ddr3.ddr3.area_bridge.io_pclk`: **87.03 MHz** (constraint: 75.94 MHz, PASS)
+  - `ddr3.ddr3.area_ctrl.io_fclk`: **623.83 MHz** (constraint: 303.77 MHz, PASS)
+- **Bitstream Size**: **7,093.4 KiB (~6.93 MiB)** (`top.fs`)
 
 ---
 
@@ -97,11 +117,13 @@ python cli/main.py flash examples/Mnist/top.fs --board tang-primer-20k
 If you want to re-synthesize the hardware design using Yosys and nextpnr:
 
 ```bash
-# Step 1: Synthesize and generate the bitstream
+# Classic on-chip BRAM target:
 python cli/main.py build examples/Mnist/Model.scala --board tang-primer-20k
-
-# Step 2: Flash the generated bitstream
 python cli/main.py flash hw_build/tang-primer-20k/top.fs --board tang-primer-20k
+
+# External DDR3 target (tang-primer-20k-ddr3):
+python cli/main.py build examples/Mnist/Model.scala --board tang-primer-20k-ddr3
+python cli/main.py flash --board tang-primer-20k-ddr3 --sram
 ```
 
 ---

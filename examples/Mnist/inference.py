@@ -45,6 +45,14 @@ WEIGHTS_FILE = Path(__file__).parent / "Mnist_weights.npz"
 MODEL_DATA = None
 HARDWARE_PAYLOAD = None
 
+def _pad_payload_128(raw: bytes) -> bytes:
+    """Re-pads the 64-bit (8 B beat) MNIST payload to 128-bit (16 B beat) DDR3 alignment."""
+    if len(raw) == 2936:
+        # conv (36 B) padded to 48 B (3x16B), fc (2890 B) padded to 2896 B (181x16B)
+        return raw[:36] + (b"\x00" * 12) + raw[40:2930] + (b"\x00" * 6)
+    return raw
+
+
 if WEIGHTS_FILE.exists():
     try:
         data = np.load(WEIGHTS_FILE)
@@ -56,7 +64,7 @@ if WEIGHTS_FILE.exists():
             "convScale": float(data["convScale"]),
         }
         if "hardware_payload" in data:
-            HARDWARE_PAYLOAD = bytes(data["hardware_payload"])
+            HARDWARE_PAYLOAD = _pad_payload_128(bytes(data["hardware_payload"]))
         print(f"[INFO] Loaded model weights from {WEIGHTS_FILE.name} (hardware payload: {len(HARDWARE_PAYLOAD) if HARDWARE_PAYLOAD else 0} bytes)")
     except Exception as e:
         print(f"[WARNING] Could not load local weights: {e}")

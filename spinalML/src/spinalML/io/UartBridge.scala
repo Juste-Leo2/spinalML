@@ -31,7 +31,8 @@ class UartBridge(
   val outCount: Int       = 10,
   val wordWidth: Int      = 64,
   val csrAddrWidth: Int   = 8,
-  val version: Int        = 0x01
+  val version: Int        = 0x01,
+  val enableMemDump: Boolean = false
 ) extends Component {
   val wordBytes = wordWidth / 8
 
@@ -46,6 +47,10 @@ class UartBridge(
   val R_WAIT     = B"1000"
   val R_SEND     = B"1001"
   val S_SEND     = B"1010"
+  val D_ADDR     = B"1011"
+  val D_REQ      = B"1100"
+  val D_WAIT     = B"1101"
+  val D_SEND     = B"1110"
 
   val io = new Bundle {
     // UART physical bytes (driven by UartRx / UartTx)
@@ -71,6 +76,10 @@ class UartBridge(
     val statusRValid  = in(Bool())
     val accBusy       = in(Bool())
     val accDone       = in(Bool())
+
+    // Optional debug memory readback ('D' + 4B addr -> wordBytes reply)
+    val dbgMemReq = enableMemDump generate master(Stream(UInt(32 bits)))
+    val dbgMemRsp = enableMemDump generate slave(Flow(Bits(wordWidth bits)))
   }
 
   // Registers (1:1 with top.v)
@@ -115,6 +124,10 @@ class UartBridge(
   io.csr.r.ready := False
   io.csr.b.ready := bReadyR
   io.outStream.ready := (state === R_WAIT) && io.tx.ready
+  if (enableMemDump) {
+    io.dbgMemReq.valid   := (state === D_REQ)
+    io.dbgMemReq.payload := addrReg
+  }
 
   val statusByte = io.statusArValid ## io.statusRValid ## csrAwValidR ## csrWValidR ##
                    io.outStream.valid ## io.accDone ## io.accBusy ## B"1"
@@ -154,6 +167,11 @@ class UartBridge(
             txDataR := U(version, 8 bits).asBits
             txStartR := True
             state := S_SEND
+          }
+          if (enableMemDump) {
+            is(0x44) {  // 'D' (debug read wordBytes from addr)
+              state := D_ADDR
+            }
           }
         }
       }
@@ -271,6 +289,46 @@ class UartBridge(
     is(S_SEND) {
       when(io.tx.ready && !txStartR) {
         state := IDLE
+      }
+    }
+    if (enableMemDump) {
+      is(D_ADDR) {
+        when(io.rx.valid) {
+          addrReg := shiftIn(io.rx.payload, addrReg)
+          when(byteCnt === 3) {
+            byteCnt := 0
+            state := D_REQ
+          } otherwise {
+            byteCnt := byteCnt + 1
+          }
+        }
+      }
+      is(D_REQ) {
+        when(io.dbgMemReq.ready) {
+          state := D_WAIT
+        }
+      }
+      is(D_WAIT) {
+        when(io.dbgMemRsp.valid) {
+          for (i <- 0 until wordBytes) {
+            wrBytes(i) := io.dbgMemRsp.payload(i * 8 + 7 downto i * 8)
+          }
+          txDataR  := io.dbgMemRsp.payload(7 downto 0)
+          txStartR := True
+          byteCnt  := 1
+          state    := D_SEND
+        }
+      }
+      is(D_SEND) {
+        when(io.tx.ready && !txStartR) {
+          when(byteCnt === wordBytes) {
+            state := IDLE
+          } otherwise {
+            txDataR  := wrBytes(byteCnt.resize(log2Up(wordBytes) max 1))
+            txStartR := True
+            byteCnt  := byteCnt + 1
+          }
+        }
       }
     }
   }

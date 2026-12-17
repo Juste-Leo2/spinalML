@@ -10,16 +10,23 @@ import spinalML.dtypes._
 import spinalML.replica.{HWArithmetic, ModelReplica, WeightMemoryLayout}
 
 object Export1DVectors extends App {
-  println("[Export1DVectors] Computing deterministic test vectors for Universal1DDemo...")
+  def parseArg(name: String, default: String): String = {
+    val idx = args.indexOf(name)
+    if (idx >= 0 && idx + 1 < args.length) args(idx + 1) else default
+  }
+
+  val wordWidth = parseArg("--word-width", "64").toInt
+  val outDirPath = parseArg("--out", "hw_build/tang-primer-20k")
+  println(s"[Export1DVectors] Computing deterministic test vectors for Universal1DDemo (${wordWidth}-bit AXI)...")
 
   var weightBytes: Array[Byte] = null
   var imageBytes: Array[Byte] = null
   var inInts: Seq[Long] = null
   var logits: Seq[Double] = null
 
-  SpinalConfig(targetDirectory = "hw_build/tang-primer-20k/tmp").generateVerilog(new Component {
+  SpinalConfig(targetDirectory = s"$outDirPath/tmp").generateVerilog(new Component {
     setDefinitionName("DummyExportContext")
-    val axiConfig = Axi4Config(addressWidth = 32, dataWidth = 64, idWidth = 4)
+    val axiConfig = Axi4Config(addressWidth = 32, dataWidth = wordWidth, idWidth = 4)
 
     // Define the exact Universal1DDemo accelerator specification
     val modelSpec = Seq(
@@ -61,11 +68,11 @@ object Export1DVectors extends App {
       buf
     }
 
-    weightBytes = wordsToBytes(weightWords)
     imageBytes = wordsToBytes(imgWords)
+    weightBytes = wordsToBytes(weightWords)
   })
 
-  val outDir = Paths.get("hw_build/tang-primer-20k")
+  val outDir = Paths.get(outDirPath)
   Files.createDirectories(outDir)
 
   // Write JSON

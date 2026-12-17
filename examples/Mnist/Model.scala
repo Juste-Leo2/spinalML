@@ -24,7 +24,7 @@ import spinalML.dtypes._
  * }}}
  */
 case class Model(
-  override val axiConfig: Axi4Config = Axi4Config(addressWidth = 32, dataWidth = 64, idWidth = 4),
+  override val axiConfig: Axi4Config = Axi4Config(addressWidth = 32, dataWidth = 128, idWidth = 4),
   override val tileHeight: Int = -1,
   override val temporal: Int = 16
 ) extends Accelerator(
@@ -37,7 +37,8 @@ case class Model(
       outChannels = 2, 
       kernelSize = 5,
       customType = Some(I16()),
-      customWeightType = Some(I4())
+      customWeightType = Some(I4()),
+      weightLanes = 5
     ),
     ReLU(),
     MaxPool2D(poolSize = 2, stride = 2),
