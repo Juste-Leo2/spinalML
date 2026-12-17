@@ -47,7 +47,7 @@ case class FoldedAcceleratorBackend[T <: Data](
   override val outShapeEff: Seq[Int]       = plan.outputShape
   override val outLanesEff: Int            = 1
   override val weightBytesFit: Long        = plan.totalBlobBytes.toLong
-  override val spillBytesFit: Long         = 0L
+  override val spillBytesFit: Long         = plan.totalSpillBytes.toLong
 
   val io = AcceleratorBackendIo(outDataType, outLanesEff, axiConfig)
   override def backendIo: AcceleratorBackendIo[Data] = io
@@ -74,6 +74,7 @@ case class FoldedAcceleratorBackend[T <: Data](
   engine.io.inputDdrAddr   := io.imgBaseAddr
   engine.io.weightDdrAddr  := io.weightBaseAddr
   engine.io.outputDdrAddr  := io.outBaseAddr
+  engine.io.spillDdrAddr   := io.spillBaseAddr
   engine.io.writeToDdr     := io.writeToDdr
   engine.io.loadFromDdr    := True
   engine.io.inStream.valid := False

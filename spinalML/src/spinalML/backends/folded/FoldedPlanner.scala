@@ -16,7 +16,8 @@ case class FoldedPlan(
   outputWords: Int,
   hwProfile: FoldedHwProfile,
   passes: Seq[FoldedPassDesc],
-  totalBlobBytes: Int
+  totalBlobBytes: Int,
+  totalSpillBytes: Int = 0
 ) {
   /** Pack all trained weights, biases, scale multipliers, and LayerNorm parameters into a DDR-ready byte blob. */
   def buildWeightBlob(paramsByLayer: Map[Int, FoldedLayerParams], axiDataWidth: Int): Array[Byte] =
@@ -39,7 +40,12 @@ object FoldedPlanner {
 
   /** First-fit / spill-aware allocator for active activation tensors in `SRAM_A`. */
   private class SramArena(totalWords: Int) {
-    private case class Block(start: Int, words: Int, nodeId: Int, var lastUseLayer: Int, var spilledDdrBytes: Int = -1)
+    private case class Block(
+      start: Int,
+      words: Int,
+      nodeIds: scala.collection.mutable.Set[Int],
+      var lastUseLayer: Int
+    )
     private val live = scala.collection.mutable.ArrayBuffer[Block]()
 
     def findFree(words: Int): Option[Int] = {
@@ -52,6 +58,15 @@ object FoldedPlanner {
       if (totalWords - cursor >= words) Some(cursor) else None
     }
 
+    def containsNode(nodeId: Int): Boolean = live.exists(_.nodeIds.contains(nodeId))
+
+    def aliasNode(fromNodeId: Int, toNodeId: Int, toLastUse: Int): Unit = {
+      live.find(_.nodeIds.contains(fromNodeId)).foreach { b =>
+        b.nodeIds += toNodeId
+        b.lastUseLayer = b.lastUseLayer max toLastUse
+      }
+    }
+
     def releaseDead(currentLayerIdx: Int): Unit = {
       live --= live.filter(_.lastUseLayer < currentLayerIdx)
     }
@@ -61,24 +76,27 @@ object FoldedPlanner {
       nodeId: Int,
       lastUseLayer: Int,
       protectedNodes: Set[Int],
-      emitSpill: (Int, Int) => Int
+      emitSpill: (Seq[Int], Int, Int) => Unit // (victimNodeIds, sramBase, words)
     ): Int = {
       findFree(words) match {
         case Some(addr) =>
-          live += Block(addr, words, nodeId, lastUseLayer)
+          live += Block(addr, words, scala.collection.mutable.Set(nodeId), lastUseLayer)
           addr
         case None =>
           var freed = false
           while (!freed) {
-            val victim = live.filterNot(b => protectedNodes.contains(b.nodeId)).sortBy(-_.lastUseLayer).headOption.getOrElse(
-              throw new IllegalStateException(
-                s"SRAM_A budget ($totalWords words) too small to hold active tensor ($words words) alongside protected dependencies"))
-            victim.spilledDdrBytes = emitSpill(victim.start, victim.words)
+            val victim = live.filterNot(b => b.nodeIds.exists(protectedNodes.contains))
+              .sortBy(-_.lastUseLayer)
+              .headOption
+              .getOrElse(
+                throw new IllegalStateException(
+                  s"SRAM_A budget ($totalWords words) too small to hold active tensor ($words words) alongside protected dependencies"))
+            emitSpill(victim.nodeIds.toSeq, victim.start, victim.words)
             live -= victim
             freed = findFree(words).isDefined
           }
           val addr = findFree(words).get
-          live += Block(addr, words, nodeId, lastUseLayer)
+          live += Block(addr, words, scala.collection.mutable.Set(nodeId), lastUseLayer)
           addr
       }
     }
@@ -294,8 +312,10 @@ object FoldedPlanner {
   ) {
     val passes        = scala.collection.mutable.ArrayBuffer[FoldedPassDesc]()
     val nodeWordAddrs = scala.collection.mutable.HashMap[Int, Int]()
+    val spilledSlots  = scala.collection.mutable.HashMap[Int, (Int, Int)]() // nodeId -> (ddrByteOff, words)
     val arena         = new SramArena(sramAWords)
     var ddrCursor     = 0
+    var spillCursor   = 0
     var spillUsed     = false
     var wBankCursor   = 0
 
@@ -303,27 +323,39 @@ object FoldedPlanner {
     private val macK = engineCfg.macK
     private val vecLanes = engineCfg.vecLanes
 
-    private def allocSpillSlot(words: Int): Int = {
+    private def onEvict(victimNodeIds: Seq[Int], sramBase: Int, words: Int): Unit = {
       spillUsed = true
-      val off = ddrCursor
-      ddrCursor += alignUp(words * wordBytes, axiBytes)
-      off
+      val existingOff = victimNodeIds.flatMap(nid => spilledSlots.get(nid).map(_._1)).headOption
+      val off = existingOff.getOrElse {
+        val o = spillCursor
+        spillCursor += alignUp(words * wordBytes, axiBytes)
+        o
+      }
+      victimNodeIds.foreach(nid => spilledSlots(nid) = (off, words))
+      passes += DmaSpillPassDesc(isStore = true, sramBase, off, words)
     }
 
     private def allocDst(words: Int, outNodeId: Int, protectedNodes: Set[Int]): Int = {
-      arena.allocOrSpill(words, outNodeId, nodeLastUse(outNodeId), protectedNodes, (s, w) => {
-        val off = allocSpillSlot(w)
-        passes += DmaSpillPassDesc(isStore = true, s, off, w)
-        off
-      })
+      arena.allocOrSpill(words, outNodeId, nodeLastUse(outNodeId), protectedNodes, onEvict)
+    }
+
+    private def ensureLoaded(nodeId: Int, protectedNodes: Set[Int]): Int = {
+      if (arena.containsNode(nodeId)) return nodeWordAddrs(nodeId)
+      val (spillOff, words) = spilledSlots.getOrElse(nodeId,
+        throw new IllegalStateException(s"Spilled node $nodeId reload lookup missing"))
+      val reloadAddr = arena.allocOrSpill(words, nodeId, nodeLastUse(nodeId), protectedNodes, onEvict)
+      passes += DmaSpillPassDesc(isStore = false, reloadAddr, spillOff, words)
+      nodeWordAddrs(nodeId) = reloadAddr
+      reloadAddr
     }
 
     def scheduleAll(inputWords: Int): Unit = {
-      nodeWordAddrs(0) = arena.allocOrSpill(inputWords, nodeId = 0, nodeLastUse(0), Set.empty, (_, _) => 0)
+      nodeWordAddrs(0) = arena.allocOrSpill(inputWords, nodeId = 0, nodeLastUse(0), Set.empty, (_, _, _) => ())
       var idx = 0
       while (idx < modelSpec.length) {
         idx = scheduleOne(idx)
       }
+      ensureLoaded(modelSpec.length, Set.empty)
     }
 
     private def scheduleOne(idx: Int): Int = {
@@ -346,22 +378,29 @@ object FoldedPlanner {
         case ap: AvgPool1D =>
           emitPool(idx, outNodeId, inShape, outShape, isAvg = true, avgShift = log2Up(ap.poolSize), hIn = 1, wIn = inShape(0), hOut = 1, wOut = outShape(0), kH = 1, kW = ap.poolSize, stride = ap.stride); idx + 1
         case a: Add =>
+          ensureLoaded(a.a, Set(a.b))
+          ensureLoaded(a.b, Set(a.a))
           val dstB = allocDst(shapeToSramWords(outShape, macK), outNodeId, Set(a.a, a.b))
           passes += VpuAluPassDesc(VecAluOp.Add, nodeWordAddrs(a.a), nodeWordAddrs(a.b), dstB, shapeToSramWords(outShape, macK), outShape.product, 0)
           nodeWordAddrs(outNodeId) = dstB; arena.releaseDead(idx); idx + 1
         case lr: LeakyReLU =>
+          ensureLoaded(idx, Set.empty)
           emitUnaryAlu(idx, outNodeId, outShape, VecAluOp.LeakyRelu, lr.shift); idx + 1
         case _: ReLU =>
+          ensureLoaded(idx, Set.empty)
           emitUnaryAlu(idx, outNodeId, outShape, VecAluOp.Relu, 0); idx + 1
         case _: Sigmoid | _: Tanh =>
+          ensureLoaded(idx, Set.empty)
           val fn = if (spec.isInstanceOf[Sigmoid]) SfuFunc.Sigmoid else SfuFunc.Tanh
           val words = shapeToSramWords(outShape, macK)
           val dstB = allocDst(words, outNodeId, Set(idx))
           passes += VpuSfuPassDesc(fn, nodeWordAddrs(idx), dstB, words, outShape.product)
           nodeWordAddrs(outNodeId) = dstB; arena.releaseDead(idx); idx + 1
         case _: Softmax =>
+          ensureLoaded(idx, Set.empty)
           emitRowNorm(idx, outNodeId, inShape, outShape, isLayerNorm = false, inShape.last); idx + 1
         case ln: LayerNorm1D =>
+          ensureLoaded(idx, Set.empty)
           emitRowNorm(idx, outNodeId, inShape, outShape, isLayerNorm = true, ln.features); idx + 1
         case other =>
           throw new IllegalArgumentException(s"FoldedPlanner: unsupported LayerSpec ${other.getClass.getSimpleName}")
@@ -369,7 +408,7 @@ object FoldedPlanner {
     }
 
     private def emitFlatten(idx: Int, outNodeId: Int, inShape: Seq[Int], outShape: Seq[Int]): Unit = {
-      val inBase = nodeWordAddrs(idx)
+      val inBase = ensureLoaded(idx, Set.empty)
       if (inShape.length == 3 && (inShape(0) * inShape(1) > 1) && (inShape(2) % macK != 0)) {
         features.needCompact = true
         val dstAddr = allocDst(shapeToSramWords(outShape, macK), outNodeId, Set(idx))
@@ -377,6 +416,7 @@ object FoldedPlanner {
           channels = inShape(2), cChunks = (inShape(2) + macK - 1) / macK)
         nodeWordAddrs(outNodeId) = dstAddr
       } else {
+        arena.aliasNode(idx, outNodeId, nodeLastUse(outNodeId))
         nodeWordAddrs(outNodeId) = inBase
       }
       arena.releaseDead(idx)
@@ -397,9 +437,10 @@ object FoldedPlanner {
     ): Unit = {
       val ch   = outShape.last
       val cc   = (ch + macK - 1) / macK
+      val inB  = ensureLoaded(idx, Set.empty)
       val dstW = shapeToSramWords(outShape, macK)
       val dstB = allocDst(dstW, outNodeId, Set(idx))
-      passes += Pool2dPassDesc(isAvg, avgShift, nodeWordAddrs(idx), hIn, wIn, cc, dstB, hOut, wOut, kH, kW, stride)
+      passes += Pool2dPassDesc(isAvg, avgShift, inB, hIn, wIn, cc, dstB, hOut, wOut, kH, kW, stride)
       nodeWordAddrs(outNodeId) = dstB
       arena.releaseDead(idx)
     }
@@ -445,7 +486,7 @@ object FoldedPlanner {
       val cChunks     = (inC + macK - 1) / macK
       val totalChunks = kH * kW * cChunks
       val dstRowWords = (nTot + macK - 1) / macK
-      val inBase      = nodeWordAddrs(idx)
+      val inBase      = ensureLoaded(idx, Set.empty)
       val dstBase     = allocDst(mTot * dstRowWords, effOutNodeId, Set(idx))
 
       val wIs4Bit    = specW4 || p.isW4
@@ -491,6 +532,7 @@ object FoldedPlanner {
 
       nodeWordAddrs(outNodeId) = dstBase
       if (fuseRelu) {
+        arena.aliasNode(effOutNodeId, outNodeId, nodeLastUse(outNodeId))
         nodeWordAddrs(idx + 2) = dstBase
         arena.releaseDead(idx + 1)
         idx + 2
@@ -523,7 +565,14 @@ object FoldedPlanner {
     val (nodeShapes, nodeLastUse) = inferShapesAndLiveness(inputShape, modelSpec)
     val budgetWords = (engineCfg.onChipSramBudgetBytes * 2 / 3) / wordBytes
     val maxSingleTensorWords = nodeShapes.map(sh => shapeToSramWords(sh, macK)).max max 16
-    val sramAWords = budgetWords max (maxSingleTensorWords * 2)
+    val minLayerLiveWords = modelSpec.zipWithIndex.map { case (spec, idx) =>
+      val inW = spec match {
+        case a: Add => shapeToSramWords(nodeShapes(a.a), macK) + shapeToSramWords(nodeShapes(a.b), macK)
+        case _      => shapeToSramWords(nodeShapes(idx), macK)
+      }
+      inW + shapeToSramWords(nodeShapes(idx + 1), macK)
+    }.foldLeft(maxSingleTensorWords * 2)(_ max _)
+    val sramAWords = budgetWords max minLayerLiveWords
 
     val features = new FeatureAccumulator(inputShape, engineCfg, isFloat, elemBits, accBits, logBase, sramAWords)
     for ((spec, idx) <- modelSpec.zipWithIndex) {
@@ -548,7 +597,8 @@ object FoldedPlanner {
       outputWords = shapeToSramWords(nodeShapes.last, macK),
       hwProfile = profile,
       passes = scheduler.passes.toSeq,
-      totalBlobBytes = scheduler.ddrCursor
+      totalBlobBytes = scheduler.ddrCursor,
+      totalSpillBytes = scheduler.spillCursor
     )
   }
 }
