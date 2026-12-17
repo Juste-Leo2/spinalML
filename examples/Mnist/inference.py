@@ -32,18 +32,150 @@ CMD_VERSION     = 0x56  # 'V'
 DEFAULT_PORT = "COM8" if sys.platform == "win32" else "/dev/ttyUSB0"
 DEFAULT_BAUD = 115200
 RUNTIME_PORT = DEFAULT_PORT
+RUNTIME_ENGINE = "folded"  # "folded" (MnistFolded I8 DDR3) or "dataflow" (legacy FP8)
+
+FOLDED_SHIFT0 = 9
+FOLDED_MUL0 = 1536       # gain0 = 1536 / 512 = 3.0
+FOLDED_SHIFT1 = 10
+FOLDED_OUT_GAIN = 4.0    # int8 logits scaled by 4.0
 
 IMG_BASE_ADDR    = 0x10000  # Virtual BRAM index 0
 WEIGHT_BASE_ADDR = 0x20000  # Virtual BRAM index 2048
 NUM_CLASSES      = 10
 
 # State tracking for uploaded weights
-_WEIGHTS_LOADED_PORT = None
+_WEIGHTS_LOADED_KEY = None
 
 # Load pre-quantized weights from Mnist_weights.npz
 WEIGHTS_FILE = Path(__file__).parent / "Mnist_weights.npz"
 MODEL_DATA = None
 HARDWARE_PAYLOAD = None
+FOLDED_PAYLOAD = None
+FOLDED_PARAMS = None
+
+
+def _align_up(val: int, align: int) -> int:
+    return ((val + align - 1) // align) * align
+
+
+def _rne_shift(val: int, shift: int) -> int:
+    """Bit-exact replica of PostQuantMath.runtimeShiftRound (RNE)."""
+    if shift <= 0:
+        return int(val)
+    raw = val >> shift
+    guard = (val >> (shift - 1)) & 1
+    sticky = (val & ((1 << (shift - 1)) - 1)) != 0 if shift >= 2 else False
+    return raw + (1 if (guard and (sticky or (raw & 1))) else 0)
+
+
+def _quantize_folded_mnist(model_data: dict) -> dict:
+    """Quantizes float FC weights/biases into W4A8 integer params matching Model.scala shifts."""
+    fcW = model_data["fcW"]
+    fcB = model_data["fcB"]
+    convScale = float(model_data["convScale"])
+    gain0 = FOLDED_MUL0 / float(1 << FOLDED_SHIFT0)
+    act_scale = convScale / gain0
+
+    w_steps = np.maximum(np.max(np.abs(fcW), axis=1), 1e-6) / 7.0
+    fcWq = np.clip(np.round(fcW / w_steps[:, None]), -7, 7).astype(np.int32)
+    mul1 = np.round(w_steps * act_scale * FOLDED_OUT_GAIN * float(1 << FOLDED_SHIFT1)).astype(np.int32)
+    bq = np.round(fcB / (w_steps * act_scale)).astype(np.int32)
+    return {"fcWq": fcWq, "fcBq": bq, "mul1": mul1}
+
+
+def _pack_w4_word_into(buf: bytearray, offset: int, w_vals_4x4: list):
+    """Packs a 4x4 (macN=4, macK=4) 4-bit nibble tile into 8 bytes (little-endian nibbles)."""
+    for elem_idx, w_val in enumerate(w_vals_4x4):
+        byte_off = offset + (elem_idx // 2)
+        nib = int(w_val) & 0xF
+        if (elem_idx & 1) == 0:
+            buf[byte_off] = (buf[byte_off] & 0xF0) | nib
+        else:
+            buf[byte_off] = (buf[byte_off] & 0x0F) | (nib << 4)
+
+
+def _build_folded_mnist_payload(model_data: dict, fparams: dict) -> bytes:
+    """
+    Packs Conv2D(1->2, 5x5) + Linear(288->10) in exact FoldedPlan.buildWeightBlob DDR layout
+    for EngineConfig.tang20kCompact (macN=4, macK=4, tileMax=(32,32,64), axiBytes=16).
+    """
+    convWq = model_data["convWq"]
+    convBq = model_data["convBq"]
+    fcWq = fparams["fcWq"]
+    fcBq = fparams["fcBq"]
+    mul1 = fparams["mul1"]
+
+    macN, macK, axi_bytes = 4, 4, 16
+    max_tile_m, max_chunks_k = 32, 16
+    word_bytes = 8
+
+    # Compute exact total size
+    # Conv2D: mTot=576 (18 M-tiles), nTot=2 (1 N-tile, nGrps=1), kTiles=2 (16 + 9)
+    conv_pass_sizes = []
+    for _m in range(0, 576, max_tile_m):
+        for cur_chunks in (16, 9):
+            w_align = _align_up(1 * cur_chunks * word_bytes, axi_bytes)
+            bs_align = _align_up(2 * 8, axi_bytes)
+            conv_pass_sizes.append((w_align, w_align + bs_align))
+    # Linear: mTot=1, nTot=10 (nGrps=3), kTiles=5 (16,16,16,16,8)
+    lin_pass_sizes = []
+    for cur_chunks in (16, 16, 16, 16, 8):
+        w_align = _align_up(3 * cur_chunks * word_bytes, axi_bytes)
+        bs_align = _align_up(10 * 8, axi_bytes)
+        lin_pass_sizes.append((w_align, w_align + bs_align))
+
+    total_bytes = sum(t for _, t in conv_pass_sizes) + sum(t for _, t in lin_pass_sizes)
+    blob = bytearray(total_bytes)
+    ddr_cursor = 0
+
+    # 1. Conv2D passes: nStart=0, mStart=0..544 step 32, kt=0..1
+    p_idx = 0
+    for _m in range(0, 576, max_tile_m):
+        for k_off, cur_chunks in ((0, 16), (16, 9)):
+            w_align, w_total = conv_pass_sizes[p_idx]
+            p_idx += 1
+            cursor = ddr_cursor
+            for kc in range(cur_chunks):
+                tap = k_off + kc
+                vals = []
+                for n in range(macN):
+                    for k in range(macK):
+                        if n < 2 and k == 0 and tap < 25:
+                            vals.append(int(convWq[n, tap]))
+                        else:
+                            vals.append(0)
+                _pack_w4_word_into(blob, cursor, vals)
+                cursor += word_bytes
+            bs_cursor = ddr_cursor + w_align
+            for n in range(2):
+                struct.pack_into("<ii", blob, bs_cursor + n * 8, int(convBq[n]), FOLDED_MUL0)
+            ddr_cursor += w_total
+
+    # 2. Linear passes: nStart=0, mStart=0, kt=0..4
+    for kt_idx, (k_off, cur_chunks) in enumerate(((0, 16), (16, 16), (32, 16), (48, 16), (64, 8))):
+        w_align, w_total = lin_pass_sizes[kt_idx]
+        cursor = ddr_cursor
+        for ng in range(3):
+            for kc in range(cur_chunks):
+                kc_global = k_off + kc
+                vals = []
+                for n in range(macN):
+                    out_col = ng * macN + n
+                    for k in range(macK):
+                        k_idx = kc_global * macK + k
+                        if out_col < 10 and k_idx < 288:
+                            vals.append(int(fcWq[out_col, k_idx]))
+                        else:
+                            vals.append(0)
+                _pack_w4_word_into(blob, cursor, vals)
+                cursor += word_bytes
+        bs_cursor = ddr_cursor + w_align
+        for n in range(10):
+            struct.pack_into("<ii", blob, bs_cursor + n * 8, int(fcBq[n]), int(mul1[n]))
+        ddr_cursor += w_total
+
+    return bytes(blob)
+
 
 def _pad_payload_128(raw: bytes) -> bytes:
     """Re-pads the 64-bit (8 B beat) MNIST payload to 128-bit (16 B beat) DDR3 alignment."""
@@ -65,7 +197,13 @@ if WEIGHTS_FILE.exists():
         }
         if "hardware_payload" in data:
             HARDWARE_PAYLOAD = _pad_payload_128(bytes(data["hardware_payload"]))
-        print(f"[INFO] Loaded model weights from {WEIGHTS_FILE.name} (hardware payload: {len(HARDWARE_PAYLOAD) if HARDWARE_PAYLOAD else 0} bytes)")
+        FOLDED_PARAMS = _quantize_folded_mnist(MODEL_DATA)
+        FOLDED_PAYLOAD = _build_folded_mnist_payload(MODEL_DATA, FOLDED_PARAMS)
+        print(
+            f"[INFO] Loaded weights from {WEIGHTS_FILE.name} "
+            f"(dataflow={len(HARDWARE_PAYLOAD) if HARDWARE_PAYLOAD else 0}B, "
+            f"folded={len(FOLDED_PAYLOAD)}B)"
+        )
     except Exception as e:
         print(f"[WARNING] Could not load local weights: {e}")
 
@@ -215,23 +353,30 @@ def upload_memory_bytes(ser, base_addr: int, data: bytes):
         time.sleep(0.002)
 
 
+def _active_payload():
+    return FOLDED_PAYLOAD if RUNTIME_ENGINE == "folded" else HARDWARE_PAYLOAD
+
+
 def ensure_weights_uploaded(ser, port: str):
-    """Ensures model weights are loaded to FPGA BRAM at 0x20000."""
-    global _WEIGHTS_LOADED_PORT
-    if _WEIGHTS_LOADED_PORT == port:
+    """Ensures model weights for the active engine are loaded to FPGA DDR3 at 0x20000."""
+    global _WEIGHTS_LOADED_KEY
+    key = (port, RUNTIME_ENGINE)
+    if _WEIGHTS_LOADED_KEY == key:
         return False  # Already loaded
 
-    if HARDWARE_PAYLOAD is None:
-        raise RuntimeError("Hardware weight payload not found in Mnist_weights.npz.")
+    payload = _active_payload()
+    if payload is None:
+        raise RuntimeError(f"Hardware weight payload not found for engine '{RUNTIME_ENGINE}'.")
 
-    upload_memory_bytes(ser, WEIGHT_BASE_ADDR, HARDWARE_PAYLOAD)
-    _WEIGHTS_LOADED_PORT = port
+    upload_memory_bytes(ser, WEIGHT_BASE_ADDR, payload)
+    _WEIGHTS_LOADED_KEY = key
     return True
 
 
 def infer_on_hardware(raw_bytes: bytes, port: str = DEFAULT_PORT, baud: int = DEFAULT_BAUD):
     """
-    Transmits input image to Tang Primer 20K FPGA over UART and reads back 10 FP8 logits.
+    Transmits input image to Tang Primer 20K FPGA over UART and reads back 10 logits.
+    Supports both GemmFolded (signed int8 logits) and legacy dataflow (FP8 E4M3 logits).
     """
     if not HAS_SERIAL:
         raise RuntimeError("pyserial is not installed.")
@@ -251,7 +396,7 @@ def infer_on_hardware(raw_bytes: bytes, port: str = DEFAULT_PORT, baud: int = DE
         # 2. Ensure weights are present at 0x20000
         weights_loaded_just_now = ensure_weights_uploaded(ser, port)
 
-        # 3. Upload 28x28 Input Image (784 bytes) to BRAM at 0x10000 ('W')
+        # 3. Upload 28x28 Input Image (784 bytes) at 0x10000 ('W')
         upload_memory_bytes(ser, IMG_BASE_ADDR, raw_bytes)
 
         # 4. Configure CSRs
@@ -265,8 +410,8 @@ def infer_on_hardware(raw_bytes: bytes, port: str = DEFAULT_PORT, baud: int = DE
         ser.flush()
         time.sleep(0.002)
 
-        # CSR 0x30: Runtime Dequantization Scale (FP8 E4M3 encoded)
-        if MODEL_DATA and "convScale" in MODEL_DATA:
+        # CSR 0x30: Runtime Dequantization Scale (FP8 E4M3 encoded, dataflow only)
+        if RUNTIME_ENGINE == "dataflow" and MODEL_DATA and "convScale" in MODEL_DATA:
             scale_code = encode_e4m3(MODEL_DATA["convScale"])
             ser.write(bytes([CMD_CSR_WRITE]) + struct.pack("<II", 0x30, scale_code))
             ser.flush()
@@ -276,7 +421,7 @@ def infer_on_hardware(raw_bytes: bytes, port: str = DEFAULT_PORT, baud: int = DE
         ser.write(bytes([CMD_CSR_WRITE]) + struct.pack("<II", 0x00, 0x01))
         ser.flush()
 
-        # Wait for inference completion (~0.3 ms at 27 MHz)
+        # Wait for inference completion (~0.9 ms folded / ~0.3 ms dataflow at 27 MHz)
         time.sleep(0.02)
 
         # 5. Read 10 Output Logits ('R')
@@ -286,8 +431,13 @@ def infer_on_hardware(raw_bytes: bytes, port: str = DEFAULT_PORT, baud: int = DE
         if len(logits_raw) != NUM_CLASSES:
             raise TimeoutError(f"Expected {NUM_CLASSES} bytes, received {len(logits_raw)}")
 
-        # Decode FP8 (E4M3) logits
-        logits = np.array([decode_e4m3(b) for b in logits_raw], dtype=np.float32)
+        if RUNTIME_ENGINE == "folded":
+            logits = np.array(
+                [struct.unpack("b", bytes([b]))[0] / FOLDED_OUT_GAIN for b in logits_raw],
+                dtype=np.float32,
+            )
+        else:
+            logits = np.array([decode_e4m3(b) for b in logits_raw], dtype=np.float32)
         return logits, weights_loaded_just_now
     finally:
         ser.close()
@@ -295,13 +445,44 @@ def infer_on_hardware(raw_bytes: bytes, port: str = DEFAULT_PORT, baud: int = DE
 
 def infer_locally_numpy(pix_28x28: np.ndarray) -> np.ndarray:
     """
-    Bit-exact software replica of the W4A8 hardware accelerator forward pass.
+    Bit-exact software replica of the active hardware accelerator forward pass.
     """
     if MODEL_DATA is None:
         return np.zeros(NUM_CLASSES, dtype=np.float32)
 
     convWq = MODEL_DATA["convWq"]
     convBq = MODEL_DATA["convBq"]
+
+    if RUNTIME_ENGINE == "folded":
+        if FOLDED_PARAMS is None:
+            return np.zeros(NUM_CLASSES, dtype=np.float32)
+        pix_i32 = pix_28x28.astype(np.int32)
+        conv_q = np.zeros((2, 24, 24), dtype=np.int32)
+        for c in range(2):
+            w = convWq[c].reshape(5, 5).astype(np.int32)
+            bias = int(convBq[c])
+            for y in range(24):
+                for x in range(24):
+                    acc = int(np.sum(pix_i32[y:y+5, x:x+5] * w)) + bias
+                    s = _rne_shift(acc * FOLDED_MUL0, FOLDED_SHIFT0)
+                    conv_q[c, y, x] = max(0, min(127, s))
+
+        acts = np.array(
+            [int(np.max(conv_q[c, 2*i:2*i+2, 2*j:2*j+2]))
+             for i in range(12) for j in range(12) for c in range(2)],
+            dtype=np.int32,
+        )
+        fcWq = FOLDED_PARAMS["fcWq"]
+        fcBq = FOLDED_PARAMS["fcBq"]
+        mul1 = FOLDED_PARAMS["mul1"]
+        logits = np.zeros(NUM_CLASSES, dtype=np.float32)
+        for c in range(NUM_CLASSES):
+            acc = int(np.sum(acts * fcWq[c])) + int(fcBq[c])
+            s = _rne_shift(acc * int(mul1[c]), FOLDED_SHIFT1)
+            q_out = max(-128, min(127, s))
+            logits[c] = q_out / FOLDED_OUT_GAIN
+        return logits
+
     fcW = MODEL_DATA["fcW"]
     fcB = MODEL_DATA["fcB"]
     convScale = MODEL_DATA["convScale"]
@@ -377,7 +558,7 @@ def classify_digit(image_input, port_name):
 
 def test_or_initialize_fpga(port_name):
     """Pings the FPGA UART bridge and preloads weights."""
-    global _WEIGHTS_LOADED_PORT
+    global _WEIGHTS_LOADED_KEY
     if not HAS_SERIAL:
         return "pyserial not installed."
     try:
@@ -400,14 +581,15 @@ def test_or_initialize_fpga(port_name):
         st_byte = st_resp[0] if st_resp else 0
 
         # Upload weights
-        if HARDWARE_PAYLOAD is not None:
-            upload_memory_bytes(ser, WEIGHT_BASE_ADDR, HARDWARE_PAYLOAD)
-            _WEIGHTS_LOADED_PORT = port_name
+        payload = _active_payload()
+        if payload is not None:
+            upload_memory_bytes(ser, WEIGHT_BASE_ADDR, payload)
+            _WEIGHTS_LOADED_KEY = (port_name, RUNTIME_ENGINE)
             ser.close()
-            return f"CONNECTED & READY: Tang Primer 20K on {port_name} (Status: 0x{st_byte:02X}, Weights: {len(HARDWARE_PAYLOAD)}B loaded at 0x20000)"
+            return f"CONNECTED & READY ({RUNTIME_ENGINE}): Tang Primer 20K on {port_name} (Status: 0x{st_byte:02X}, Weights: {len(payload)}B loaded at 0x20000)"
         else:
             ser.close()
-            return f"CONNECTED: Tang Primer 20K on {port_name} (Warning: hardware payload missing)"
+            return f"CONNECTED ({RUNTIME_ENGINE}): Tang Primer 20K on {port_name} (Warning: hardware payload missing)"
     except Exception as e:
         return f"FAILED: {e}"
 
@@ -632,7 +814,7 @@ def create_demo():
 
 
 def main():
-    global RUNTIME_PORT
+    global RUNTIME_PORT, RUNTIME_ENGINE
     parser = argparse.ArgumentParser(
         description="SpinalML MNIST demo: Tang Primer 20K hardware vs NumPy reference."
     )
@@ -642,9 +824,12 @@ def main():
                         help="Skip the terminal baseline entirely")
     parser.add_argument("--port", default=None,
                         help=f"UART port for the baseline and the UI default (default: {DEFAULT_PORT})")
+    parser.add_argument("--engine", choices=["folded", "dataflow"], default="folded",
+                        help="Bitstream engine mode: 'folded' (MnistFolded I8, default) or 'dataflow' (legacy FP8)")
     parser.add_argument("--save-results", default=None, metavar="JSON",
                         help="Write baseline logits/predictions (use it to A/B two bitstreams)")
     args = parser.parse_args()
+    RUNTIME_ENGINE = args.engine
 
     baseline_port = None
     if args.selftest_only or not args.no_selftest:
