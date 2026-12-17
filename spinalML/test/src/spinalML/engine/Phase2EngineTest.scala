@@ -541,6 +541,10 @@ class Phase2EngineTest extends AnyFunSuite {
       dut.io.addrCmd.padLeft #= pl0
       dut.io.addrCmd.yOutStart #= 0
       dut.io.addrCmd.xOutStart #= 0
+      dut.io.addrCmd.cStart #= 0
+      dut.io.addrCmd.kxStart #= 0
+      dut.io.addrCmd.kyStart #= 0
+      dut.io.addrCmd.kStart #= 0
 
       dut.io.cmd.valid #= true
       dut.io.cmd.payload.curM #= ho0 * wo0
@@ -645,6 +649,10 @@ class Phase2EngineTest extends AnyFunSuite {
       dut.io.addrCmd.padLeft #= 0
       dut.io.addrCmd.yOutStart #= 0
       dut.io.addrCmd.xOutStart #= 0
+      dut.io.addrCmd.cStart #= 0
+      dut.io.addrCmd.kxStart #= 0
+      dut.io.addrCmd.kyStart #= 0
+      dut.io.addrCmd.kStart #= 0
 
       dut.io.cmd.valid #= true
       dut.io.cmd.payload.curM #= ho1 * wo1
@@ -737,6 +745,7 @@ class Phase2EngineTest extends AnyFunSuite {
       dut.io.addrCmd.isLinear #= true
       dut.io.addrCmd.baseAddr #= linBase
       dut.io.addrCmd.cChunks #= linChunks
+      dut.io.addrCmd.kStart #= 0
 
       dut.io.cmd.valid #= true
       dut.io.cmd.payload.curM #= linM

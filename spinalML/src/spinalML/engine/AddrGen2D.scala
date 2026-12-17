@@ -57,6 +57,10 @@ case class AddrGen2DCmd(cfg: AddrGen2DConfig) extends Bundle {
   val padLeft     = UInt(cfg.padLW bits)
   val yOutStart   = UInt(cfg.hOutW bits)
   val xOutStart   = UInt(cfg.wOutW bits)
+  val cStart      = UInt(cfg.cChunkW bits)
+  val kxStart     = UInt(cfg.kWW bits)
+  val kyStart     = UInt(cfg.kHW bits)
+  val kStart      = UInt(cfg.cChunkW + cfg.kWW + cfg.kHW bits) // flattened kChunk base for multi-K Linear/Conv2D tiling
 }
 
 /**
@@ -101,6 +105,10 @@ case class AddrGen2D[T <: Data](
   cmdReg.padLeft.init(0)
   cmdReg.yOutStart.init(0)
   cmdReg.xOutStart.init(0)
+  cmdReg.cStart.init(0)
+  cmdReg.kxStart.init(0)
+  cmdReg.kyStart.init(0)
+  cmdReg.kStart.init(0)
 
   val active      = RegInit(False)
   val latchedRow  = Reg(UInt(rowW bits)) init (0)
@@ -118,11 +126,11 @@ case class AddrGen2D[T <: Data](
   val effX = Mux(isNextRow, nextXOutReg, xOutReg)
   val effY = Mux(isNextRow, nextYOutReg, yOutReg)
 
-  // Effective (cChunk, kx, ky): kChunk === 0 cleanly restarts kernel tap at (0, 0, 0)
+  // Effective (cChunk, kx, ky): kChunk === 0 cleanly restarts kernel tap at (cStart, kxStart, kyStart)
   val kIsZero = io.aPort.kChunk === 0
-  val effC    = Mux(kIsZero, U(0, addrCfg.cChunkW bits), cCntReg)
-  val effKx   = Mux(kIsZero, U(0, addrCfg.kWW bits), kxCntReg)
-  val effKy   = Mux(kIsZero, U(0, addrCfg.kHW bits), kyCntReg)
+  val effC    = Mux(kIsZero, cmdReg.cStart, cCntReg)
+  val effKx   = Mux(kIsZero, cmdReg.kxStart, kxCntReg)
+  val effKy   = Mux(kIsZero, cmdReg.kyStart, kyCntReg)
 
   // Signed 2D input coordinates + OOB padding check
   val iySigned = ((effY * cmdReg.strideH).resize(coordW).intoSInt +
@@ -147,7 +155,7 @@ case class AddrGen2D[T <: Data](
 
   val linearAddr = (cmdReg.baseAddr +
     (io.aPort.row * cmdReg.cChunks).resize(addrCfg.memAddrW) +
-    io.aPort.kChunk.resize(addrCfg.memAddrW)).resize(addrCfg.memAddrW)
+    (io.aPort.kChunk + cmdReg.kStart).resize(addrCfg.memAddrW)).resize(addrCfg.memAddrW)
 
   val effOob  = !cmdReg.isLinear && convOob
   val effAddr = Mux(cmdReg.isLinear, linearAddr, convAddr)
@@ -194,8 +202,8 @@ case class AddrGen2D[T <: Data](
     nextXOutReg := Mux(wrap0, U(0, addrCfg.wOutW bits), x0Next.resize(addrCfg.wOutW))
     nextYOutReg := Mux(wrap0, (io.cmd.yOutStart + 1).resize(addrCfg.hOutW), io.cmd.yOutStart)
 
-    cCntReg  := 0
-    kxCntReg := 0
-    kyCntReg := 0
+    cCntReg  := io.cmd.cStart
+    kxCntReg := io.cmd.kxStart
+    kyCntReg := io.cmd.kyStart
   }
 }
