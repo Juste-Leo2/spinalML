@@ -445,6 +445,7 @@ def _prepare_sources_and_constraints(
     top_name: Optional[str],
     cst_override: Optional[Path],
     log_file: Any,
+    engine: Optional[str] = None,
 ) -> Tuple[Optional[List[Path]], Optional[str], Optional[Path]]:
     """Resolves source files, compiles .scala if needed, detects top module and adapts CST constraints."""
     if src is not None:
@@ -490,7 +491,8 @@ def _prepare_sources_and_constraints(
                 word_width=None,
                 bram_words=None,
                 no_dsp=no_dsp,
-                rounding=rounding
+                rounding=rounding,
+                engine=engine
             )
         except typer.Exit as te:
             if te.exit_code != 0:
@@ -798,7 +800,8 @@ def run_build(
     pnr_only: bool = False,
     clk_override: Optional[str] = None,
     no_dsp: bool = False,
-    rounding: Optional[str] = None
+    rounding: Optional[str] = None,
+    engine: Optional[str] = None
 ) -> int:
     """
     Orchestrates the entire hardware build pipeline:
@@ -844,7 +847,8 @@ def run_build(
         rounding=rounding,
         top_name=top_name,
         cst_override=cst_override,
-        log_file=log_file
+        log_file=log_file,
+        engine=engine
     )
     if v_files is None or actual_top is None or adapted_cst is None:
         log_file.close()

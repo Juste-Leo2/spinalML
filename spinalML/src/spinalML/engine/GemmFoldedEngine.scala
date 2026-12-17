@@ -684,11 +684,20 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
   val vpuRowIdx = Reg(UInt(prof.vecCfg.rowsW bits)) init (0)
 
   // AXI 32-bit packing for SRAM_A <-> AXI4
-  val a32PerWord = aWordBits / 32
-  val a32BufCap  = (a32PerWord max axiChunksPerBeat max 2)
-  val a32Buf     = Vec(Reg(Bits(32 bits)) init (0), a32BufCap)
-  val a32Cnt     = Reg(UInt(log2Up(a32BufCap + 1) bits)) init (0)
-  val wAxiBuf    = Reg(Bits(axiDataW bits)) init (0)
+  val a32PerWord    = aWordBits / 32
+  val a32BufCap     = (a32PerWord max axiChunksPerBeat max 2)
+  val a32Buf        = Vec(Reg(Bits(32 bits)) init (0), a32BufCap)
+  val a32Cnt        = Reg(UInt(log2Up(a32BufCap + 1) bits)) init (0)
+  val inChannels    = if (plan.inputShape.length >= 2) plan.inputShape.last else plan.inputShape.headOption.getOrElse(1)
+  val inDenseUnpack = (inChannels % macK) != 0
+  val inDenseElems  = plan.inputShape.product
+  val elemsPer32    = 32 / elemBits
+  val inElemSub     = if (inDenseUnpack) Reg(UInt(log2Up(elemsPer32 max 2) bits)) init (0) else null
+  val inChanCnt     = if (inDenseUnpack) Reg(UInt(log2Up(inChannels + 1) bits)) init (0) else null
+  val inSubK        = if (inDenseUnpack) Reg(UInt(log2Up(macK + 1) bits)) init (0) else null
+  val inElemDone    = if (inDenseUnpack) Reg(UInt(log2Up(inDenseElems + 1) bits)) init (0) else null
+  val inWordBuf     = if (inDenseUnpack) Vec(Reg(Bits(elemBits bits)) init (0), macK) else null
+  val wAxiBuf       = Reg(Bits(axiDataW bits)) init (0)
   val wChunkCnt  = Reg(UInt(log2Up(axiChunksPerBeat max 2) bits)) init (0)
   val wBufValid  = RegInit(False)
 
@@ -705,7 +714,13 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
     }
 
     val stateLoadInput: State = new State {
-      onEntry { cntA := 0; a32Cnt := 0; phase := 0 }
+      onEntry {
+        cntA := 0; a32Cnt := 0; phase := 0
+        if (inDenseUnpack) {
+          inElemSub := 0; inChanCnt := 0; inSubK := 0; inElemDone := 0
+          inWordBuf.foreach(_ := 0)
+        }
+      }
       whenIsActive {
         val targetWords = U(plan.inputWords, sramAddrW + 1 bits)
         when(!io.loadFromDdr) {
@@ -721,46 +736,98 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
             }
           }
         } otherwise {
-          // AXI4 input fetch
-          val total32    = U(plan.inputWords * a32PerWord, 20 bits)
-          val totalBeats = ((total32 +^ U(axiChunksPerBeat - 1)) / U(axiChunksPerBeat)).resize(17 bits)
-          when(phase === 0) {
-            axiReader.io.cmd.valid         := !rBufValid
-            axiReader.io.cmd.payload.addr  := io.inputDdrAddr
-            axiReader.io.cmd.payload.beats := totalBeats
-            when(axiReader.io.cmd.fire) { phase := 1 }
-          } otherwise {
-            read32Stream.ready := True
-            when(read32Stream.fire) {
-              if (a32PerWord == 1) {
-                for (k <- 0 until macK) aWrData(k) := read32Stream.payload(k * elemBits, elemBits bits)
-                aWrEn   := True
-                aWrAddr := (U(plan.inputBaseWord, sramAddrW bits) + cntA.resize(sramAddrW)).resize(sramAddrW)
-                val nc = cntA + 1
-                cntA := nc
-                when(nc === targetWords.resized) { phase := 2 }
-              } else {
-                a32Buf(a32Cnt.resized) := read32Stream.payload
-                when(a32Cnt === U(a32PerWord - 1)) {
-                  a32Cnt := 0
-                  val full = Bits(aWordBits bits)
-                  for (i <- 0 until a32PerWord - 1) full(i * 32, 32 bits) := a32Buf(i)
-                  full((a32PerWord - 1) * 32, 32 bits) := read32Stream.payload
-                  for (k <- 0 until macK) aWrData(k) := full(k * elemBits, elemBits bits)
-                  aWrEn   := True
-                  aWrAddr := (U(plan.inputBaseWord, sramAddrW bits) + cntA.resize(sramAddrW)).resize(sramAddrW)
-                  val nc = cntA + 1
-                  cntA := nc
-                  when(nc === targetWords.resized) { phase := 2 }
-                } otherwise {
-                  a32Cnt := a32Cnt + 1
+          // AXI4 input fetch (supports both macK-aligned words and dense [H,W,C] DDR bytes)
+          if (!inDenseUnpack) {
+            val total32    = U(plan.inputWords * a32PerWord, 20 bits)
+            val totalBeats = ((total32 +^ U(axiChunksPerBeat - 1)) / U(axiChunksPerBeat)).resize(17 bits)
+            when(phase === 0) {
+              axiReader.io.cmd.valid         := !rBufValid
+              axiReader.io.cmd.payload.addr  := io.inputDdrAddr
+              axiReader.io.cmd.payload.beats := totalBeats
+              when(axiReader.io.cmd.fire) { phase := 1 }
+            } otherwise {
+              when(phase === 1) {
+                read32Stream.ready := True
+                when(read32Stream.fire) {
+                  if (a32PerWord == 1) {
+                    for (k <- 0 until macK) aWrData(k) := read32Stream.payload(k * elemBits, elemBits bits)
+                    aWrEn   := True
+                    aWrAddr := (U(plan.inputBaseWord, sramAddrW bits) + cntA.resize(sramAddrW)).resize(sramAddrW)
+                    val nc = cntA + 1
+                    cntA := nc
+                    when(nc === targetWords.resized) { phase := 2 }
+                  } else {
+                    a32Buf(a32Cnt.resized) := read32Stream.payload
+                    when(a32Cnt === U(a32PerWord - 1)) {
+                      a32Cnt := 0
+                      val full = Bits(aWordBits bits)
+                      for (i <- 0 until a32PerWord - 1) full(i * 32, 32 bits) := a32Buf(i)
+                      full((a32PerWord - 1) * 32, 32 bits) := read32Stream.payload
+                      for (k <- 0 until macK) aWrData(k) := full(k * elemBits, elemBits bits)
+                      aWrEn   := True
+                      aWrAddr := (U(plan.inputBaseWord, sramAddrW bits) + cntA.resize(sramAddrW)).resize(sramAddrW)
+                      val nc = cntA + 1
+                      cntA := nc
+                      when(nc === targetWords.resized) { phase := 2 }
+                    } otherwise {
+                      a32Cnt := a32Cnt + 1
+                    }
+                  }
                 }
               }
+              when(phase === 2 && !axiReader.io.axi.ar.valid && axiReader.io.cmd.ready) {
+                rBufValid := False
+                rChunkIdx := 0
+                goto(stateFetchInstr)
+              }
             }
-            when(phase === 2 && !axiReader.io.axi.ar.valid && axiReader.io.cmd.ready) {
-              rBufValid := False
-              rChunkIdx := 0
-              goto(stateFetchInstr)
+          } else {
+            val total32Val = (inDenseElems * elemBits + 31) / 32
+            val totalBeats = U((total32Val + axiChunksPerBeat - 1) / axiChunksPerBeat, 17 bits)
+            when(phase === 0) {
+              axiReader.io.cmd.valid         := !rBufValid
+              axiReader.io.cmd.payload.addr  := io.inputDdrAddr
+              axiReader.io.cmd.payload.beats := totalBeats
+              when(axiReader.io.cmd.fire) { phase := 1 }
+            } elsewhen(phase === 1) {
+              when(read32Stream.valid) {
+                val elBits = if (elemsPer32 == 1) read32Stream.payload(0, elemBits bits)
+                             else read32Stream.payload.subdivideIn(elemBits bits)(inElemSub.resized)
+                val nextBuf = Vec(Bits(elemBits bits), macK)
+                for (k <- 0 until macK) nextBuf(k) := inWordBuf(k)
+                nextBuf(inSubK.resized) := elBits
+
+                val isChanLast = inChanCnt === U(inChannels - 1)
+                val isWordFull = inSubK === U(macK - 1)
+                val flushWord  = isChanLast || isWordFull
+                val nextDone   = inElemDone + 1
+                val allDone    = nextDone === U(inDenseElems)
+
+                read32Stream.ready := (if (elemsPer32 == 1) True else (inElemSub === U(elemsPer32 - 1))) || allDone
+                when(flushWord) {
+                  aWrEn   := True
+                  aWrAddr := (U(plan.inputBaseWord, sramAddrW bits) + cntA.resize(sramAddrW)).resize(sramAddrW)
+                  aWrData := nextBuf
+                  cntA    := cntA + 1
+                  inWordBuf.foreach(_ := 0)
+                  inSubK  := 0
+                } otherwise {
+                  inWordBuf := nextBuf
+                  inSubK    := inSubK + 1
+                }
+                inChanCnt  := Mux(isChanLast, U(0, inChanCnt.getWidth bits), inChanCnt + 1)
+                inElemDone := nextDone
+                if (elemsPer32 > 1) {
+                  inElemSub := Mux(inElemSub === U(elemsPer32 - 1), U(0, inElemSub.getWidth bits), inElemSub + 1)
+                }
+                when(allDone) { phase := 2 }
+              }
+            } otherwise {
+              when(!axiReader.io.axi.ar.valid && axiReader.io.cmd.ready) {
+                rBufValid := False
+                rChunkIdx := 0
+                goto(stateFetchInstr)
+              }
             }
           }
         }

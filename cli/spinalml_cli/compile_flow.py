@@ -47,7 +47,7 @@ def resolve_rounding(rounding: Optional[str]) -> Tuple[Optional[str], str]:
 
 
 def unwrap_options(file, out, chain, soc, board, clk, baud, out_count,
-                   word_width, bram_words, no_dsp, rounding) -> dict:
+                   word_width, bram_words, no_dsp, rounding, engine=None) -> dict:
     """Unwraps typer options (supports programmatic OptionInfo values) + file/out setup."""
     opts = {
         "file": _unwrap(file),
@@ -62,6 +62,7 @@ def unwrap_options(file, out, chain, soc, board, clk, baud, out_count,
         "bram_words": _unwrap(bram_words, None),
         "no_dsp": _unwrap(no_dsp, False),
         "rounding": _unwrap(rounding, None),
+        "engine": _unwrap(engine, None),
     }
     if not opts["file"].exists():
         typer.echo(f"Error: File {file} does not exist.", err=True)
@@ -197,7 +198,32 @@ def build_autorunner(opts: dict, tgt: dict, entry: dict, workspace_src: Path) ->
             entry["content"],
             re.DOTALL,
         ))
-        acc_ctor_args = "axiConfig = cfg" if has_axi_cfg else ""
+        has_engine_cfg = bool(re.search(
+            r'(?:case\s+)?class\s+' + re.escape(comp_name) + r'\s*\([^)]*\bengineConfig\b',
+            entry["content"],
+            re.DOTALL,
+        ))
+        ctor_args = []
+        if has_axi_cfg:
+            ctor_args.append("axiConfig = cfg")
+        eng_opt = str(opts.get("engine")).strip().lower() if opts.get("engine") else None
+        if eng_opt:
+            engine_map = {
+                "dataflow": "spinalML.engine.EngineConfig.dataflow",
+                "folded": "spinalML.engine.EngineConfig.tang20kCompact",
+                "folded-compact": "spinalML.engine.EngineConfig.tang20kCompact",
+                "compact": "spinalML.engine.EngineConfig.tang20kCompact",
+                "folded-fast": "spinalML.engine.EngineConfig.tang20kFast",
+                "fast": "spinalML.engine.EngineConfig.tang20kFast",
+            }
+            if eng_opt not in engine_map:
+                typer.echo(f"Error: Unknown --engine '{eng_opt}'. Expected one of: {', '.join(engine_map.keys())}.", err=True)
+                raise typer.Exit(code=1)
+            if has_engine_cfg:
+                ctor_args.append(f"engineConfig = {engine_map[eng_opt]}")
+            elif eng_opt != "dataflow":
+                typer.echo(f"[Notice] --engine {eng_opt} requested, but {comp_name} does not expose engineConfig; using model default.", err=True)
+        acc_ctor_args = ", ".join(ctor_args)
         if ddr_cfg.get("present") and top_module == "TangPrimer20kDdr3SoC":
             soc_snippet = f"""
   println(s"[AutoRunner] Generating complete turnkey TangPrimer20kDdr3SoC top-level in '{target_dir}'...")
@@ -334,10 +360,11 @@ def run_compile(file: Path,
                 bram_words: Optional[int],
                 no_dsp: bool,
                 rounding: Optional[str],
-                run_tool: Callable[[str, List[str]], int]) -> None:
+                run_tool: Callable[[str, List[str]], int],
+                engine: Optional[str] = None) -> None:
     """Full `spinalml compile` flow (raises typer.Exit on failure)."""
     opts = unwrap_options(file, out, chain, soc, board, clk, baud, out_count,
-                          word_width, bram_words, no_dsp, rounding)
+                          word_width, bram_words, no_dsp, rounding, engine)
     tgt = resolve_target(opts)
     workspace_src, _ = prepare_workspace(opts)
     entry = detect_entrypoint(opts)

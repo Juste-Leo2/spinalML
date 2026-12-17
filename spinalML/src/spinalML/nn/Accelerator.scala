@@ -9,6 +9,7 @@ import spinal.lib.bus.amba4.axilite._
 import spinalML.tensors.Tensor
 import spinalML.memory.{DMAWriter, WriteRequest}
 import spinalML.Target
+import spinalML.engine.{EngineConfig, EngineMode, FoldedAcceleratorBackend, FoldedLayerParams}
 
 /**
  * Top-level wrapper that converts a generic `Sequential` model into a complete
@@ -43,7 +44,12 @@ class Accelerator[T <: Data](
   // Logical memory descriptor. Default = legacy map (on-chip, historical
   // bases, no fit check), so every existing model elaborates exactly
   // as before.
-  val memory: MemorySpec = MemorySpec.default
+  val memory: MemorySpec = MemorySpec.default,
+  // Execution engine configuration. Default `EngineConfig.dataflow` keeps
+  // the legacy `Sequential` + `DMAWriter` path untouched; `EngineMode.GemmFolded`
+  // switches to the bounded-area `GemmFoldedEngine` backend.
+  val engineConfig: EngineConfig = EngineConfig.dataflow,
+  val foldedParams: Map[Int, FoldedLayerParams] = Map.empty
 ) extends Component {
 
   val axiLiteConfig = AxiLite4Config(addressWidth = 8, dataWidth = 32)
@@ -51,37 +57,56 @@ class Accelerator[T <: Data](
   // Internal cast erasing the element type.
   val globalDataType = dataType.asInstanceOf[HardType[Data]]
 
-  val model = Sequential(globalDataType, inputShape, modelSpec, axiConfig,
-    weightResidency = weightResidencyCSR, tileHeight = tileHeight, temporal = temporal, inLanes = inLanes,
-    target = target)
+  private val isFolded = engineConfig.mode == EngineMode.GemmFolded
 
-  // On spilling models this writer shares the AXI write path with the
-  // spill drain writer through a 2:1 arbiter below — both leaves drop one ID
-  // bit for the route bit (mirror of the read-side routeBits in Sequential).
-  val spillActive = modelSpec.exists { case s: SpillableGEMM if s.spilling => true; case _ => false }
+  val model: Sequential = if (!isFolded) {
+    Sequential(globalDataType, inputShape, modelSpec, axiConfig,
+      weightResidency = weightResidencyCSR, tileHeight = tileHeight, temporal = temporal, inLanes = inLanes,
+      target = target)
+  } else null
+
+  val foldedBackend: FoldedAcceleratorBackend[Data] = if (isFolded) {
+    FoldedAcceleratorBackend(
+      dataType = globalDataType,
+      inputShape = inputShape,
+      modelSpec = modelSpec,
+      paramsByLayer = foldedParams,
+      engineConfig = engineConfig,
+      axiConfig = axiConfig
+    )
+  } else null
+
+  val spillActive = if (!isFolded) {
+    modelSpec.exists { case s: SpillableGEMM if s.spilling => true; case _ => false }
+  } else false
   if (spillActive)
     require(axiConfig.idWidth >= 1,
       s"Accelerator: axiConfig.idWidth (${axiConfig.idWidth}) leaves no route bit for the spill write arbiter")
   val dmaWriterCfg = if (spillActive) axiConfig.copy(idWidth = axiConfig.idWidth - 1) else axiConfig
-  val dmaWriter = DMAWriter(
-    dataType = model.finalType,
-    shape = model.finalShape,
-    inLanes = model.finalLanes,
-    axiConfig = dmaWriterCfg
-  )
+  val dmaWriter: DMAWriter[Data] = if (!isFolded) {
+    DMAWriter(
+      dataType = model.finalType,
+      shape = model.finalShape,
+      inLanes = model.finalLanes,
+      axiConfig = dmaWriterCfg
+    )
+  } else null
 
-  val outLanesAxi = axiConfig.dataWidth / model.finalType.getBitsWidth
-  val totalOutBeats = (model.finalShape.product + outLanesAxi - 1) / outLanesAxi
-  
+  private val outDataType   = if (!isFolded) model.finalType else globalDataType
+  private val outShapeEff   = if (!isFolded) model.finalShape else foldedBackend.plan.outputShape
+  private val outLanesEff   = if (!isFolded) model.finalLanes else 1
+  val outLanesAxi = axiConfig.dataWidth / outDataType.getBitsWidth
+  val totalOutBeats = (outShapeEff.product + outLanesAxi - 1) / outLanesAxi
+
   val io = new Bundle {
     // High-speed Master for DDR access (Read & Write)
     val axiMaster = master(Axi4(axiConfig))
-    
+
     // Low-speed Slave for CPU configuration
     val ctrlBus = slave(AxiLite4(axiLiteConfig))
-    
+
     // Output Stream for the final result
-    val outStream = master(cloneOf(model.io.outStream))
+    val outStream = master(Tensor(outDataType, outShapeEff, outLanesEff))
 
     // Accelerator status (UART bridge status byte): busy = inference in
     // flight, done = frame-complete pulse.
@@ -91,7 +116,7 @@ class Accelerator[T <: Data](
 
   val ctrlFactory = new AxiLite4SlaveFactory(io.ctrlBus)
 
-  // Register 0x20: Output Base Address (for DMAWriter write-back)
+  // Register 0x20: Output Base Address (for DMAWriter / folded write-back)
   val outAddrReg = ctrlFactory.createReadAndWrite(UInt(axiConfig.addressWidth bits), CsrMap.OutAddr, 0) init(0)
 
   // Register 0x24: Output Control (bit 0: writeToDdr enable)
@@ -99,8 +124,13 @@ class Accelerator[T <: Data](
   val writeToDdr = outCtrlReg(0)
 
   // Register 0x28: DMA Write Status (bit 0: busy, bit 1: done)
-  ctrlFactory.read(dmaWriter.io.busy, CsrMap.DmaStatus, 0)
-  ctrlFactory.read(dmaWriter.io.done, CsrMap.DmaStatus, 1)
+  if (!isFolded) {
+    ctrlFactory.read(dmaWriter.io.busy, CsrMap.DmaStatus, 0)
+    ctrlFactory.read(dmaWriter.io.done, CsrMap.DmaStatus, 1)
+  } else {
+    ctrlFactory.read(writeToDdr && foldedBackend.io.busy, CsrMap.DmaStatus, 0)
+    ctrlFactory.read(writeToDdr && foldedBackend.io.done, CsrMap.DmaStatus, 1)
+  }
 
   // Register 0x30: Runtime Dequantization Scale (for Cast layers with runtimeScale = true)
   val initialScaleBits: BigInt = {
@@ -116,83 +146,79 @@ class Accelerator[T <: Data](
     }
   }
   val dequantScaleReg = ctrlFactory.createReadAndWrite(Bits(32 bits), CsrMap.DequantScale, 0) init(B(initialScaleBits, 32 bits))
-  model.io.dequantScale.foreach(_ := dequantScaleReg)
-
-  // Read channels: connected to Sequential model
-  io.axiMaster.ar << model.io.axiMaster.ar
-  model.io.axiMaster.r << io.axiMaster.r
-
-  // Write channels: the final-output dmaWriter, plus the spill drain writer
-  // on spilling models. A 2:1 arbiter, never a mux-on-hope — the output
-  // writer may already hold an early address phase (commanded at START) while
-  // spill traffic is live; both are strictly ordered by fences, arbitration
-  // only serializes the AXI bursts. Legacy models keep the direct wiring
-  // below verbatim.
-  model.io.spillWrite match {
-    case Some(spillPort) =>
-      // Route buffer: each writer serializes its bursts (≤ a couple of
-      // outstanding B responses); 8 entries cover both with margin.
-      val spillWriteArb = Axi4WriteOnlyArbiter(axiConfig, 2,
-        routeBufferSize = 8, routeBufferLatency = 0,
-        routeBufferS2mPipe = false, routeBufferM2sPipe = false)
-      spillWriteArb.io.inputs(0) <> spillPort
-      spillWriteArb.io.inputs(1) <> dmaWriter.io.axiMaster
-      // Spill models always route writes (the spill writer is live during
-      // inference; the output writer sits idle unless commanded at START and
-      // writeToDdr routes its stream — same gating as the legacy path).
-      io.axiMaster.aw.valid := spillWriteArb.io.output.aw.valid
-      io.axiMaster.aw.payload := spillWriteArb.io.output.aw.payload
-      spillWriteArb.io.output.aw.ready := io.axiMaster.aw.ready
-
-      io.axiMaster.w.valid := spillWriteArb.io.output.w.valid
-      io.axiMaster.w.payload := spillWriteArb.io.output.w.payload
-      spillWriteArb.io.output.w.ready := io.axiMaster.w.ready
-
-      spillWriteArb.io.output.b.valid := io.axiMaster.b.valid
-      spillWriteArb.io.output.b.payload := io.axiMaster.b.payload
-      io.axiMaster.b.ready := spillWriteArb.io.output.b.ready
-    case None =>
-      when(writeToDdr) {
-        io.axiMaster.aw.valid := dmaWriter.io.axiMaster.aw.valid
-        io.axiMaster.aw.payload := dmaWriter.io.axiMaster.aw.payload
-        dmaWriter.io.axiMaster.aw.ready := io.axiMaster.aw.ready
-
-        io.axiMaster.w.valid := dmaWriter.io.axiMaster.w.valid
-        io.axiMaster.w.payload := dmaWriter.io.axiMaster.w.payload
-        dmaWriter.io.axiMaster.w.ready := io.axiMaster.w.ready
-
-        dmaWriter.io.axiMaster.b.valid := io.axiMaster.b.valid
-        dmaWriter.io.axiMaster.b.payload := io.axiMaster.b.payload
-        io.axiMaster.b.ready := dmaWriter.io.axiMaster.b.ready
-      } otherwise {
-        io.axiMaster.aw.valid := False
-        io.axiMaster.aw.payload.assignDontCare()
-        dmaWriter.io.axiMaster.aw.ready := False
-
-        io.axiMaster.w.valid := False
-        io.axiMaster.w.payload.assignDontCare()
-        dmaWriter.io.axiMaster.w.ready := False
-
-        io.axiMaster.b.ready := False
-        dmaWriter.io.axiMaster.b.valid := False
-        dmaWriter.io.axiMaster.b.payload.assignDontCare()
-      }
+  if (!isFolded) {
+    model.io.dequantScale.foreach(_ := dequantScaleReg)
   }
 
-  when(writeToDdr) {
-    dmaWriter.io.inStream.stream.valid := model.io.outStream.stream.valid
-    dmaWriter.io.inStream.stream.payload := model.io.outStream.stream.payload
-    model.io.outStream.stream.ready := dmaWriter.io.inStream.stream.ready
+  // Backend datapath wiring (strictly separated between Dataflow and GemmFolded)
+  if (!isFolded) {
+    io.axiMaster.ar << model.io.axiMaster.ar
+    model.io.axiMaster.r << io.axiMaster.r
 
-    io.outStream.stream.valid := False
-    io.outStream.stream.payload.assignDontCare()
-  } otherwise {
-    io.outStream.stream.valid := model.io.outStream.stream.valid
-    io.outStream.stream.payload := model.io.outStream.stream.payload
-    model.io.outStream.stream.ready := io.outStream.stream.ready
+    model.io.spillWrite match {
+      case Some(spillPort) =>
+        val spillWriteArb = Axi4WriteOnlyArbiter(axiConfig, 2,
+          routeBufferSize = 8, routeBufferLatency = 0,
+          routeBufferS2mPipe = false, routeBufferM2sPipe = false)
+        spillWriteArb.io.inputs(0) <> spillPort
+        spillWriteArb.io.inputs(1) <> dmaWriter.io.axiMaster
+        io.axiMaster.aw.valid := spillWriteArb.io.output.aw.valid
+        io.axiMaster.aw.payload := spillWriteArb.io.output.aw.payload
+        spillWriteArb.io.output.aw.ready := io.axiMaster.aw.ready
 
-    dmaWriter.io.inStream.stream.valid := False
-    dmaWriter.io.inStream.stream.payload.assignDontCare()
+        io.axiMaster.w.valid := spillWriteArb.io.output.w.valid
+        io.axiMaster.w.payload := spillWriteArb.io.output.w.payload
+        spillWriteArb.io.output.w.ready := io.axiMaster.w.ready
+
+        spillWriteArb.io.output.b.valid := io.axiMaster.b.valid
+        spillWriteArb.io.output.b.payload := io.axiMaster.b.payload
+        io.axiMaster.b.ready := spillWriteArb.io.output.b.ready
+      case None =>
+        when(writeToDdr) {
+          io.axiMaster.aw.valid := dmaWriter.io.axiMaster.aw.valid
+          io.axiMaster.aw.payload := dmaWriter.io.axiMaster.aw.payload
+          dmaWriter.io.axiMaster.aw.ready := io.axiMaster.aw.ready
+
+          io.axiMaster.w.valid := dmaWriter.io.axiMaster.w.valid
+          io.axiMaster.w.payload := dmaWriter.io.axiMaster.w.payload
+          dmaWriter.io.axiMaster.w.ready := io.axiMaster.w.ready
+
+          dmaWriter.io.axiMaster.b.valid := io.axiMaster.b.valid
+          dmaWriter.io.axiMaster.b.payload := io.axiMaster.b.payload
+          io.axiMaster.b.ready := dmaWriter.io.axiMaster.b.ready
+        } otherwise {
+          io.axiMaster.aw.valid := False
+          io.axiMaster.aw.payload.assignDontCare()
+          dmaWriter.io.axiMaster.aw.ready := False
+
+          io.axiMaster.w.valid := False
+          io.axiMaster.w.payload.assignDontCare()
+          dmaWriter.io.axiMaster.w.ready := False
+
+          io.axiMaster.b.ready := False
+          dmaWriter.io.axiMaster.b.valid := False
+          dmaWriter.io.axiMaster.b.payload.assignDontCare()
+        }
+    }
+
+    when(writeToDdr) {
+      dmaWriter.io.inStream.stream.valid := model.io.outStream.stream.valid
+      dmaWriter.io.inStream.stream.payload := model.io.outStream.stream.payload
+      model.io.outStream.stream.ready := dmaWriter.io.inStream.stream.ready
+
+      io.outStream.stream.valid := False
+      io.outStream.stream.payload.assignDontCare()
+    } otherwise {
+      io.outStream.stream.valid := model.io.outStream.stream.valid
+      io.outStream.stream.payload := model.io.outStream.stream.payload
+      model.io.outStream.stream.ready := io.outStream.stream.ready
+
+      dmaWriter.io.inStream.stream.valid := False
+      dmaWriter.io.inStream.stream.payload.assignDontCare()
+    }
+  } else {
+    io.axiMaster <> foldedBackend.io.axiMaster
+    io.outStream.stream << foldedBackend.io.outStream
   }
   
   // Register 0x00: Control
@@ -217,28 +243,36 @@ class Accelerator[T <: Data](
   // of the 0x08/0x20 sites below).
   val spillBaseOffset = Reg(UInt(axiConfig.addressWidth bits)) init(0)
 
-  val startEvent = Event
-  val dmaCmd = Stream(WriteRequest(axiConfig.addressWidth))
-  dmaCmd.address := outAddrReg + outBaseOffset
-  dmaCmd.length := U(totalOutBeats - 1, 16 bits)
+  val startEvent: Event = if (!isFolded) Event else null
+  if (!isFolded) {
+    val dmaCmd = Stream(WriteRequest(axiConfig.addressWidth))
+    dmaCmd.address := outAddrReg + outBaseOffset
+    dmaCmd.length := U(totalOutBeats - 1, 16 bits)
 
-  when(writeToDdr) {
-    startEvent.valid := startPending && dmaCmd.ready
-    dmaCmd.valid := startPending && model.io.start.ready
-    model.io.start.valid := startPending && dmaCmd.ready
-    startEvent.ready := model.io.start.ready && dmaCmd.ready
-  } otherwise {
-    startEvent.valid := startPending
-    model.io.start.valid := startEvent.valid
-    startEvent.ready := model.io.start.ready
-    dmaCmd.valid := False
+    when(writeToDdr) {
+      startEvent.valid := startPending && dmaCmd.ready
+      dmaCmd.valid := startPending && model.io.start.ready
+      model.io.start.valid := startPending && dmaCmd.ready
+      startEvent.ready := model.io.start.ready && dmaCmd.ready
+    } otherwise {
+      startEvent.valid := startPending
+      model.io.start.valid := startEvent.valid
+      startEvent.ready := model.io.start.ready
+      dmaCmd.valid := False
+    }
+
+    when(startEvent.fire) {
+      startPending := False
+    }
+
+    dmaWriter.io.cmd << dmaCmd
+  } else {
+    val canStart = startPending && !foldedBackend.io.busy
+    foldedBackend.io.start := canStart
+    when(canStart) {
+      startPending := False
+    }
   }
-
-  when(startEvent.fire) {
-    startPending := False
-  }
-
-  dmaWriter.io.cmd << dmaCmd
   
   // Register 0x08: Image Base Address. Under RUN auto-advance the MODEL sees
   // the CSR base plus an internal frame cursor (kept in a plain register — the
@@ -249,7 +283,9 @@ class Accelerator[T <: Data](
 
   // Register 0x0C: Weights Base Address
   val weightsAddrReg = ctrlFactory.createReadAndWrite(UInt(axiConfig.addressWidth bits), CsrMap.WeightBase, 0) init(0)
-  model.io.weightsBaseAddress := weightsAddrReg
+  if (!isFolded) {
+    model.io.weightsBaseAddress := weightsAddrReg
+  }
 
   // Register 0x34: Spill Base Address. Programmed by the host exactly like the image/weight bases and defaulting
   // to the MemorySpec descriptor; the K-pass spill controller (compute side)
@@ -290,17 +326,18 @@ class Accelerator[T <: Data](
   // (MemorySpec.spillBytes stays a driver hint until the runtime cursor
   // sizes the region). A spilling model without a spill descriptor base
   // fails fast here, not on silicon.
-  val spillBytesFit = model.totalSpillBytes.toLong
+  val spillBytesFit = if (!isFolded) model.totalSpillBytes.toLong else 0L
+  val weightBytesFit = if (!isFolded) model.totalWeightBytes.toLong else foldedBackend.plan.totalBlobBytes.toLong
   require(spillBytesFit == 0 || memory.spillBase.isDefined,
     s"Accelerator: model spills ${spillBytesFit}B but memory.spillBase is empty — " +
       "declare the spill region (MemorySpec spillBase, programmed via CSR 0x34)")
-  memory.reportFit(imageBytesAcc.toLong, model.totalWeightBytes.toLong, outBytesAcc.toLong,
+  memory.reportFit(imageBytesAcc.toLong, weightBytesFit, outBytesAcc.toLong,
     spillBytesFit)
 
   val tileCntReg = Reg(UInt(32 bits)) init(0)
   val imgBaseOffset = Reg(UInt(axiConfig.addressWidth bits)) init(0)
-  val frameDone = Mux(writeToDdr, dmaWriter.io.done, model.io.done)
-  io.busy := Mux(writeToDdr, model.io.busy || dmaWriter.io.busy, model.io.busy)
+  val frameDone = (if (!isFolded) Mux(writeToDdr, dmaWriter.io.done, model.io.done) else foldedBackend.io.done)
+  io.busy := (if (!isFolded) Mux(writeToDdr, model.io.busy || dmaWriter.io.busy, model.io.busy) else foldedBackend.io.busy)
   io.done := frameDone
 
   when(frameDone) {
@@ -341,9 +378,15 @@ class Accelerator[T <: Data](
   ctrlFactory.read(runActive, CsrMap.Status, 2)
   ctrlFactory.read(tileCntReg, CsrMap.TileCnt, 0)
 
-  model.io.imgBaseAddress := imgAddrReg + imgBaseOffset
-  // The spill region access point (CSR 0x34 base + runtime cursor).
-  model.io.spillBaseAddress := spillAddrReg + spillBaseOffset
+  if (!isFolded) {
+    model.io.imgBaseAddress := imgAddrReg + imgBaseOffset
+    model.io.spillBaseAddress := spillAddrReg + spillBaseOffset
+  } else {
+    foldedBackend.io.imgBaseAddr    := imgAddrReg + imgBaseOffset
+    foldedBackend.io.weightBaseAddr := weightsAddrReg
+    foldedBackend.io.outBaseAddr    := outAddrReg + outBaseOffset
+    foldedBackend.io.writeToDdr     := writeToDdr
+  }
 
   // Weight-residency run-mode control plane.
   //
@@ -365,9 +408,6 @@ class Accelerator[T <: Data](
   // one outstanding per region — BUSY/export may be added later if needed.
   if (weightResidencyCSR) {
     val runModeReg = ctrlFactory.createReadAndWrite(UInt(8 bits), CsrMap.Mode, 0) init(0)
-    model.io.weightResident.foreach(_ := runModeReg(0))
-    model.io.weightPrefetch.foreach(_ := runModeReg(1))
-
     val reloadShot = RegInit(False)
     ctrlFactory.onWrite(CsrMap.Reload) {
       reloadShot := True
@@ -375,6 +415,10 @@ class Accelerator[T <: Data](
     when(reloadShot) {
       reloadShot := False
     }
-    model.io.weightReload.foreach(_ := reloadShot)
+    if (!isFolded) {
+      model.io.weightResident.foreach(_ := runModeReg(0))
+      model.io.weightPrefetch.foreach(_ := runModeReg(1))
+      model.io.weightReload.foreach(_ := reloadShot)
+    }
   }
 }

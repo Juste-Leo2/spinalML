@@ -168,10 +168,10 @@ class Phase4EngineTest extends AnyFunSuite {
 
     // Generate 28x28x1 synthetic MNIST digit image in I8 [-60..60]
     val img = Array.fill(28, 28)(rng.nextInt(121) - 60)
-    // Pack input words into DDR (`macK=4` elements/word -> 1 word/pixel `[p0, 0, 0, 0]`)
+    // Pack dense 28x28x1 input bytes into DDR (1 byte/pixel, unpacked on-chip to macK=4)
     for (y <- 0 until 28; x <- 0 until 28) {
-      val wIdx = y * 28 + x
-      ddrMem(inputBase + wIdx * 4) = (img(y)(x) & 0xFF).toByte
+      val idx = y * 28 + x
+      ddrMem(inputBase + idx) = (img(y)(x) & 0xFF).toByte
     }
 
     // Software golden model

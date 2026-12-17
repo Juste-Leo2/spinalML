@@ -183,7 +183,8 @@ def compile(
     word_width: Optional[int] = typer.Option(None, "--word-width", help="AXI data bus width in bits (auto-detected from model if omitted)"),
     bram_words: Optional[int] = typer.Option(None, "--bram-words", help="BRAM capacity in 64-bit words (default: from board or 4096)"),
     no_dsp: bool = typer.Option(False, "--no-dsp", help="Disable hardware DSP block inference (forces all arithmetic to LUTs)"),
-    rounding: Optional[str] = typer.Option(None, "--rounding", help="Narrowing rounding policy for elaboration: 'rne' (default, unbiased) or 'trunc' (legacy bit-exact). If omitted, SPINALML_ROUNDING is kept, then RNE")
+    rounding: Optional[str] = typer.Option(None, "--rounding", help="Narrowing rounding policy for elaboration: 'rne' (default, unbiased) or 'trunc' (legacy bit-exact). If omitted, SPINALML_ROUNDING is kept, then RNE"),
+    engine: Optional[str] = typer.Option(None, "--engine", help="Engine execution mode override ('dataflow', 'folded-compact', 'folded-fast')")
 ):
     """
     Compile a Scala file into Verilog by running it within the workspace module,
@@ -192,7 +193,7 @@ def compile(
     """
     from .compile_flow import run_compile
     run_compile(file, out, chain, soc, board, clk, baud, out_count,
-                word_width, bram_words, no_dsp, rounding, run_tool)
+                word_width, bram_words, no_dsp, rounding, run_tool, engine=engine)
 
 
 def _run_single_test_file(
@@ -629,7 +630,8 @@ def build(
     pnr_only: bool = typer.Option(False, "--pnr-only", "--nextpnr", help="Stop after nextpnr place-and-route (skip bitstream pack)"),
     clk: Optional[str] = typer.Option(None, "--clk", help="Clock frequency override (e.g. '27MHz', '50MHz', '100MHz')"),
     no_dsp: bool = typer.Option(False, "--no-dsp", help="Disable hardware DSP block inference in synthesis (forces all arithmetic to LUTs)"),
-    rounding: Optional[str] = typer.Option(None, "--rounding", help="Narrowing rounding policy for elaboration: 'rne' (default, unbiased) or 'trunc' (legacy bit-exact). If omitted, SPINALML_ROUNDING is kept, then RNE")
+    rounding: Optional[str] = typer.Option(None, "--rounding", help="Narrowing rounding policy for elaboration: 'rne' (default, unbiased) or 'trunc' (legacy bit-exact). If omitted, SPINALML_ROUNDING is kept, then RNE"),
+    engine: Optional[str] = typer.Option(None, "--engine", help="Engine execution mode override ('dataflow', 'folded-compact', 'folded-fast')")
 ):
     """
     Synthesize, place & route and package FPGA bitstream (Yosys -> nextpnr -> gowin_pack).
@@ -651,7 +653,8 @@ def build(
         pnr_only=pnr_only,
         clk_override=clk,
         no_dsp=no_dsp,
-        rounding=rounding
+        rounding=rounding,
+        engine=engine
     )
     if code != 0:
         raise typer.Exit(code=code)
