@@ -17,10 +17,10 @@ import scala.collection.mutable.ArrayBuffer
 import scala.util.Random
 
 /**
- * Dual-DUT comparison harnesses verifying Phase 3 unified units (`SharedSfuUnit`,
- * `VectorAluUnit`, `ReducePoolUnit`, `VectorSfuCore`) bit-exact against legacy per-op RTL.
+ * Dual-DUT comparison harnesses verifying unified vector/SFU units (`SharedSfuUnit`,
+ * `VectorAluUnit`, `ReducePoolUnit`, `VectorSfuCore`) bit-exact against per-op RTL.
  */
-case class Phase3SfuParityHarness[T <: Data](
+case class SharedSfuParityHarness[T <: Data](
   dataType: HardType[T],
   sfuCfg: SharedSfuConfig
 ) extends Component {
@@ -53,7 +53,7 @@ case class LegacySfuBundleBF16(lanes: Int) extends Component {
   val l = LogOp(BF16(), Seq(lanes), lanes);        l.io.a.stream << forks(4); io.logOut << l.io.c.stream
 }
 
-class Phase3EngineTest extends AnyFunSuite {
+class VectorSfuTest extends AnyFunSuite {
 
   private def encodeFloatBits(v: Double, expBits: Int, mantBits: Int): Int =
     spinalML.utils.MathLUTs.floatEncodeFn(expBits, mantBits, RoundingMode.Rne)(v).toInt
@@ -136,7 +136,7 @@ class Phase3EngineTest extends AnyFunSuite {
       if (r >= 128) r - 256 else r
     }
 
-    SimConfig.compile(Phase3SfuParityHarness(I8(), sfuCfg)).doSim { dut =>
+    SimConfig.compile(SharedSfuParityHarness(I8(), sfuCfg)).doSim { dut =>
       dut.clockDomain.forkStimulus(10)
       dut.io.in.valid #= false
       dut.io.sfuOut.ready #= true
@@ -211,7 +211,7 @@ class Phase3EngineTest extends AnyFunSuite {
       }
     }
 
-    SimConfig.compile(Phase3SfuParityHarness(BF16(), sfuCfg)).doSim { dut =>
+    SimConfig.compile(SharedSfuParityHarness(BF16(), sfuCfg)).doSim { dut =>
       dut.clockDomain.forkStimulus(10)
       dut.io.in.valid #= false
       dut.io.sfuOut.ready #= true

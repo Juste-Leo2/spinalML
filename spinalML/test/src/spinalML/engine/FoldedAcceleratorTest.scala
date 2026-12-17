@@ -17,7 +17,7 @@ import spinalML.nn._
 import scala.collection.mutable.ArrayBuffer
 import scala.util.Random
 
-class Phase5AcceleratorTest extends AnyFunSuite {
+class FoldedAcceleratorTest extends AnyFunSuite {
 
   private def refRneShift(x: Long, shift: Int): Long = {
     if (shift <= 0) return x
@@ -349,7 +349,7 @@ class Phase5AcceleratorTest extends AnyFunSuite {
     val engCfg = EngineConfig.tang20kCompact
     val (spec, paramsMap, _, _, _, _, _, _) = buildMnistCase(axiCfg, engCfg)
 
-    val report = SpinalConfig(targetDirectory = "out/tmp-phase5-soc").generateVerilog(
+    val report = SpinalConfig(targetDirectory = "out/tmp-folded-soc").generateVerilog(
       new TangPrimer20kDdr3SoC(
         acceleratorFactory = () => new Accelerator(
           dataType = I8(),

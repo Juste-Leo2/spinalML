@@ -100,7 +100,7 @@ object SimAxiRam {
   }
 }
 
-class Phase4EngineTest extends AnyFunSuite {
+class GemmFoldedEngineTest extends AnyFunSuite {
 
   private def refRneShift(x: Long, shift: Int): Long = {
     if (shift <= 0) return x

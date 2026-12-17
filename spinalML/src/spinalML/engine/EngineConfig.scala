@@ -10,7 +10,7 @@ import spinalML.dsp.DspConfig
 /** Execution engine architecture selector exposed through [[EngineConfig]]. */
 sealed trait EngineMode
 object EngineMode {
-  /** Legacy per-layer streaming dataflow (`Sequential`). */
+  /** Per-layer spatial streaming dataflow (`Sequential`). */
   case object Dataflow extends EngineMode
   /** Bounded-area time-multiplexed GEMM + Vector/SFU engine (`GemmFoldedEngine`). */
   case object GemmFolded extends EngineMode
@@ -62,7 +62,7 @@ case class EngineConfig(
 }
 
 object EngineConfig {
-  /** Legacy 1-block-per-layer streaming dataflow mode. */
+  /** Spatial per-layer streaming dataflow mode (`Sequential`). */
   val dataflow: EngineConfig = EngineConfig(mode = EngineMode.Dataflow)
 
   /** Minimal GW2A-18 (Tang Primer 20K) preset: 16 MACs/cycle, 24 KiB on-chip SRAM. */

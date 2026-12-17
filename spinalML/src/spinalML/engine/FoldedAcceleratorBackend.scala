@@ -9,11 +9,10 @@ import spinalML.dtypes.FloatML
 import spinalML.nn.LayerSpec
 
 /**
- * Isolated `EngineMode.GemmFolded` execution backend wrapped by [[spinalML.nn.Accelerator]].
+ * `EngineMode.GemmFolded` execution backend wrapped by [[spinalML.nn.Accelerator]].
  *
- * Keeps all folded planning, DDR weight/input streaming, and 1-lane `outStream`
- * serialization out of the legacy `Sequential` / `DMAWriter` path so neither
- * implementation entangles the other.
+ * Isolates folded planning, DDR weight/input DMA, and 1-lane `outStream` serialization
+ * from the spatial `Sequential` backend.
  */
 case class FoldedAcceleratorBackend[T <: Data](
   dataType: HardType[T],

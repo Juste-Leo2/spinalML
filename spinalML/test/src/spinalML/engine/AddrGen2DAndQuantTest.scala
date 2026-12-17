@@ -13,13 +13,13 @@ import scala.collection.mutable.ArrayBuffer
 import scala.util.Random
 
 /**
- * Integrated Phase 2 harness:
- * - Real 4-bit `W4` weight SRAM unpacked via `PreQuant` sign-extension into `GemmEngine`
- * - `AddrGen2D` translating `GemmEngine.aPort` on shared `SRAM_A` (zero Im2Col copy)
+ * Integrated test harness connecting:
+ * - 4-bit `W4` weight SRAM unpacked via `PreQuant` sign-extension into `GemmEngine`
+ * - `AddrGen2D` driving `GemmEngine.aPort` on shared `SRAM_A` (zero Im2Col copy)
  * - `GemmEngine` -> `PostQuant` -> `PostQuantWordPacker` draining either to `outStream`
  *   or directly back into `SRAM_A` (`wrBackEn`) for multi-layer execution (`Conv2D -> PostQuant -> Conv2D/Linear`).
  */
-case class Phase2IntegratedHarness(
+case class AddrGenQuantHarness(
   gemmCfg: GemmEngineConfig,
   addrCfg: AddrGen2DConfig,
   pqCfg: PostQuantConfig
@@ -165,7 +165,7 @@ case class Phase2IntegratedHarness(
   io.done := gemmDoneSeen && allDrained
 }
 
-class Phase2EngineTest extends AnyFunSuite {
+class AddrGen2DAndQuantTest extends AnyFunSuite {
 
   private def refRneShift(x: Long, shift: Int): Long = {
     if (shift <= 0) return x
@@ -413,7 +413,7 @@ class Phase2EngineTest extends AnyFunSuite {
     }
   }
 
-  test("End-to-end Phase 2 Conv2D (W4A8, stride=(2,1), pad=(1,1)) -> PostQuant -> Conv2D + Linear bit-exact on shared SRAM_A") {
+  test("End-to-end Conv2D (W4A8, stride=(2,1), pad=(1,1)) -> PostQuant -> Conv2D + Linear bit-exact on shared SRAM_A") {
     val gemmCfg = GemmEngineConfig(
       macN = 4,
       macK = 4,
@@ -446,7 +446,7 @@ class Phase2EngineTest extends AnyFunSuite {
       rounding = RoundingMode.Rne
     )
 
-    SimConfig.compile(Phase2IntegratedHarness(gemmCfg, addrCfg, pqCfg)).doSim { dut =>
+    SimConfig.compile(AddrGenQuantHarness(gemmCfg, addrCfg, pqCfg)).doSim { dut =>
       dut.clockDomain.forkStimulus(10)
       dut.io.aHostWrEn #= false
       dut.io.wHostWrEn #= false
