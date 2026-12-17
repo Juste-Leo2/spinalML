@@ -26,10 +26,12 @@ object PostQuantMath {
   ): SInt = {
     val inW = value.getWidth
     val idxW = log2Up(inW max 2)
-    val shiftClamped = Mux(shift >= U(inW), U(inW - 1, idxW bits), shift.resize(idxW))
+    val cmpW = shift.getWidth max log2Up(inW + 1)
+    val shiftExt = shift.resize(cmpW)
+    val shiftClamped = Mux(shiftExt >= U(inW, cmpW bits), U(inW - 1, idxW bits), shift.resize(idxW))
 
     val rawShifted = (value >> shiftClamped).resize(inW)
-    val overflowShift = shift >= U(inW)
+    val overflowShift = shiftExt >= U(inW, cmpW bits)
 
     val result = SInt(inW bits)
     if (rounding == RoundingMode.Truncate) {
@@ -38,8 +40,8 @@ object PostQuantMath {
       val shiftMinus1 = Mux(shift === 0, U(0, idxW bits), (shift - 1).resize(idxW))
       val guard = (value.asUInt >> shiftMinus1)(0)
       val stickyMask = ((U(1, inW bits) << shiftMinus1) - 1).resize(inW)
-      val sticky = (shift >= 2) && ((value.asUInt & stickyMask) =/= 0)
-      val roundUp = (shift =/= 0) && guard && (sticky || rawShifted(0))
+      val sticky = (shiftExt >= U(2, cmpW bits)) && ((value.asUInt & stickyMask) =/= 0)
+      val roundUp = (shiftExt =/= U(0, cmpW bits)) && guard && (sticky || rawShifted(0))
       val rneVal = (rawShifted + Mux(roundUp, S(1, inW bits), S(0, inW bits))).resize(inW)
       result := Mux(overflowShift, S(0, inW bits), rneVal)
     }
