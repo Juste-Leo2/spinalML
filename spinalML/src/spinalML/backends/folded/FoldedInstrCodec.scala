@@ -1,0 +1,246 @@
+// Copyright (c) 2026 Léonard Adamo (Juste-Leo2) - SPDX-License-Identifier: MIT
+
+package spinalML.engine
+
+import spinal.core.log2Up
+
+/**
+ * Pure-Scala bit-packing codec for [[FoldedHwInstr]].
+ *
+ * Allows [[GemmFoldedEngine]] to emit compact synchronous ROM memories (`Mem.readSync`)
+ * instead of huge combinational `Vec` mux trees, and prepares Phase-2 DDR3 instruction
+ * streaming with zero duplicated encoding logic.
+ */
+object FoldedInstrCodec {
+
+  case class FieldSpec(name: String, offset: Int, width: Int)
+
+  /** Field declaration list matching [[FoldedHwInstr]] LSB-first bundle layout. */
+  def fieldSpecs(plan: FoldedPlan): Seq[(String, Int)] = {
+    val prof      = plan.hwProfile
+    val engineCfg = prof.engineCfg
+    val addrCfg   = prof.addrCfg
+    val sramAddrW = log2Up(prof.sramAWords max 2)
+    val ddrOffW   = log2Up((plan.totalBlobBytes max plan.totalSpillBytes max 64) + 1)
+
+    Seq(
+      "opcode"       -> 4,
+      "bank"         -> 1,
+      "needLoadW"    -> 1,
+      "wIs4Bit"      -> 1,
+      "wDdrOffset"   -> ddrOffW,
+      "wWords"       -> log2Up((engineCfg.maxNGrps * engineCfg.maxChunksK) + 1),
+      "wNumCols"     -> log2Up(engineCfg.maxTileN + 1),
+
+      "curM"         -> log2Up(engineCfg.maxTileM + 1),
+      "curN"         -> log2Up(engineCfg.maxTileN + 1),
+      "curChunksK"   -> log2Up(engineCfg.maxChunksK + 1),
+      "curLastMask"  -> engineCfg.macK,
+      "seedFromAcc"  -> 1,
+      "emitOut"      -> 1,
+      "isLinear"     -> 1,
+      "aBaseWord"    -> sramAddrW,
+      "hIn"          -> addrCfg.hInW,
+      "wIn"          -> addrCfg.wInW,
+      "wOut"         -> addrCfg.wOutW,
+      "cChunks"      -> addrCfg.cChunkW,
+      "wordsPerRow"  -> addrCfg.rowWordsW,
+      "kH"           -> addrCfg.kHW,
+      "kW"           -> addrCfg.kWW,
+      "strideH"      -> addrCfg.strideHW,
+      "strideW"      -> addrCfg.strideWW,
+      "yOutStart"    -> addrCfg.hOutW,
+      "xOutStart"    -> addrCfg.wOutW,
+      "cStart"       -> addrCfg.cChunkW,
+      "kxStart"      -> addrCfg.kWW,
+      "kyStart"      -> addrCfg.kHW,
+      "kStart"       -> (addrCfg.cChunkW + addrCfg.kWW + addrCfg.kHW),
+
+      "dstBaseWord"  -> sramAddrW,
+      "dstRowStride" -> sramAddrW,
+      "biasEn"       -> 1,
+      "requantEn"    -> 1,
+      "shift"        -> 6,
+      "reluEn"       -> 1,
+      "zpOut"        -> (prof.elemBits + 2),
+
+      "srcBBaseWord" -> sramAddrW,
+      "totalWords"   -> (sramAddrW + 1),
+      "vpuSubOp"     -> 4,
+      "vpuRows"      -> prof.vecCfg.rowsW,
+      "vpuRowElems"  -> prof.vecCfg.rowElemsW,
+      "curCols"      -> log2Up(((addrCfg.maxCChunks * engineCfg.macK) max engineCfg.maxTileN max engineCfg.macK) + 1),
+      "hOut"         -> addrCfg.hOutW,
+      "poolStride"   -> addrCfg.strideHW,
+      "paramBeats"   -> prof.vecCfg.rowBeatsW
+    )
+  }
+
+  def layout(plan: FoldedPlan): Seq[FieldSpec] = {
+    var offset = 0
+    fieldSpecs(plan).map { case (name, width) =>
+      val spec = FieldSpec(name, offset, width)
+      offset += width
+      spec
+    }
+  }
+
+  def totalBits(plan: FoldedPlan): Int = fieldSpecs(plan).map(_._2).sum
+
+  /** Encode one [[FoldedPassDesc]] into the packed LSB-first `BigInt` matching `FoldedHwInstr.asBits`. */
+  def encodePass(p: FoldedPassDesc, plan: FoldedPlan, fields: Seq[FieldSpec]): BigInt = {
+    val prof     = plan.hwProfile
+    val macK     = prof.engineCfg.macK
+    val vecLanes = prof.engineCfg.vecLanes
+
+    val defaults = scala.collection.mutable.HashMap[String, BigInt](
+      "opcode"       -> 0,
+      "bank"         -> 0,
+      "needLoadW"    -> 0,
+      "wIs4Bit"      -> 0,
+      "wDdrOffset"   -> 0,
+      "wWords"       -> 0,
+      "wNumCols"     -> 0,
+      "curM"         -> 1,
+      "curN"         -> 1,
+      "curChunksK"   -> 1,
+      "curLastMask"  -> ((1 << macK) - 1),
+      "seedFromAcc"  -> 0,
+      "emitOut"      -> 1,
+      "isLinear"     -> 1,
+      "aBaseWord"    -> 0,
+      "hIn"          -> 1,
+      "wIn"          -> 1,
+      "wOut"         -> 1,
+      "cChunks"      -> 1,
+      "wordsPerRow"  -> 1,
+      "kH"           -> 1,
+      "kW"           -> 1,
+      "strideH"      -> 1,
+      "strideW"      -> 1,
+      "yOutStart"    -> 0,
+      "xOutStart"    -> 0,
+      "cStart"       -> 0,
+      "kxStart"      -> 0,
+      "kyStart"      -> 0,
+      "kStart"       -> 0,
+      "dstBaseWord"  -> 0,
+      "dstRowStride" -> 1,
+      "biasEn"       -> 0,
+      "requantEn"    -> 0,
+      "shift"        -> 0,
+      "reluEn"       -> 0,
+      "zpOut"        -> 0,
+      "srcBBaseWord" -> 0,
+      "totalWords"   -> 1,
+      "vpuSubOp"     -> 0,
+      "vpuRows"      -> 1,
+      "vpuRowElems"  -> vecLanes,
+      "curCols"      -> 1,
+      "hOut"         -> 1,
+      "poolStride"   -> 1,
+      "paramBeats"   -> 1
+    )
+
+    def b(v: Boolean): BigInt = if (v) BigInt(1) else BigInt(0)
+
+    p match {
+      case g: GemmPassDesc =>
+        defaults("opcode")       = FoldedOpcode.GEMM
+        defaults("bank")         = g.bank
+        defaults("needLoadW")    = b(g.needLoadW)
+        defaults("wIs4Bit")      = b(g.wIs4Bit)
+        defaults("wDdrOffset")   = g.wDdrOffsetBytes
+        defaults("wWords")       = g.wWords
+        defaults("wNumCols")     = g.curN
+        defaults("curM")         = g.curM
+        defaults("curN")         = g.curN
+        defaults("curChunksK")   = g.curChunksK
+        defaults("curLastMask")  = g.curLastMask
+        defaults("seedFromAcc")  = b(g.seedFromAcc)
+        defaults("emitOut")      = b(g.emitOut)
+        defaults("isLinear")     = b(g.isLinear)
+        defaults("aBaseWord")    = g.aBaseWord
+        defaults("hIn")          = g.hIn
+        defaults("wIn")          = g.wIn
+        defaults("wOut")         = g.wOut
+        defaults("cChunks")      = g.cChunks
+        defaults("wordsPerRow")  = g.wordsPerRow
+        defaults("kH")           = g.kH
+        defaults("kW")           = g.kW
+        defaults("strideH")      = g.strideH
+        defaults("strideW")      = g.strideW
+        defaults("yOutStart")    = g.yOutStart
+        defaults("xOutStart")    = g.xOutStart
+        defaults("cStart")       = g.cStart
+        defaults("kxStart")      = g.kxStart
+        defaults("kyStart")      = g.kyStart
+        defaults("kStart")       = g.kStart
+        defaults("dstBaseWord")  = g.dstWriteWord
+        defaults("dstRowStride") = g.dstRowStrideWords
+        defaults("biasEn")       = b(g.biasEn)
+        defaults("requantEn")    = b(g.requantEn)
+        defaults("reluEn")       = b(g.reluEn)
+        defaults("zpOut")        = g.zpOut
+      case a: VpuAluPassDesc =>
+        defaults("opcode")       = FoldedOpcode.VPU_ALU
+        defaults("vpuSubOp")     = prof.vecCfg.aluCfg.opIndex(a.op)
+        defaults("aBaseWord")    = a.srcABaseWord
+        defaults("srcBBaseWord") = a.srcBBaseWord
+        defaults("dstBaseWord")  = a.dstBaseWord
+        defaults("totalWords")   = a.totalWords
+        defaults("shift")        = a.shift
+      case s: VpuSfuPassDesc =>
+        defaults("opcode")       = FoldedOpcode.VPU_SFU
+        defaults("vpuSubOp")     = prof.vecCfg.sfuCfg.funcIndex(s.func)
+        defaults("aBaseWord")    = s.srcBaseWord
+        defaults("dstBaseWord")  = s.dstBaseWord
+        defaults("totalWords")   = s.totalWords
+      case pool: Pool2dPassDesc =>
+        defaults("opcode")       = FoldedOpcode.POOL2D
+        defaults("vpuSubOp")     = if (pool.isAvg) 1 else 0
+        defaults("shift")        = pool.avgShift
+        defaults("aBaseWord")    = pool.srcBaseWord
+        defaults("hIn")          = pool.hIn
+        defaults("wIn")          = pool.wIn
+        defaults("cChunks")      = pool.cChunks
+        defaults("wordsPerRow")  = pool.wIn * pool.cChunks
+        defaults("dstBaseWord")  = pool.dstBaseWord
+        defaults("hOut")         = pool.hOut
+        defaults("wOut")         = pool.wOut
+        defaults("kH")           = pool.kH
+        defaults("kW")           = pool.kW
+        defaults("poolStride")   = pool.stride
+      case rn: RowNormPassDesc =>
+        defaults("opcode")       = if (rn.isLayerNorm) FoldedOpcode.LAYERNORM else FoldedOpcode.SOFTMAX
+        defaults("aBaseWord")    = rn.srcBaseWord
+        defaults("dstBaseWord")  = rn.dstBaseWord
+        defaults("vpuRows")      = rn.numRows
+        defaults("vpuRowElems")  = rn.rowElems
+        defaults("cChunks")      = (rn.rowElems + macK - 1) / macK
+        defaults("shift")        = rn.log2Elems
+        defaults("wDdrOffset")   = rn.paramDdrOffsetBytes
+        defaults("paramBeats")   = rn.paramBeats
+      case cf: CompactFlattenPassDesc =>
+        defaults("opcode")       = FoldedOpcode.COMPACT_FLAT
+        defaults("aBaseWord")    = cf.srcBaseWord
+        defaults("dstBaseWord")  = cf.dstBaseWord
+        defaults("totalWords")   = cf.numPixels
+        defaults("curCols")      = cf.channels
+        defaults("cChunks")      = cf.cChunks
+      case sp: DmaSpillPassDesc =>
+        defaults("opcode")       = if (sp.isStore) FoldedOpcode.DMA_STORE_A else FoldedOpcode.DMA_LOAD_A
+        defaults("aBaseWord")    = sp.sramBaseWord
+        defaults("wDdrOffset")   = sp.ddrOffsetBytes
+        defaults("totalWords")   = sp.numWords
+    }
+
+    var acc = BigInt(0)
+    for (f <- fields) {
+      val mask = (BigInt(1) << f.width) - 1
+      val raw  = defaults(f.name) & mask
+      acc |= (raw << f.offset)
+    }
+    acc
+  }
+}

@@ -254,120 +254,25 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
   }
 
   // ===========================================================================
-  // 1. Instruction ROM built from FoldedPlan.passes
+  // 1. Instruction ROM built from FoldedPlan.passes (pure-Scala pack -> Mem.readSync BSRAM)
   // ===========================================================================
-  private def encodePass(p: FoldedPassDesc): FoldedHwInstr => Unit = { instr =>
-    // Defaults
-    instr.flatten.foreach(_.allowOverride)
-    instr.opcode := 0; instr.bank := 0; instr.needLoadW := False; instr.wIs4Bit := False
-    instr.wDdrOffset := 0; instr.wWords := 0; instr.wNumCols := 0
-    instr.curM := 1; instr.curN := 1; instr.curChunksK := 1; instr.curLastMask := (1 << macK) - 1
-    instr.seedFromAcc := False; instr.emitOut := True; instr.isLinear := True
-    instr.aBaseWord := 0; instr.hIn := 1; instr.wIn := 1; instr.wOut := 1; instr.cChunks := 1
-    instr.wordsPerRow := 1; instr.kH := 1; instr.kW := 1; instr.strideH := 1; instr.strideW := 1
-    instr.yOutStart := 0; instr.xOutStart := 0; instr.cStart := 0; instr.kxStart := 0; instr.kyStart := 0; instr.kStart := 0
-    instr.dstBaseWord := 0; instr.dstRowStride := 1
-    instr.biasEn := False; instr.requantEn := False; instr.shift := 0; instr.reluEn := False; instr.zpOut := 0
-    instr.srcBBaseWord := 0; instr.totalWords := 1; instr.vpuSubOp := 0; instr.vpuRows := 1; instr.vpuRowElems := vecLanes; instr.curCols := 1
-    instr.hOut := 1; instr.poolStride := 1; instr.paramBeats := 1
+  val instrReg = Reg(FoldedHwInstr(plan, axiConfig.addressWidth))
+  private val instrLayout = FoldedInstrCodec.layout(plan)
+  private val instrBits   = FoldedInstrCodec.totalBits(plan)
+  require(
+    instrReg.getBitsWidth == instrBits,
+    s"FoldedInstrCodec bit-width mismatch: codec=$instrBits vs FoldedHwInstr=${instrReg.getBitsWidth}"
+  )
 
-    p match {
-      case g: GemmPassDesc =>
-        instr.opcode       := FoldedOpcode.GEMM
-        instr.bank         := g.bank
-        instr.needLoadW    := Bool(g.needLoadW)
-        instr.wIs4Bit      := Bool(g.wIs4Bit)
-        instr.wDdrOffset   := g.wDdrOffsetBytes
-        instr.wWords       := g.wWords
-        instr.wNumCols     := g.curN
-        instr.curM         := g.curM
-        instr.curN         := g.curN
-        instr.curChunksK   := g.curChunksK
-        instr.curLastMask  := g.curLastMask
-        instr.seedFromAcc  := Bool(g.seedFromAcc)
-        instr.emitOut      := Bool(g.emitOut)
-        instr.isLinear     := Bool(g.isLinear)
-        instr.aBaseWord    := g.aBaseWord
-        instr.hIn          := g.hIn
-        instr.wIn          := g.wIn
-        instr.wOut         := g.wOut
-        instr.cChunks      := g.cChunks
-        instr.wordsPerRow  := g.wordsPerRow
-        instr.kH           := g.kH
-        instr.kW           := g.kW
-        instr.strideH      := g.strideH
-        instr.strideW      := g.strideW
-        instr.yOutStart    := g.yOutStart
-        instr.xOutStart    := g.xOutStart
-        instr.cStart       := g.cStart
-        instr.kxStart      := g.kxStart
-        instr.kyStart      := g.kyStart
-        instr.kStart       := g.kStart
-        instr.dstBaseWord  := g.dstWriteWord
-        instr.dstRowStride := g.dstRowStrideWords
-        instr.biasEn       := Bool(g.biasEn)
-        instr.requantEn    := Bool(g.requantEn)
-        instr.reluEn       := Bool(g.reluEn)
-        instr.zpOut        := g.zpOut
-      case a: VpuAluPassDesc =>
-        instr.opcode       := FoldedOpcode.VPU_ALU
-        instr.vpuSubOp     := prof.vecCfg.aluCfg.opIndex(a.op)
-        instr.aBaseWord    := a.srcABaseWord
-        instr.srcBBaseWord := a.srcBBaseWord
-        instr.dstBaseWord  := a.dstBaseWord
-        instr.totalWords   := a.totalWords
-        instr.shift        := a.shift
-      case s: VpuSfuPassDesc =>
-        instr.opcode       := FoldedOpcode.VPU_SFU
-        instr.vpuSubOp     := prof.vecCfg.sfuCfg.funcIndex(s.func)
-        instr.aBaseWord    := s.srcBaseWord
-        instr.dstBaseWord  := s.dstBaseWord
-        instr.totalWords   := s.totalWords
-      case pool: Pool2dPassDesc =>
-        instr.opcode       := FoldedOpcode.POOL2D
-        instr.vpuSubOp     := (if (pool.isAvg) 1 else 0)
-        instr.shift        := pool.avgShift
-        instr.aBaseWord    := pool.srcBaseWord
-        instr.hIn          := pool.hIn
-        instr.wIn          := pool.wIn
-        instr.cChunks      := pool.cChunks
-        instr.wordsPerRow  := pool.wIn * pool.cChunks
-        instr.dstBaseWord  := pool.dstBaseWord
-        instr.hOut         := pool.hOut
-        instr.wOut         := pool.wOut
-        instr.kH           := pool.kH
-        instr.kW           := pool.kW
-        instr.poolStride   := pool.stride
-      case rn: RowNormPassDesc =>
-        instr.opcode       := (if (rn.isLayerNorm) FoldedOpcode.LAYERNORM else FoldedOpcode.SOFTMAX)
-        instr.aBaseWord    := rn.srcBaseWord
-        instr.dstBaseWord  := rn.dstBaseWord
-        instr.vpuRows      := rn.numRows
-        instr.vpuRowElems  := rn.rowElems
-        instr.cChunks      := (rn.rowElems + macK - 1) / macK
-        instr.shift        := rn.log2Elems
-        instr.wDdrOffset   := rn.paramDdrOffsetBytes
-        instr.paramBeats   := rn.paramBeats
-      case cf: CompactFlattenPassDesc =>
-        instr.opcode       := FoldedOpcode.COMPACT_FLAT
-        instr.aBaseWord    := cf.srcBaseWord
-        instr.dstBaseWord  := cf.dstBaseWord
-        instr.totalWords   := cf.numPixels
-        instr.curCols      := cf.channels
-        instr.cChunks      := cf.cChunks
-      case sp: DmaSpillPassDesc =>
-        instr.opcode       := (if (sp.isStore) FoldedOpcode.DMA_STORE_A else FoldedOpcode.DMA_LOAD_A)
-        instr.aBaseWord    := sp.sramBaseWord
-        instr.wDdrOffset   := sp.ddrOffsetBytes
-        instr.totalWords   := sp.numWords
-    }
-  }
+  private val instrInitContent: Seq[Bits] =
+    (if (plan.passes.nonEmpty) plan.passes.map(p => B(FoldedInstrCodec.encodePass(p, plan, instrLayout), instrBits bits))
+     else Seq(B(0, instrBits bits)))
 
-  val instrRom = Vec(plan.passes.map { p =>
-    val b = FoldedHwInstr(plan, axiConfig.addressWidth)
-    encodePass(p)(b)
-    b
-  })
+  val instrRom = Mem(Bits(instrBits bits), initialContent = instrInitContent)
+  val instrRomAddr = UInt(log2Up(nPasses max 2) bits)
+  val instrRomEn = Bool()
+  instrRomEn := False
+  val instrRomData = instrRom.readSync(instrRomAddr, enable = instrRomEn)
 
   // ===========================================================================
   // 2. Shared BSRAM Memories (SRAM_A + Ping-Pong SRAM_W0/W1 + Bias/Scale tables)
@@ -440,7 +345,7 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
   val postQuantOut = Stream(Vec(Bits(elemBits bits), vecLanes))
 
   // Connect PostQuant (integer) or PostQuantFloat (FloatML)
-  val instrReg = Reg(FoldedHwInstr(plan, axiConfig.addressWidth))
+  // Remove duplicate instrReg declaration (moved above for readSync width check)
   if (!prof.isFloat) {
     val pq        = PostQuant(prof.postQuantCfg)
     val shiftBits = prof.postQuantCfg.maxShiftBits
@@ -550,6 +455,7 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
   // 5. Master Sequencer & Ping-Pong W Loader
   // ===========================================================================
   val pc          = Reg(UInt(pcW bits)) init (0)
+  instrRomAddr := pc.resized
   val wLoadedMask = Vec(RegInit(False), 2)
   val wBankOffset = Vec(Reg(UInt(log2Up((plan.totalBlobBytes max 64) + 1) bits)) init (0), 2)
   val dmaWActive  = RegInit(False)
@@ -844,19 +750,26 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
         when(pc >= U(plan.passes.length)) {
           goto(stateEmitOutput)
         } otherwise {
-          val ins = instrRom(pc.resized)
-          instrReg := ins
-          switch(ins.opcode) {
-            is(FoldedOpcode.GEMM)         { goto(stateExecGemm) }
-            is(FoldedOpcode.VPU_ALU)      { goto(stateExecVpuAlu) }
-            is(FoldedOpcode.VPU_SFU)      { goto(stateExecVpuSfu) }
-            is(FoldedOpcode.POOL2D)       { goto(stateExecPool2d) }
-            is(FoldedOpcode.SOFTMAX)      { goto(stateExecRowNorm) }
-            is(FoldedOpcode.LAYERNORM)    { goto(stateExecLnLoadParam) }
-            is(FoldedOpcode.COMPACT_FLAT) { goto(stateExecCompact) }
-            is(FoldedOpcode.DMA_STORE_A)  { goto(stateExecSpillStore) }
-            is(FoldedOpcode.DMA_LOAD_A)   { goto(stateExecSpillLoad) }
-          }
+          instrRomEn := True
+          goto(stateDecodeInstr)
+        }
+      }
+    }
+
+    val stateDecodeInstr: State = new State {
+      whenIsActive {
+        instrReg.assignFromBits(instrRomData)
+        val opcode = instrRomData(0, 4 bits).asUInt
+        switch(opcode) {
+          is(FoldedOpcode.GEMM)         { goto(stateExecGemm) }
+          is(FoldedOpcode.VPU_ALU)      { goto(stateExecVpuAlu) }
+          is(FoldedOpcode.VPU_SFU)      { goto(stateExecVpuSfu) }
+          is(FoldedOpcode.POOL2D)       { goto(stateExecPool2d) }
+          is(FoldedOpcode.SOFTMAX)      { goto(stateExecRowNorm) }
+          is(FoldedOpcode.LAYERNORM)    { goto(stateExecLnLoadParam) }
+          is(FoldedOpcode.COMPACT_FLAT) { goto(stateExecCompact) }
+          is(FoldedOpcode.DMA_STORE_A)  { goto(stateExecSpillStore) }
+          is(FoldedOpcode.DMA_LOAD_A)   { goto(stateExecSpillLoad) }
         }
       }
     }
