@@ -68,6 +68,11 @@ object OracleHarness {
     v.toLong & mask
   }
 
+  def encodeUIntBits(v: Int, width: Int): Long = {
+    val mask = if (width >= 64) -1L else (1L << width) - 1L
+    v.toLong & mask
+  }
+
   def encodeFloatBits(expBits: Int, mantBits: Int, v: Double): Long =
     MathLUTs.floatEncodeFn(expBits, mantBits, RoundingMode.Rne)(v).toLong
 
@@ -135,6 +140,28 @@ object OracleHarness {
     }
     cd.waitFallingEdge()
     tensor.stream.valid #= false
+  }
+
+  /** Drive line-by-line padded streams (each row/col padded to ceil(lineLen/lanes)*lanes). */
+  def driveLinePaddedTensor[T <: Data](
+    tensor: Tensor[T],
+    cd: ClockDomain,
+    rawElems: Seq[Long],
+    lines: Int,
+    lineLen: Int,
+    lanes: Int,
+    rng: Random
+  ): Unit = {
+    val chunksPerLine = (lineLen + lanes - 1) / lanes
+    val padded = for {
+      line <- 0 until lines
+      c <- 0 until chunksPerLine
+      l <- 0 until lanes
+    } yield {
+      val idxInLine = c * lanes + l
+      if (idxInLine < lineLen) rawElems(line * lineLen + idxInLine) else 0L
+    }
+    driveTensor(tensor, cd, padded, lanes, rng)
   }
 
   /** Drive random backpressure on falling edges and sample valid&ready on rising edges. */

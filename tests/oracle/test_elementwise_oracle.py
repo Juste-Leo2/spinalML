@@ -17,6 +17,7 @@ def test_relu_matches_pytorch(case):
     assert_oracle_match(
         case["case_id"], rtl_y, ref_y, case["acc_dtype"],
         max_ulp=0, atol=0.0, op_name=case["op"], seed=case.get("seed"),
+        rtl_bits=case["outputs"]["y"]["bits"],
     )
 
 
@@ -26,8 +27,12 @@ def test_add_matches_pytorch(case):
     a = decode_tensor(case["inputs"]["a"], dtype_name)
     b = decode_tensor(case["inputs"]["b"], dtype_name)
     rtl_c = decode_tensor(case["outputs"]["c"], case["acc_dtype"])
-    ref_c = a + b
+    if dtype_name in ("I4", "I8", "I16", "U4", "U8"):
+        ref_c = a.to(torch.int64) + b.to(torch.int64)
+    else:
+        ref_c = a + b
     assert_oracle_match(
         case["case_id"], rtl_c, ref_c, case["acc_dtype"],
         max_ulp=1, atol=1e-3, op_name=case["op"], seed=case.get("seed"),
+        rtl_bits=case["outputs"]["c"]["bits"],
     )

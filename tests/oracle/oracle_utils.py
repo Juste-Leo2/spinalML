@@ -2,7 +2,7 @@ import json
 import math
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -10,6 +10,23 @@ import torch
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _SESSION_METRICS: List[Dict[str, Any]] = []
+
+FLOATML_FORMATS: Dict[str, Tuple[int, int]] = {
+    "FP4_E2M1": (2, 1),
+    "FP8_E4M3": (4, 3),
+    "FP8_E5M2": (5, 2),
+    "BF16": (8, 7),
+}
+
+INT_SPECS: Dict[str, Tuple[int, bool]] = {
+    "I4": (4, True),
+    "I8": (8, True),
+    "I16": (16, True),
+    "I32": (32, True),
+    "U4": (4, False),
+    "U8": (8, False),
+    "U32": (32, False),
+}
 
 
 def get_oracle_dir() -> Path:
@@ -48,43 +65,129 @@ def load_oracle_cases(op: Optional[str] = None) -> List[Dict[str, Any]]:
     return cases
 
 
+def _floatml_decode_scalar(code: int, exp_bits: int, mant_bits: int) -> float:
+    sign = (code >> (exp_bits + mant_bits)) & 1
+    exp = (code >> mant_bits) & ((1 << exp_bits) - 1)
+    mant = code & ((1 << mant_bits) - 1)
+    exp_max = (1 << exp_bits) - 1
+    bias = (1 << (exp_bits - 1)) - 1
+    if exp == 0:
+        return -0.0 if sign else 0.0
+    if exp == exp_max:
+        if exp_bits == 4 and mant_bits == 3:
+            if mant == (1 << mant_bits) - 1:
+                return float("nan")
+        else:
+            if mant != 0:
+                return float("nan")
+            return float("-inf") if sign else float("inf")
+    val = (1.0 + mant / float(1 << mant_bits)) * math.ldexp(1.0, exp - bias)
+    return -val if sign else val
+
+
+def _floatml_encode_scalar(y: float, exp_bits: int, mant_bits: int) -> int:
+    if math.isnan(y):
+        if exp_bits == 4 and mant_bits == 3:
+            return (15 << mant_bits) | ((1 << mant_bits) - 1)
+        return (((1 << exp_bits) - 1) << mant_bits) | 1
+    exp_max = (1 << exp_bits) - 1
+    is_e4m3 = (exp_bits == 4 and mant_bits == 3)
+    sat_exp, sat_mant = (15, 6) if is_e4m3 else (exp_max, 0)
+    sign = 1 if math.copysign(1.0, y) < 0 else 0
+    if math.isinf(y):
+        return (sign << (exp_bits + mant_bits)) | (sat_exp << mant_bits) | sat_mant
+    if y == 0.0:
+        return 0
+    abs_y = abs(y)
+    bias = (1 << (exp_bits - 1)) - 1
+    exp = math.floor(math.log2(abs_y))
+    mant = (abs_y / math.ldexp(1.0, exp)) - 1.0
+    exp_enc = exp + bias
+    mant_enc = int(round(mant * (1 << mant_bits)))  # Python round() is round-half-to-even (RNE)
+    if mant_enc == (1 << mant_bits):
+        mant_enc = 0
+        exp_enc += 1
+    needs_sat = (exp_enc > exp_max or (exp_enc == exp_max and mant_enc == (1 << mant_bits) - 1)) if is_e4m3 else (exp_enc >= exp_max)
+    if needs_sat:
+        exp_enc, mant_enc = sat_exp, sat_mant
+    elif exp_enc <= 0:
+        exp_enc, mant_enc = 0, 0
+    return (sign << (exp_bits + mant_bits)) | (exp_enc << mant_bits) | mant_enc
+
+
 def decode_tensor(spec: Dict[str, Any], dtype_name: str) -> torch.Tensor:
     shape = tuple(spec["shape"])
     bits = spec["bits"]
-    if dtype_name == "I8":
-        arr = np.array(bits, dtype=np.uint8).view(np.int8)
-        return torch.from_numpy(arr.copy()).reshape(shape)
-    if dtype_name == "I32":
-        arr = np.array(bits, dtype=np.uint32).view(np.int32)
-        return torch.from_numpy(arr.copy()).reshape(shape)
+    if dtype_name in INT_SPECS:
+        w, signed = INT_SPECS[dtype_name]
+        mask = (1 << w) - 1
+        if signed:
+            sign_bit = 1 << (w - 1)
+            vals = [(b & mask) - (1 << w) if (b & sign_bit) else (b & mask) for b in bits]
+            out_dt = torch.int8 if w <= 8 else (torch.int16 if w <= 16 else torch.int32)
+            return torch.tensor(vals, dtype=out_dt).reshape(shape)
+        vals = [b & mask for b in bits]
+        out_dt = torch.uint8 if w <= 8 else torch.int64
+        return torch.tensor(vals, dtype=out_dt).reshape(shape)
     if dtype_name == "BF16":
         arr = np.array(bits, dtype=np.uint16).view(np.int16)
         return torch.from_numpy(arr.copy()).view(torch.bfloat16).reshape(shape)
+    if dtype_name in FLOATML_FORMATS:
+        exp_b, mant_b = FLOATML_FORMATS[dtype_name]
+        vals = [_floatml_decode_scalar(int(b), exp_b, mant_b) for b in bits]
+        return torch.tensor(vals, dtype=torch.float32).reshape(shape)
     raise ValueError(f"Unsupported oracle dtype: {dtype_name}")
 
 
-def bf16_ulp_diff(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    def to_ordered(t: torch.Tensor) -> torch.Tensor:
-        raw = t.contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
-        neg = (raw & 0x8000) != 0
-        mag = raw & 0x7FFF
-        return torch.where(neg, 0x8000 - mag, 0x8000 + mag)
-
-    return torch.abs(to_ordered(a) - to_ordered(b))
-
-
-def _raw_hex_values(t: torch.Tensor, dtype_name: str) -> List[str]:
-    flat = t.detach().cpu().contiguous().reshape(-1)
-    if dtype_name == "I8":
-        vals = (flat.to(torch.int32) & 0xFF).tolist()
-        return [f"0x{v:02x}" for v in vals]
-    if dtype_name == "I32":
-        vals = (flat.to(torch.int64) & 0xFFFFFFFF).tolist()
-        return [f"0x{v:08x}" for v in vals]
+def quantize_to_floatml(t: torch.Tensor, dtype_name: str) -> Tuple[torch.Tensor, List[int]]:
     if dtype_name == "BF16":
-        vals = (flat.view(torch.int16).to(torch.int32) & 0xFFFF).tolist()
-        return [f"0x{v:04x}" for v in vals]
-    return []
+        tq = t.to(torch.bfloat16)
+        bits = (tq.contiguous().reshape(-1).view(torch.int16).to(torch.int32) & 0xFFFF).tolist()
+        return tq, [int(b) for b in bits]
+    exp_b, mant_b = FLOATML_FORMATS[dtype_name]
+    flat = t.detach().cpu().to(torch.float64).reshape(-1).tolist()
+    bits = [_floatml_encode_scalar(float(v), exp_b, mant_b) for v in flat]
+    decoded = [_floatml_decode_scalar(b, exp_b, mant_b) for b in bits]
+    return torch.tensor(decoded, dtype=torch.float32).reshape(t.shape), bits
+
+
+def floatml_ulp_diff(bits_a: List[int], bits_b: List[int], exp_bits: int, mant_bits: int) -> torch.Tensor:
+    sign_shift = exp_bits + mant_bits
+    mag_mask = (1 << sign_shift) - 1
+
+    def to_ordered(code: int) -> int:
+        exp = (code >> mant_bits) & ((1 << exp_bits) - 1)
+        if exp == 0:
+            return 1 << sign_shift  # FTZ +0.0 and -0.0 share ordered zero
+        sign = (code >> sign_shift) & 1
+        mag = code & mag_mask
+        base = 1 << sign_shift
+        return (base - mag) if sign else (base + mag)
+
+    diffs = [abs(to_ordered(int(a)) - to_ordered(int(b))) for a, b in zip(bits_a, bits_b)]
+    return torch.tensor(diffs, dtype=torch.int32)
+
+
+def _tensor_raw_bits(t: torch.Tensor, dtype_name: str) -> List[int]:
+    flat = t.detach().cpu().contiguous().reshape(-1)
+    if dtype_name in INT_SPECS:
+        w, _ = INT_SPECS[dtype_name]
+        mask = (1 << w) - 1
+        return [int(v) & mask for v in flat.to(torch.int64).tolist()]
+    if dtype_name == "BF16":
+        return [int(v) & 0xFFFF for v in flat.view(torch.int16).to(torch.int32).tolist()]
+    exp_b, mant_b = FLOATML_FORMATS[dtype_name]
+    return [_floatml_encode_scalar(float(v), exp_b, mant_b) for v in flat.to(torch.float64).tolist()]
+
+
+def _format_hex(code: int, dtype_name: str) -> str:
+    if dtype_name in INT_SPECS:
+        w, _ = INT_SPECS[dtype_name]
+    else:
+        exp_b, mant_b = FLOATML_FORMATS[dtype_name]
+        w = 1 + exp_b + mant_b
+    nibbles = max(1, (w + 3) // 4)
+    return f"0x{code:0{nibbles}x}"
 
 
 def compute_case_metrics(
@@ -96,30 +199,35 @@ def compute_case_metrics(
     passed: bool,
     tolerance: str,
     seed: Optional[int] = None,
+    rtl_bits: Optional[List[int]] = None,
+    ref_bits: Optional[List[int]] = None,
 ) -> Dict[str, Any]:
     rtl_flat = rtl.detach().cpu().reshape(-1)
     ref_flat = ref.detach().cpu().reshape(-1)
     total = int(ref_flat.numel())
 
+    rtl_raw = rtl_bits if rtl_bits is not None else _tensor_raw_bits(rtl_flat, dtype_name)
+    ref_raw = ref_bits if ref_bits is not None else _tensor_raw_bits(ref_flat, dtype_name)
+
     rtl_f = rtl_flat.to(torch.float64)
     ref_f = ref_flat.to(torch.float64)
     abs_err = (rtl_f - ref_f).abs()
 
-    if dtype_name in ("I8", "I32"):
-        exact_bits = int((rtl_flat == ref_flat).sum().item())
-        exact_numeric = exact_bits
+    if dtype_name in INT_SPECS:
+        w, signed = INT_SPECS[dtype_name]
+        exact_bits = sum(1 for a, b in zip(rtl_raw, ref_raw) if a == b)
+        exact_numeric = int((rtl_flat.to(torch.int64) == ref_flat.to(torch.int64)).sum().item())
         ulp_tensor = torch.zeros(total, dtype=torch.int32)
         max_ulp = 0
         mean_ulp = 0.0
-        full_scale = 127.0 if dtype_name == "I8" else float((1 << 31) - 1)
+        full_scale = float((1 << (w - 1)) - 1) if signed else float((1 << w) - 1)
         mae = float(abs_err.mean().item()) if total > 0 else 0.0
-        mae_pct_fs: Optional[float] = (mae / full_scale) * 100.0 if total > 0 else 0.0
+        mae_pct_fs: Optional[float] = (mae / full_scale) * 100.0 if (total > 0 and full_scale > 0) else 0.0
         mape_pct: Optional[float] = None
-    elif dtype_name == "BF16":
-        rtl_u16 = rtl_flat.contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
-        ref_u16 = ref_flat.contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
-        exact_bits = int((rtl_u16 == ref_u16).sum().item())
-        ulp_tensor = bf16_ulp_diff(rtl_flat, ref_flat)
+    elif dtype_name in FLOATML_FORMATS:
+        exp_b, mant_b = FLOATML_FORMATS[dtype_name]
+        exact_bits = sum(1 for a, b in zip(rtl_raw, ref_raw) if a == b)
+        ulp_tensor = floatml_ulp_diff(rtl_raw, ref_raw, exp_b, mant_b)
         exact_numeric = int((ulp_tensor == 0).sum().item())
         max_ulp = int(ulp_tensor.max().item()) if total > 0 else 0
         mean_ulp = float(ulp_tensor.to(torch.float64).mean().item()) if total > 0 else 0.0
@@ -142,22 +250,18 @@ def compute_case_metrics(
 
     worst_mismatches: List[Dict[str, Any]] = []
     if total > 0 and (exact_numeric < total or exact_bits < total):
-        rtl_hex = _raw_hex_values(rtl_flat, dtype_name)
-        ref_hex = _raw_hex_values(ref_flat, dtype_name)
-        scores = ulp_tensor.to(torch.float64) * 1e6 + abs_err + torch.where(
-            torch.tensor([a != b for a, b in zip(rtl_hex, ref_hex)], dtype=torch.bool),
-            1e-12,
-            0.0,
+        scores = ulp_tensor.to(torch.float64) * 1e6 + abs_err + torch.tensor(
+            [1e-12 if a != b else 0.0 for a, b in zip(rtl_raw, ref_raw)], dtype=torch.float64
         )
         top_k = min(5, total)
         for idx in torch.topk(scores, top_k).indices.tolist():
-            if rtl_hex[idx] != ref_hex[idx] or int(ulp_tensor[idx].item()) > 0 or float(abs_err[idx].item()) > 0.0:
+            if rtl_raw[idx] != ref_raw[idx] or int(ulp_tensor[idx].item()) > 0 or float(abs_err[idx].item()) > 0.0:
                 worst_mismatches.append({
                     "idx": int(idx),
-                    "rtl": float(rtl_f[idx].item()) if dtype_name == "BF16" else int(rtl_flat[idx].item()),
-                    "ref": float(ref_f[idx].item()) if dtype_name == "BF16" else int(ref_flat[idx].item()),
-                    "rtl_hex": rtl_hex[idx],
-                    "ref_hex": ref_hex[idx],
+                    "rtl": float(rtl_f[idx].item()) if dtype_name in FLOATML_FORMATS else int(rtl_flat[idx].item()),
+                    "ref": float(ref_f[idx].item()) if dtype_name in FLOATML_FORMATS else int(ref_flat[idx].item()),
+                    "rtl_hex": _format_hex(rtl_raw[idx], dtype_name),
+                    "ref_hex": _format_hex(ref_raw[idx], dtype_name),
                     "ulp": int(ulp_tensor[idx].item()),
                     "abs_err": float(abs_err[idx].item()),
                 })
@@ -189,11 +293,11 @@ def compute_case_metrics(
 def format_metric_line(m: Dict[str, Any]) -> str:
     err_field = (
         f"MAPE={m['mape_pct']:.4f}%" if m["mape_pct"] is not None else "MAPE=n/a"
-    ) if m["dtype"] == "BF16" else (
+    ) if m["dtype"] in FLOATML_FORMATS else (
         f"MAE%FS={m['mae_pct_fs']:.4f}%" if m["mae_pct_fs"] is not None else "MAE%FS=n/a"
     )
     return (
-        f"[{m['status']}] {m['case_id']:<20} | op={m['op']:<7} | dtype={m['dtype']:<4} | "
+        f"[{m['status']}] {m['case_id']:<26} | op={m['op']:<7} | dtype={m['dtype']:<8} | "
         f"exact={m['exact_numeric']}/{m['total']} ({m['exact_pct']:.1f}%, bits={m['exact_bits']}/{m['total']}) | "
         f"maxULP={m['max_ulp']} meanULP={m['mean_ulp']:.3f} | "
         f"MaxAbs={m['max_abs']:.6g} MAE={m['mae']:.6g} RMSE={m['rmse']:.6g} | "
@@ -236,6 +340,7 @@ def assert_oracle_match(
     atol: float = 1e-2,
     op_name: str = "unknown",
     seed: Optional[int] = None,
+    rtl_bits: Optional[List[int]] = None,
 ) -> None:
     assert tuple(rtl.shape) == tuple(ref.shape), (
         f"[{case_id}] shape mismatch: rtl={tuple(rtl.shape)} ref={tuple(ref.shape)}"
@@ -244,13 +349,13 @@ def assert_oracle_match(
     strict = is_strict_mode()
     eff_max_ulp = 0 if strict else max_ulp
     eff_atol = 0.0 if strict else atol
-    tol_desc = "exact" if (dtype_name in ("I8", "I32") or (eff_max_ulp == 0 and eff_atol == 0.0)) else (
+    tol_desc = "exact" if (dtype_name in INT_SPECS or (eff_max_ulp == 0 and eff_atol == 0.0)) else (
         f"max_ulp={eff_max_ulp},atol={eff_atol}"
     )
 
-    if dtype_name in ("I8", "I32"):
-        passed = bool(torch.equal(rtl, ref))
-        metrics = compute_case_metrics(case_id, op_name, rtl, ref, dtype_name, passed, tol_desc, seed=seed)
+    if dtype_name in INT_SPECS:
+        passed = bool(torch.equal(rtl.to(torch.int64), ref.to(torch.int64)))
+        metrics = compute_case_metrics(case_id, op_name, rtl, ref, dtype_name, passed, tol_desc, seed=seed, rtl_bits=rtl_bits)
         _SESSION_METRICS.append(metrics)
         if not passed:
             raise AssertionError(
@@ -260,31 +365,36 @@ def assert_oracle_match(
             )
         return
 
-    if dtype_name == "BF16":
-        finite_ok = bool(torch.isfinite(rtl).all() and torch.isfinite(ref).all())
+    if dtype_name in FLOATML_FORMATS:
+        ref_q, ref_bits = quantize_to_floatml(ref, dtype_name)
+        finite_ok = bool(torch.isfinite(rtl).all() and torch.isfinite(ref_q).all())
         if not finite_ok:
-            metrics = {
+            _SESSION_METRICS.append({
                 "case_id": case_id, "op": op_name, "dtype": dtype_name, "seed": seed,
                 "status": "FAIL", "tolerance": tol_desc, "total": int(ref.numel()),
                 "exact_numeric": 0, "exact_bits": 0, "exact_pct": 0.0,
                 "max_ulp": -1, "mean_ulp": float("nan"), "max_abs": float("inf"),
                 "mae": float("inf"), "mae_pct_fs": None, "mape_pct": None,
                 "rmse": float("inf"), "nmse": float("inf"), "cosine": 0.0, "worst_mismatches": [],
-            }
-            _SESSION_METRICS.append(metrics)
-            raise AssertionError(f"[{case_id}] non-finite values: rtl={rtl} ref={ref}")
+            })
+            raise AssertionError(f"[{case_id}] non-finite values: rtl={rtl} ref={ref_q}")
 
-        ulp = bf16_ulp_diff(rtl, ref)
-        abs_err = (rtl.float() - ref.float()).abs()
+        exp_b, mant_b = FLOATML_FORMATS[dtype_name]
+        rtl_raw = rtl_bits if rtl_bits is not None else _tensor_raw_bits(rtl, dtype_name)
+        ulp = floatml_ulp_diff(rtl_raw, ref_bits, exp_b, mant_b)
+        abs_err = (rtl.float().reshape(-1) - ref_q.float().reshape(-1)).abs()
         passed = bool(((ulp <= eff_max_ulp) | (abs_err <= eff_atol)).all().item())
-        metrics = compute_case_metrics(case_id, op_name, rtl, ref, dtype_name, passed, tol_desc, seed=seed)
+        metrics = compute_case_metrics(
+            case_id, op_name, rtl, ref_q, dtype_name, passed, tol_desc,
+            seed=seed, rtl_bits=rtl_raw, ref_bits=ref_bits,
+        )
         _SESSION_METRICS.append(metrics)
         if not passed:
             raise AssertionError(
-                f"[{case_id}] BF16 mismatch (max_ulp={metrics['max_ulp']} allowed={eff_max_ulp}, "
+                f"[{case_id}] {dtype_name} mismatch (max_ulp={metrics['max_ulp']} allowed={eff_max_ulp}, "
                 f"max_abs={metrics['max_abs']:.6g} allowed={eff_atol}, "
                 f"exact={metrics['exact_numeric']}/{metrics['total']}): "
-                f"rtl={rtl.float().tolist()} ref={ref.float().tolist()}"
+                f"rtl={rtl.float().tolist()} ref={ref_q.float().tolist()}"
             )
         return
 
