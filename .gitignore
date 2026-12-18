@@ -9,6 +9,7 @@ out_verilog/
 *.v
 *.vcd
 *.bin
+!examples/**/weights.bin
 unnamed.*
 
 # SpinalHDL Formal (SymbiYosys workspace at repo root)

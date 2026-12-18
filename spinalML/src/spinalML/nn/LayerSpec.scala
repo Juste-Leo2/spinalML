@@ -61,7 +61,8 @@ case class Conv2D(
   // K-slice width streamed per pass over the flattened K*K*inChannels axis
   // (same gabarit as Linear).
   // -1 (default) = no spill, legacy one-shot convolution.
-  spillKSlice: Int = -1
+  spillKSlice: Int = -1,
+  hasBias: Boolean = true
 ) extends SpillableGEMM {
   require(weightLanes == -1 || (weightLanes > 0 && (kernelSize * kernelSize * inChannels) % weightLanes == 0),
     s"Conv2D weightLanes=$weightLanes must be -1 or a positive divisor of K*K*inChannels=${kernelSize * kernelSize * inChannels}")
@@ -112,7 +113,8 @@ case class Linear(
   // K-slice width streamed per pass (P = inFeatures / spillKSlice passes,
   // M*N full-width partials in DDR between passes). -1 (default) = no
   // spill, legacy one-shot GEMM.
-  spillKSlice: Int = -1
+  spillKSlice: Int = -1,
+  hasBias: Boolean = true
 ) extends SpillableGEMM {
   require(weightLanes == -1 || (weightLanes > 0 && inFeatures % weightLanes == 0),
     s"Linear weightLanes=$weightLanes must be -1 or a positive divisor of inFeatures=$inFeatures")
@@ -151,7 +153,8 @@ case class Conv1D(
   // K-slice width streamed per pass over the flattened K*inChannels axis
   // (same gabarit as Conv2D).
   // -1 (default) = no spill, legacy one-shot convolution.
-  spillKSlice: Int = -1
+  spillKSlice: Int = -1,
+  hasBias: Boolean = true
 ) extends SpillableGEMM {
   require(weightLanes == -1 || (weightLanes > 0 && (kernelSize * inChannels) % weightLanes == 0),
     s"Conv1D weightLanes=$weightLanes must be -1 or a positive divisor of K*inChannels=${kernelSize * inChannels}")
