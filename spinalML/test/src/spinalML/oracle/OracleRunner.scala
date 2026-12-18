@@ -9,7 +9,7 @@ object OracleRunner {
   def main(args: Array[String]): Unit = {
     try {
       val cfg = parseArgs(args)
-      val allSpecs: Seq[OracleSpec] = ElementwiseOracle.specs ++ NonLinearOracle.specs ++ QuantCastOracle.specs ++ ReductionOracle.specs ++ LayersOracle.specs
+      val allSpecs: Seq[OracleSpec] = ElementwiseOracle.specs ++ NonLinearOracle.specs ++ QuantCastOracle.specs ++ ReductionOracle.specs ++ TensorOpsOracle.specs ++ LayersOracle.specs
       val selected = allSpecs.filter(s => matchesFilter(s, cfg.filter))
 
       println(s"[OracleRunner] out=${cfg.outDir}, seed=${cfg.seed}, matched=${selected.length}/${allSpecs.length}")
