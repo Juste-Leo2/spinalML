@@ -10,8 +10,8 @@ import spinalML.oracle.OracleHarness._
 
 import scala.util.Random
 
-/** GEMM/Linear RTL oracle trace generators across full dtype matrix + geometric variations. */
-object GemmConvOracle {
+/** Layers RTL oracle trace generators (Linear, MatMul, Conv1D, Conv2D, BatchNorm, LayerNorm). */
+object LayersOracle {
 
   val specs: Seq[OracleSpec] = Seq(
     // Linear: full dtype matrix (M=3, K=4, N=2, lanes=2)
