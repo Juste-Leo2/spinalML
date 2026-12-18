@@ -79,7 +79,9 @@ class FoldedAcceleratorTest extends AnyFunSuite {
     convW: Seq[Int],
     convB: Seq[Int],
     fcW: Seq[Int],
-    fcB: Seq[Int]
+    fcB: Seq[Int],
+    shift0: Int = 9,
+    shift1: Int = 10
   ): Seq[Double] = {
     val convOut = Array.ofDim[Int](24, 24, 2)
     val mulsC = Seq(160L, 180L)
@@ -88,7 +90,7 @@ class FoldedAcceleratorTest extends AnyFunSuite {
       for (ky <- 0 until 5; kx <- 0 until 5) {
         acc += img(yo + ky)(xo + kx).toLong * convW(oc * 25 + ky * 5 + kx).toLong
       }
-      var q = refRneShift((acc + convB(oc)) * mulsC(oc), 9)
+      var q = refRneShift((acc + convB(oc)) * mulsC(oc), shift0)
       if (q < 0) q = 0
       convOut(yo)(xo)(oc) = clampI8(q)
     }
@@ -105,7 +107,7 @@ class FoldedAcceleratorTest extends AnyFunSuite {
     for (oc <- 0 until 10) yield {
       var acc = 0L
       for (k <- 0 until 288) acc += flat(k).toLong * fcW(oc * 288 + k).toLong
-      clampI8(refRneShift((acc + fcB(oc)) * 140L, 10)).toDouble
+      clampI8(refRneShift((acc + fcB(oc)) * 140L, shift1)).toDouble
     }
   }
 
@@ -364,5 +366,85 @@ class FoldedAcceleratorTest extends AnyFunSuite {
       )
     )
     assert(report.toplevelName == "TangPrimer20kDdr3SoC")
+  }
+
+  test("Accelerator(GemmFolded): empty foldedParams + runtime shift switch via weights.bin + hasBias=false") {
+    val axiCfg = Axi4Config(addressWidth = 32, dataWidth = 64, idWidth = 4)
+    val engCfg = EngineConfig.tang20kCompact
+    val (spec, paramsMapA, plan, blobA, convW, convB, fcW, fcB) = buildMnistCase(axiCfg, engCfg)
+    val paramsMapB = Map(
+      0 -> paramsMapA(0).copy(shift = 8),
+      4 -> paramsMapA(4).copy(shift = 9)
+    )
+    val blobB = plan.buildWeightBlob(paramsMapB, axiCfg.dataWidth)
+
+    val rng = new Random(0xA11CE)
+    val img = Array.fill(28, 28)(rng.nextInt(16) - 4)
+    val rawBytes = (for (y <- 0 until 28; x <- 0 until 28) yield (img(y)(x) & 0xFF).toByte).toArray
+
+    // Elaborate Accelerator with NO foldedParams (all weights/biases/scales/shifts loaded at runtime)
+    val compiled = SimConfig.withConfig(SpinalConfig(targetDirectory = "out/tmp-option-a"))
+      .compile(new Accelerator(
+        dataType = I8(),
+        inputShape = Seq(28, 28, 1),
+        modelSpec = spec,
+        axiConfig = axiCfg,
+        engineConfig = engCfg
+      ))
+
+    compiled.doSim { dut =>
+      dut.clockDomain.forkStimulus(10)
+      val memSim = AxiMemorySim(dut.io.axiMaster, dut.clockDomain, AxiMemorySimConfig(maxOutstandingReads = 8))
+      memSim.start()
+
+      val imgBase  = 0x10000L
+      val wBaseA   = 0x20000L
+      val wBaseB   = 0x40000L
+      MemoryHarness.writeWords(memSim.memory, imgBase, bytesToWords(rawBytes, 8))
+      MemoryHarness.writeWords(memSim.memory, wBaseA, bytesToWords(blobA, 8))
+      MemoryHarness.writeWords(memSim.memory, wBaseB, bytesToWords(blobB, 8))
+
+      dut.io.ctrlBus.aw.valid #= false
+      dut.io.ctrlBus.w.valid  #= false
+      dut.io.ctrlBus.ar.valid #= false
+      dut.io.ctrlBus.b.ready  #= false
+      dut.io.ctrlBus.r.ready  #= false
+      dut.io.outStream.stream.ready #= true
+      dut.clockDomain.waitSampling(5)
+
+      def runWithWeights(wBase: Long, exp: Seq[Double]): Unit = {
+        StreamingHarness.writeAxiLite(dut.io.ctrlBus, dut.clockDomain)(0x08, imgBase)
+        StreamingHarness.writeAxiLite(dut.io.ctrlBus, dut.clockDomain)(0x0C, wBase)
+        StreamingHarness.writeAxiLite(dut.io.ctrlBus, dut.clockDomain)(0x00, 1)
+        val got = ArrayBuffer[Int]()
+        var cyc = 0
+        while (got.length < 10 && cyc < 50000) {
+          dut.clockDomain.waitSampling()
+          if (dut.io.outStream.stream.valid.toBoolean && dut.io.outStream.stream.ready.toBoolean) {
+            got += dut.io.outStream.stream.payload(0).asInstanceOf[SInt].toInt
+          }
+          cyc += 1
+        }
+        assert(got.length == 10, s"Timed out waiting for 10 logits at wBase=0x${wBase.toHexString}")
+        for (i <- 0 until 10) {
+          assert(got(i) == exp(i).toInt, s"wBase=0x${wBase.toHexString} logit[$i]: got=${got(i)} exp=${exp(i).toInt}")
+        }
+        dut.clockDomain.waitSampling(10)
+      }
+
+      runWithWeights(wBaseA, mnistGolden(img, convW, convB, fcW, fcB, shift0 = 9, shift1 = 10))
+      runWithWeights(wBaseB, mnistGolden(img, convW, convB, fcW, fcB, shift0 = 8, shift1 = 9))
+    }
+
+    // Check explicit hasBias = false prunes PostQuant bias stage even without foldedParams
+    val noBiasPlan = FoldedPlanner.plan(
+      dataType = I8(),
+      inputShape = Seq(8, 8, 1),
+      modelSpec = Seq(Conv2D(1, 2, kernelSize = 3, hasBias = false), Flatten(), Linear(72, 4, hasBias = false)),
+      paramsByLayer = Map.empty,
+      engineCfg = engCfg,
+      axiDataWidth = axiCfg.dataWidth
+    )
+    assert(!noBiasPlan.hwProfile.postQuantCfg.enableBias, "hasBias=false should disable PostQuant bias stage")
   }
 }

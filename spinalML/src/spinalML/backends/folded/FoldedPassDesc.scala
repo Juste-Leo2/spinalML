@@ -55,7 +55,6 @@ case class GemmPassDesc(
   curCols: Int,            // active output channels in this tile (curN)
   biasEn: Boolean,
   requantEn: Boolean,
-  shift: Int,
   reluEn: Boolean,
   zpOut: Int,
   // Logical layer index and tile bounds for host weight packing

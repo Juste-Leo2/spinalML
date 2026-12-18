@@ -43,7 +43,7 @@ NUM_CLASSES      = 10
 OUT_SCALE        = 0.25
 WEIGHTS_BLOB     = None
 
-# Fixed quantization shifts compiled into Model.scala for the NumPy golden replica
+# Quantization parameters matching exported weights.bin for the NumPy golden replica
 FOLDED_SHIFT0 = 9
 FOLDED_MUL0   = 1536  # gain0 = 1536 / 512 = 3.0
 FOLDED_SHIFT1 = 10

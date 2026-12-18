@@ -46,16 +46,16 @@ Synthesized using **Yosys** (`synth_gowin -family gw2a`) and placed & routed via
 
 | Resource | Used | Capacity | Utilization | Status |
 | :--- | :---: | :---: | :---: | :---: |
-| **Logic (LUT4)** | **7,996** | 20,736 | **38.6 %** | OK |
-| **Registers (FF)** | **3,081** | 15,552 | **19.8 %** | OK |
+| **Logic (LUT4)** | **8,710** | 20,736 | **42.0 %** | OK |
+| **Registers (FF)** | **3,102** | 15,552 | **19.9 %** | OK |
 | **Block RAM (BSRAM)** | **32** | 46 | **69.6 %** | OK |
 | **DSP (MULT)** | **16** | 48 | **33.3 %** (`MULT18X18`) | OK |
 
-*Measured from the 2026-12-18 `GemmFolded` no-DDR `UartSoC` build (64-bit AXI + 4,096-word `BramAdapter`, `pnr_report.json`; plus 2,386 ALU, 85 RAM16SDP4, 671 MUX2_LUT5, 115 MUX2_LUT6, 44 MUX2_LUT7, 16 MUX2_LUT8), verified bit-exact on `COM8` (`max|dLogit| = 0.0000`).*
+*Measured from the 2026-12-18 `GemmFolded` no-DDR `UartSoC` build (64-bit AXI + 4,096-word `BramAdapter`, `pnr_report.json`; plus 2,454 ALU, 93 RAM16SDP4, 689 MUX2_LUT5, 92 MUX2_LUT6, 29 MUX2_LUT7, 6 MUX2_LUT8), verified bit-exact on `COM8` (`max|dLogit| = 0.0000`).*
 
 #### Timing & Performance Summary (BRAM)
 - **Target Clock**: 27.00 MHz
-- **Estimated Fmax**: **38.14 MHz** (Timing constraints MET, +11.14 MHz slack)
+- **Estimated Fmax**: **39.03 MHz** (Timing constraints MET, +12.03 MHz slack)
 - **Bitstream Size**: **7,093.4 KiB** (`top.fs`)
 - **Runtime Artifacts**: `config.json` (840 B) + `weights.bin` (6,304 B), uploaded over UART at 115,200 baud (`img_base_addr = 0x10000`, `weight_base_addr = 0x20000`).
 

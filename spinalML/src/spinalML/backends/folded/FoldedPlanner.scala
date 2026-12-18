@@ -148,6 +148,13 @@ object FoldedPlanner {
     (nodeShapes.toSeq, nodeLastUse.toMap.withDefaultValue(0))
   }
 
+  private def gemmHasBias(spec: LayerSpec): Boolean = spec match {
+    case c: Conv2D => c.hasBias
+    case c: Conv1D => c.hasBias
+    case l: Linear => l.hasBias
+    case _         => false
+  }
+
   private class FeatureAccumulator(
     inputShape: Seq[Int],
     engineCfg: EngineConfig,
@@ -188,10 +195,10 @@ object FoldedPlanner {
       if (shOut.length >= 2) { maxHOut = maxHOut max shOut(0); maxWOut = maxWOut max shOut(1) }
     }
 
-    private def recordGemmParams(inC: Int, outC: Int, wIs4Bit: Boolean, p: FoldedLayerParams): Unit = {
+    private def recordGemmParams(inC: Int, outC: Int, wIs4Bit: Boolean, hasBiasSpec: Boolean): Unit = {
       maxCChunks = maxCChunks max ((inC + macK - 1) / macK) max ((outC + macK - 1) / macK)
       if (wIs4Bit) needW4 = true else anyW8 = true
-      if (p.biasesInt.nonEmpty || p.biasesDouble.nonEmpty) needBias = true
+      if (hasBiasSpec) needBias = true
       if (!isFloat) needRequant = true
     }
 
@@ -199,15 +206,15 @@ object FoldedPlanner {
       case c: Conv2D =>
         maxKH = maxKH max c.kernelSize; maxKW = maxKW max c.kernelSize
         val w4 = c.customWeightType.exists(_.getBitsWidth == 4) || p.isW4
-        recordGemmParams(c.inChannels, c.outChannels, w4, p)
+        recordGemmParams(c.inChannels, c.outChannels, w4, c.hasBias)
         maxBias = maxBias max (c.outChannels min engineCfg.maxTileN)
       case c: Conv1D =>
         maxKW = maxKW max c.kernelSize
         val w4 = c.customWeightType.exists(_.getBitsWidth == 4) || p.isW4
-        recordGemmParams(c.inChannels, c.outChannels, w4, p)
+        recordGemmParams(c.inChannels, c.outChannels, w4, c.hasBias)
       case l: Linear =>
         val w4 = l.customWeightType.exists(_.getBitsWidth == 4) || p.isW4
-        recordGemmParams(l.inFeatures, l.outFeatures, w4, p)
+        recordGemmParams(l.inFeatures, l.outFeatures, w4, l.hasBias)
       case _ =>
     }
 
@@ -495,7 +502,7 @@ object FoldedPlanner {
       val kTiles     = (totalChunks + maxChunksK - 1) / maxChunksK
       val fullMask   = (1 << macK) - 1
       val tailMask   = if (inC % macK == 0) fullMask else (1 << (inC % macK)) - 1
-      val biasEn     = p.biasesInt.nonEmpty || p.biasesDouble.nonEmpty
+      val biasEn     = gemmHasBias(spec)
 
       for (nStart <- 0 until nTot by engineCfg.maxTileN; mStart <- 0 until mTot by engineCfg.maxTileM; kt <- 0 until kTiles) {
         val curN      = (nTot - nStart) min engineCfg.maxTileN
@@ -525,7 +532,7 @@ object FoldedPlanner {
           yOutStart = if (isLinear) 0 else mStart / wOut, xOutStart = if (isLinear) 0 else mStart % wOut,
           cStart = cS, kxStart = kxS, kyStart = kyS, kStart = kOff,
           dstWriteWord = dstBase + mStart * dstRowWords + (nStart / macK), dstRowStrideWords = dstRowWords,
-          curCols = curN, biasEn = biasEn, requantEn = !isFloat, shift = p.shift, reluEn = fuseRelu, zpOut = p.zpOut,
+          curCols = curN, biasEn = biasEn, requantEn = !isFloat, reluEn = fuseRelu, zpOut = p.zpOut,
           srcLayerIdx = idx, inKReal = inC, mStart = mStart, nStart = nStart, kChunkOffset = kOff
         )
       }

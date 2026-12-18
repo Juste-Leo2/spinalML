@@ -142,7 +142,16 @@ object FoldedWeightPacker {
           if (p.scaleMuls.length == 1) p.scaleMuls.head
           else if (outCol < p.scaleMuls.length) p.scaleMuls(outCol)
           else 1
-        (b, s)
+        val shiftBits = hwProfile.postQuantCfg.maxShiftBits
+        val mulShift  = 32 - shiftBits
+        require(hwProfile.postQuantCfg.multBits <= mulShift,
+          s"FoldedWeightPacker: multBits=${hwProfile.postQuantCfg.multBits} exceeds $mulShift-bit packed mul32 payload")
+        require(p.shift >= 0 && p.shift < (1 << shiftBits),
+          s"FoldedWeightPacker: shift=${p.shift} out of [0, ${(1 << shiftBits) - 1}]")
+        require(s >= 0 && s < (1 << mulShift),
+          s"FoldedWeightPacker: scaleMul=$s exceeds $mulShift-bit unsigned range")
+        val packedMul = (s & ((1 << mulShift) - 1)) | ((p.shift & ((1 << shiftBits) - 1)) << mulShift)
+        (b, packedMul)
       }
       writer.putI32LE(cursor, bVal)
       writer.putI32LE(cursor + 4, sVal)

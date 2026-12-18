@@ -307,7 +307,6 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
         instr.dstRowStride := g.dstRowStrideWords
         instr.biasEn       := Bool(g.biasEn)
         instr.requantEn    := Bool(g.requantEn)
-        instr.shift        := g.shift
         instr.reluEn       := Bool(g.reluEn)
         instr.zpOut        := g.zpOut
       case a: VpuAluPassDesc =>
@@ -443,8 +442,12 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
   // Connect PostQuant (integer) or PostQuantFloat (FloatML)
   val instrReg = Reg(FoldedHwInstr(plan, axiConfig.addressWidth))
   if (!prof.isFloat) {
-    val pq = PostQuant(prof.postQuantCfg)
-    pq.io.params.shift    := instrReg.shift.resized
+    val pq        = PostQuant(prof.postQuantCfg)
+    val shiftBits = prof.postQuantCfg.maxShiftBits
+    val mulShift  = 32 - shiftBits
+    require(prof.postQuantCfg.multBits <= mulShift,
+      s"PostQuantConfig multBits=${prof.postQuantCfg.multBits} exceeds packed mul32 payload ($mulShift bits)")
+
     pq.io.params.outFmtId := 0
     if (prof.postQuantCfg.enableBias)         pq.io.params.biasEn    := instrReg.biasEn
     if (prof.postQuantCfg.enableRequant)      pq.io.params.requantEn := instrReg.requantEn
@@ -455,8 +458,9 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
       val ch = (pqCol +^ U(l)).resize(log2Up(prof.maxBiasEntries max 2))
       val bRaw = Mux(activeBank, biasMem1.readAsync(ch), biasMem0.readAsync(ch))
       val mRaw = Mux(activeBank, mulMem1.readAsync(ch), mulMem0.readAsync(ch))
+      if (l == 0) pq.io.params.shift := mRaw(mulShift, shiftBits bits).asUInt
       if (prof.postQuantCfg.enableBias)    pq.io.bias(l)     := bRaw.asSInt.resized
-      if (prof.postQuantCfg.enableRequant) pq.io.scaleMul(l) := mRaw.asUInt.resized
+      if (prof.postQuantCfg.enableRequant) pq.io.scaleMul(l) := mRaw(0, prof.postQuantCfg.multBits bits).asUInt
       pq.io.in.payload(l) := gemm.io.out.payload(l).asBits.asSInt
     }
     pq.io.in.valid := gemm.io.out.valid
