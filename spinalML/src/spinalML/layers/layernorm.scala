@@ -213,10 +213,12 @@ case class LayerNorm1D[T <: Data](dataType: HardType[T], channels: Int, seqLen: 
   // y_i = (x_i - mu) * invStdDev * gamma_i + beta_i
   val outPayload = Vec(dataType, channels)
   
-  // Synchronize invStdDevStream and carryDiffsStream
+  // Synchronize invStdDevStream and carryDiffsStream against outStream.ready
+  // (NOT io.y.stream.ready, otherwise m2sPipe latches while upstream holds and duplicates rows).
+  val outStream = Stream(Vec(dataType, channels))
   val finalSyncValid = invStdDevStream.valid && carryDiffsStream.valid
-  invStdDevStream.ready := io.y.stream.ready && carryDiffsStream.valid
-  carryDiffsStream.ready := io.y.stream.ready && invStdDevStream.valid
+  invStdDevStream.ready := outStream.ready && carryDiffsStream.valid
+  carryDiffsStream.ready := outStream.ready && invStdDevStream.valid
   
   for (i <- 0 until channels) {
     val diff = carryDiffsStream.payload(i)
@@ -229,7 +231,6 @@ case class LayerNorm1D[T <: Data](dataType: HardType[T], channels: Int, seqLen: 
     outPayload(i) := add(scaled, beta)
   }
   
-  val outStream = Stream(Vec(dataType, channels))
   outStream.valid := finalSyncValid
   outStream.payload := outPayload
   
