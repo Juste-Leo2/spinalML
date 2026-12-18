@@ -341,7 +341,8 @@ def assert_oracle_match(
     op_name: str = "unknown",
     seed: Optional[int] = None,
     rtl_bits: Optional[List[int]] = None,
-) -> None:
+    int_atol: int = 0,
+) -> Dict[str, Any]:
     assert tuple(rtl.shape) == tuple(ref.shape), (
         f"[{case_id}] shape mismatch: rtl={tuple(rtl.shape)} ref={tuple(ref.shape)}"
     )
@@ -349,21 +350,26 @@ def assert_oracle_match(
     strict = is_strict_mode()
     eff_max_ulp = 0 if strict else max_ulp
     eff_atol = 0.0 if strict else atol
-    tol_desc = "exact" if (dtype_name in INT_SPECS or (eff_max_ulp == 0 and eff_atol == 0.0)) else (
-        f"max_ulp={eff_max_ulp},atol={eff_atol}"
+    eff_int_atol = 0 if strict else int_atol
+    tol_desc = "exact" if (
+        (dtype_name in INT_SPECS and eff_int_atol == 0)
+        or (dtype_name in FLOATML_FORMATS and eff_max_ulp == 0 and eff_atol == 0.0)
+    ) else (
+        f"int_atol={eff_int_atol}" if dtype_name in INT_SPECS else f"max_ulp={eff_max_ulp},atol={eff_atol}"
     )
 
     if dtype_name in INT_SPECS:
-        passed = bool(torch.equal(rtl.to(torch.int64), ref.to(torch.int64)))
+        diff = (rtl.to(torch.int64) - ref.to(torch.int64)).abs()
+        passed = bool((diff <= eff_int_atol).all().item())
         metrics = compute_case_metrics(case_id, op_name, rtl, ref, dtype_name, passed, tol_desc, seed=seed, rtl_bits=rtl_bits)
         _SESSION_METRICS.append(metrics)
         if not passed:
             raise AssertionError(
-                f"[{case_id}] exact integer mismatch (max_abs={metrics['max_abs']}, "
+                f"[{case_id}] integer mismatch (max_abs={metrics['max_abs']} allowed={eff_int_atol}, "
                 f"exact={metrics['exact_numeric']}/{metrics['total']}): "
                 f"rtl={rtl.tolist()} ref={ref.tolist()}"
             )
-        return
+        return metrics
 
     if dtype_name in FLOATML_FORMATS:
         ref_q, ref_bits = quantize_to_floatml(ref, dtype_name)
@@ -396,6 +402,6 @@ def assert_oracle_match(
                 f"exact={metrics['exact_numeric']}/{metrics['total']}): "
                 f"rtl={rtl.float().tolist()} ref={ref_q.float().tolist()}"
             )
-        return
+        return metrics
 
     raise ValueError(f"Unsupported assertion dtype: {dtype_name}")
