@@ -15,6 +15,16 @@ object FoldedInstrCodec {
 
   case class FieldSpec(name: String, offset: Int, width: Int)
 
+  /** `(mTotW, nTotW, totalChunksW, kTilesW)` derived from the GEMM layers in `plan`. */
+  def gemmLoopWidths(plan: FoldedPlan): (Int, Int, Int, Int) = {
+    val gemms = plan.passes.collect { case g: GemmPassDesc => g }
+    val maxM  = gemms.map(_.mTot).foldLeft(1)(_ max _)
+    val maxN  = gemms.map(_.nTot).foldLeft(1)(_ max _)
+    val maxTC = gemms.map(_.totalChunks).foldLeft(1)(_ max _)
+    val maxKT = gemms.map(_.kTiles).foldLeft(1)(_ max _)
+    (log2Up(maxM + 1), log2Up(maxN + 1), log2Up(maxTC + 1), log2Up(maxKT + 1))
+  }
+
   /** Field declaration list matching [[FoldedHwInstr]] LSB-first bundle layout. */
   def fieldSpecs(plan: FoldedPlan): Seq[(String, Int)] = {
     val prof      = plan.hwProfile
@@ -22,6 +32,7 @@ object FoldedInstrCodec {
     val addrCfg   = prof.addrCfg
     val sramAddrW = log2Up(prof.sramAWords max 2)
     val ddrOffW   = log2Up((plan.totalBlobBytes max plan.totalSpillBytes max 64) + 1)
+    val (mTotW, nTotW, totalChunksW, kTilesW) = gemmLoopWidths(plan)
 
     Seq(
       "opcode"       -> 4,
@@ -29,15 +40,12 @@ object FoldedInstrCodec {
       "needLoadW"    -> 1,
       "wIs4Bit"      -> 1,
       "wDdrOffset"   -> ddrOffW,
-      "wWords"       -> log2Up((engineCfg.maxNGrps * engineCfg.maxChunksK) + 1),
-      "wNumCols"     -> log2Up(engineCfg.maxTileN + 1),
 
-      "curM"         -> log2Up(engineCfg.maxTileM + 1),
-      "curN"         -> log2Up(engineCfg.maxTileN + 1),
-      "curChunksK"   -> log2Up(engineCfg.maxChunksK + 1),
+      "mTot"         -> mTotW,
+      "nTot"         -> nTotW,
+      "totalChunks"  -> totalChunksW,
+      "kTiles"       -> kTilesW,
       "curLastMask"  -> engineCfg.macK,
-      "seedFromAcc"  -> 1,
-      "emitOut"      -> 1,
       "isLinear"     -> 1,
       "aBaseWord"    -> sramAddrW,
       "hIn"          -> addrCfg.hInW,
@@ -49,12 +57,6 @@ object FoldedInstrCodec {
       "kW"           -> addrCfg.kWW,
       "strideH"      -> addrCfg.strideHW,
       "strideW"      -> addrCfg.strideWW,
-      "yOutStart"    -> addrCfg.hOutW,
-      "xOutStart"    -> addrCfg.wOutW,
-      "cStart"       -> addrCfg.cChunkW,
-      "kxStart"      -> addrCfg.kWW,
-      "kyStart"      -> addrCfg.kHW,
-      "kStart"       -> (addrCfg.cChunkW + addrCfg.kWW + addrCfg.kHW),
 
       "dstBaseWord"  -> sramAddrW,
       "dstRowStride" -> sramAddrW,
@@ -99,14 +101,11 @@ object FoldedInstrCodec {
       "needLoadW"    -> 0,
       "wIs4Bit"      -> 0,
       "wDdrOffset"   -> 0,
-      "wWords"       -> 0,
-      "wNumCols"     -> 0,
-      "curM"         -> 1,
-      "curN"         -> 1,
-      "curChunksK"   -> 1,
+      "mTot"         -> 1,
+      "nTot"         -> 1,
+      "totalChunks"  -> 1,
+      "kTiles"       -> 1,
       "curLastMask"  -> ((1 << macK) - 1),
-      "seedFromAcc"  -> 0,
-      "emitOut"      -> 1,
       "isLinear"     -> 1,
       "aBaseWord"    -> 0,
       "hIn"          -> 1,
@@ -118,12 +117,6 @@ object FoldedInstrCodec {
       "kW"           -> 1,
       "strideH"      -> 1,
       "strideW"      -> 1,
-      "yOutStart"    -> 0,
-      "xOutStart"    -> 0,
-      "cStart"       -> 0,
-      "kxStart"      -> 0,
-      "kyStart"      -> 0,
-      "kStart"       -> 0,
       "dstBaseWord"  -> 0,
       "dstRowStride" -> 1,
       "biasEn"       -> 0,
@@ -151,14 +144,11 @@ object FoldedInstrCodec {
         defaults("needLoadW")    = b(g.needLoadW)
         defaults("wIs4Bit")      = b(g.wIs4Bit)
         defaults("wDdrOffset")   = g.wDdrOffsetBytes
-        defaults("wWords")       = g.wWords
-        defaults("wNumCols")     = g.curN
-        defaults("curM")         = g.curM
-        defaults("curN")         = g.curN
-        defaults("curChunksK")   = g.curChunksK
-        defaults("curLastMask")  = g.curLastMask
-        defaults("seedFromAcc")  = b(g.seedFromAcc)
-        defaults("emitOut")      = b(g.emitOut)
+        defaults("mTot")         = g.mTot
+        defaults("nTot")         = g.nTot
+        defaults("totalChunks")  = g.totalChunks
+        defaults("kTiles")       = g.kTiles
+        defaults("curLastMask")  = g.tailMask
         defaults("isLinear")     = b(g.isLinear)
         defaults("aBaseWord")    = g.aBaseWord
         defaults("hIn")          = g.hIn
@@ -170,13 +160,7 @@ object FoldedInstrCodec {
         defaults("kW")           = g.kW
         defaults("strideH")      = g.strideH
         defaults("strideW")      = g.strideW
-        defaults("yOutStart")    = g.yOutStart
-        defaults("xOutStart")    = g.xOutStart
-        defaults("cStart")       = g.cStart
-        defaults("kxStart")      = g.kxStart
-        defaults("kyStart")      = g.kyStart
-        defaults("kStart")       = g.kStart
-        defaults("dstBaseWord")  = g.dstWriteWord
+        defaults("dstBaseWord")  = g.dstBaseWord
         defaults("dstRowStride") = g.dstRowStrideWords
         defaults("biasEn")       = b(g.biasEn)
         defaults("requantEn")    = b(g.requantEn)

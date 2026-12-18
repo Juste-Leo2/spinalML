@@ -61,10 +61,11 @@ object FoldedWeightPacker {
     hwProfile: FoldedHwProfile,
     macK: Int,
     outCol: Int,
+    nEnd: Int,
     kcGlobal: Int,
     laneK: Int
   ): Int = {
-    if (outCol >= g.nStart + g.curN) return 0
+    if (outCol >= nEnd) return 0
     val (kRaw, strideK) = if (g.isLinear) {
       val kIdx = kcGlobal * macK + laneK
       (if (kIdx < g.inKReal) kIdx else -1, g.inKReal)
@@ -88,34 +89,47 @@ object FoldedWeightPacker {
     hwProfile: FoldedHwProfile,
     axiBytes: Int
   ): Unit = {
+    val maxTileN     = hwProfile.engineCfg.maxTileN
+    val maxTileM     = hwProfile.engineCfg.maxTileM
+    val maxChunksK   = hwProfile.engineCfg.maxChunksK
     val macN         = hwProfile.engineCfg.macN
     val macK         = hwProfile.engineCfg.macK
-    val nGrps        = (g.curN + macN - 1) / macN
     val wBitsPerElem = if (g.wIs4Bit) 4 else hwProfile.elemBits
     val wordBits     = macN * macK * wBitsPerElem
     require(wordBits % 8 == 0, s"Packed W word bits ($wordBits) must be byte-aligned")
     val wordBytes = wordBits / 8
 
-    var cursor = g.wDdrOffsetBytes
-    for (ng <- 0 until nGrps; kc <- 0 until g.curChunksK) {
-      val kcGlobal = g.kChunkOffset + kc
-      for (n <- 0 until macN; k <- 0 until macK) {
-        val outCol  = g.nStart + ng * macN + n
-        val wVal    = getLogicalWeightBits(g, p, hwProfile, macK, outCol, kcGlobal, k)
-        val elemIdx = n * macK + k
-        if (g.wIs4Bit) {
-          writer.orNibble(cursor, elemIdx, wVal)
-        } else if (hwProfile.elemBits == 8) {
-          writer.putByte(cursor + elemIdx, wVal)
-        } else {
-          writer.putU16LE(cursor + elemIdx * 2, wVal)
-        }
-      }
-      cursor += wordBytes
-    }
+    var ddrOff = g.wDdrOffsetBytes
+    for (nStart <- 0 until g.nTot by maxTileN; mStart <- 0 until g.mTot by maxTileM; kt <- 0 until g.kTiles) {
+      val curN       = (g.nTot - nStart) min maxTileN
+      val kOff       = kt * maxChunksK
+      val curChunks  = (g.totalChunks - kOff) min maxChunksK
+      val nGrps      = (curN + macN - 1) / macN
+      val wWordsTile = nGrps * curChunks
 
-    val wAlignedBytes = ((g.wWords * wordBytes + axiBytes - 1) / axiBytes) * axiBytes
-    packGemmBiasScale(writer, g.wDdrOffsetBytes + wAlignedBytes, g.nStart, g.curN, p, hwProfile)
+      var cursor = ddrOff
+      for (ng <- 0 until nGrps; kc <- 0 until curChunks) {
+        val kcGlobal = kOff + kc
+        for (n <- 0 until macN; k <- 0 until macK) {
+          val outCol  = nStart + ng * macN + n
+          val wVal    = getLogicalWeightBits(g, p, hwProfile, macK, outCol, nStart + curN, kcGlobal, k)
+          val elemIdx = n * macK + k
+          if (g.wIs4Bit) {
+            writer.orNibble(cursor, elemIdx, wVal)
+          } else if (hwProfile.elemBits == 8) {
+            writer.putByte(cursor + elemIdx, wVal)
+          } else {
+            writer.putU16LE(cursor + elemIdx * 2, wVal)
+          }
+        }
+        cursor += wordBytes
+      }
+
+      val wAlignedBytes  = ((wWordsTile * wordBytes + axiBytes - 1) / axiBytes) * axiBytes
+      val bsAlignedBytes = ((curN * 8 + axiBytes - 1) / axiBytes) * axiBytes
+      packGemmBiasScale(writer, ddrOff + wAlignedBytes, nStart, curN, p, hwProfile)
+      ddrOff += wAlignedBytes + bsAlignedBytes
+    }
   }
 
   private def packGemmBiasScale(

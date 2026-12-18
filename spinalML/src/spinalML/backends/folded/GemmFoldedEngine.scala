@@ -17,22 +17,20 @@ case class FoldedHwInstr(plan: FoldedPlan, axiAddrW: Int) extends Bundle {
   private val addrCfg   = prof.addrCfg
   private val sramAddrW = log2Up(prof.sramAWords max 2)
   private val ddrOffW   = log2Up((plan.totalBlobBytes max plan.totalSpillBytes max 64) + 1)
+  private val (mTotW, nTotW, totalChunksW, kTilesW) = FoldedInstrCodec.gemmLoopWidths(plan)
 
   val opcode           = UInt(4 bits)
   val bank             = UInt(1 bit)
   val needLoadW        = Bool()
   val wIs4Bit          = Bool()
   val wDdrOffset       = UInt(ddrOffW bits)
-  val wWords           = UInt(log2Up((engineCfg.maxNGrps * engineCfg.maxChunksK) + 1) bits)
-  val wNumCols         = UInt(log2Up(engineCfg.maxTileN + 1) bits)
 
-  // GEMM & AddrGen2D fields
-  val curM             = UInt(log2Up(engineCfg.maxTileM + 1) bits)
-  val curN             = UInt(log2Up(engineCfg.maxTileN + 1) bits)
-  val curChunksK       = UInt(log2Up(engineCfg.maxChunksK + 1) bits)
+  // GEMM layer loop bounds & AddrGen2D fields (tiles generated in hardware)
+  val mTot             = UInt(mTotW bits)
+  val nTot             = UInt(nTotW bits)
+  val totalChunks      = UInt(totalChunksW bits)
+  val kTiles           = UInt(kTilesW bits)
   val curLastMask      = Bits(engineCfg.macK bits)
-  val seedFromAcc      = Bool()
-  val emitOut          = Bool()
   val isLinear         = Bool()
   val aBaseWord        = UInt(sramAddrW bits)
   val hIn              = UInt(addrCfg.hInW bits)
@@ -44,12 +42,6 @@ case class FoldedHwInstr(plan: FoldedPlan, axiAddrW: Int) extends Bundle {
   val kW               = UInt(addrCfg.kWW bits)
   val strideH          = UInt(addrCfg.strideHW bits)
   val strideW          = UInt(addrCfg.strideWW bits)
-  val yOutStart        = UInt(addrCfg.hOutW bits)
-  val xOutStart        = UInt(addrCfg.wOutW bits)
-  val cStart           = UInt(addrCfg.cChunkW bits)
-  val kxStart          = UInt(addrCfg.kWW bits)
-  val kyStart          = UInt(addrCfg.kHW bits)
-  val kStart           = UInt(addrCfg.cChunkW + addrCfg.kWW + addrCfg.kHW bits)
 
   // Output / writeback geometry
   val dstBaseWord      = UInt(sramAddrW bits)
@@ -594,6 +586,30 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
   val poolKx   = Reg(UInt(prof.addrCfg.kWW bits)) init (0)
   val vpuRowIdx = Reg(UInt(prof.vecCfg.rowsW bits)) init (0)
 
+  // Hardware (n, m, k) tile-loop registers for GEMM layers
+  private val ddrOffW     = log2Up((plan.totalBlobBytes max plan.totalSpillBytes max 64) + 1)
+  private val (mTotW, nTotW, totalChunksW, kTilesW) = FoldedInstrCodec.gemmLoopWidths(plan)
+  private val maxTileM    = cfg.maxTileM
+  private val maxTileN    = cfg.maxTileN
+  private val maxChunksK  = cfg.maxChunksK
+  private val tileXW      = log2Up((prof.addrCfg.maxWOut + maxTileM) max 2)
+  private val tileCW      = log2Up((prof.addrCfg.maxCChunks + maxChunksK) max 2)
+  val tileNStart    = Reg(UInt(nTotW bits)) init (0)
+  val tileMStart    = Reg(UInt(mTotW bits)) init (0)
+  val tileKt        = Reg(UInt(kTilesW bits)) init (0)
+  val tileKOff      = Reg(UInt(totalChunksW bits)) init (0)
+  val tileBank      = RegInit(False)
+  val tileWDdrOff   = Reg(UInt(ddrOffW bits)) init (0)
+  val tileABaseWord = Reg(UInt(sramAddrW bits)) init (0)
+  val tileDstWord   = Reg(UInt(sramAddrW bits)) init (0)
+  val tileYOut      = Reg(UInt(prof.addrCfg.hOutW bits)) init (0)
+  val tileXOut      = Reg(UInt(tileXW bits)) init (0)
+  val tileC         = Reg(UInt(tileCW bits)) init (0)
+  val tileKx        = Reg(UInt(prof.addrCfg.kWW bits)) init (0)
+  val tileKy        = Reg(UInt(prof.addrCfg.kHW bits)) init (0)
+  val tileNormK     = RegInit(False)
+  val tileNormM     = RegInit(False)
+
   // AXI 32-bit packing for SRAM_A <-> AXI4
   val a32PerWord    = aWordBits / 32
   val a32BufCap     = (a32PerWord max axiChunksPerBeat max 2)
@@ -775,33 +791,75 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
     }
 
     // -------------------------------------------------------------------------
-    // GEMM execution (with AXI weight+bias loader & Ping-Pong bank tracking)
+    // GEMM execution (hardware (n, m, k) tile loops + AXI weight/bias loader)
     // -------------------------------------------------------------------------
     val stateExecGemm: State = new State {
-      onEntry { phase := 0; gemmDoneFlag := False; packDoneFlag := False }
+      onEntry {
+        phase         := 5
+        gemmDoneFlag  := False
+        packDoneFlag  := False
+        tileNStart    := 0
+        tileMStart    := 0
+        tileKt        := 0
+        tileKOff      := 0
+        tileYOut      := 0
+        tileXOut      := 0
+        tileC         := 0
+        tileKx        := 0
+        tileKy        := 0
+        tileNormK     := False
+        tileNormM     := False
+      }
       whenIsActive {
-        when(phase === 0) {
+        def clampTile(rem: UInt, maxTile: Int): UInt = {
+          val targetW = log2Up(maxTile + 1)
+          if ((BigInt(1) << rem.getWidth) - 1 <= maxTile) rem.resize(targetW)
+          else {
+            val cmpW = rem.getWidth max targetW
+            Mux(rem.resize(cmpW) > U(maxTile, cmpW bits), U(maxTile, targetW bits), rem.resize(targetW))
+          }
+        }
+        val tileCurN       = clampTile(instrReg.nTot - tileNStart, maxTileN)
+        val tileCurM       = clampTile(instrReg.mTot - tileMStart, maxTileM)
+        val tileCurChunksK = clampTile(instrReg.totalChunks - tileKOff, maxChunksK)
+        val tileSeedAcc    = tileKt =/= 0
+        val tileEmitOut    = (tileKt +^ U(1)) >= instrReg.kTiles
+        val tileLastMask   = Mux(instrReg.isLinear && tileEmitOut, instrReg.curLastMask, B((1 << macK) - 1, macK bits))
+
+        val tileNGrps = (if (isPow2(macN)) (tileCurN +^ U(macN - 1)) >> log2Up(macN)
+                         else (tileCurN +^ U(macN - 1)) / U(macN)).resize(log2Up(cfg.maxNGrps + 1))
+        val tileWWords    = (tileNGrps * tileCurChunksK).resize(log2Up((cfg.maxNGrps * cfg.maxChunksK) + 1))
+        val wBytesRaw     = (tileWWords * U(wWordBits / 8)).resize(20 bits)
+        val wAligned      = (((wBytesRaw +^ U(axiBytes - 1)) >> log2Up(axiBytes)) << log2Up(axiBytes)).resize(20 bits)
+        val bsBytes       = (tileCurN * U(8)).resize(20 bits)
+        val bsAligned     = (((bsBytes +^ U(axiBytes - 1)) >> log2Up(axiBytes)) << log2Up(axiBytes)).resize(20 bits)
+        val tileTotalB    = (wAligned +^ bsAligned)
+        val tileWDdrBytes = tileTotalB.resize(ddrOffW)
+        val tileBeats     = (tileTotalB >> log2Up(axiBytes)).resize(17 bits)
+
+        when(phase === 5) {
+          // Latch layer-base fields after stateDecodeInstr registers instrReg
+          tileBank      := instrReg.bank(0)
+          tileWDdrOff   := instrReg.wDdrOffset
+          tileABaseWord := instrReg.aBaseWord
+          tileDstWord   := instrReg.dstBaseWord
+          phase         := 0
+        } elsewhen(phase === 0) {
           // Ensure weight bank is loaded via AXI4 if needed
-          val needFetch = instrReg.needLoadW && (!wLoadedMask(instrReg.bank) || wBankOffset(instrReg.bank) =/= instrReg.wDdrOffset)
+          val needFetch = instrReg.needLoadW && (!wLoadedMask(tileBank.asUInt) || wBankOffset(tileBank.asUInt) =/= tileWDdrOff.resized)
           when(!needFetch) {
-            activeBank := instrReg.bank(0)
+            activeBank := tileBank
             activeWIs4 := instrReg.wIs4Bit
             phase := 2
           } elsewhen(!dmaWActive && axiReader.io.cmd.ready && !rBufValid) {
-            val wBytesRaw = (instrReg.wWords * U(wWordBits / 8)).resize(20 bits)
-            val wAligned  = (((wBytesRaw +^ U(axiBytes - 1)) / U(axiBytes)) * U(axiBytes)).resize(20 bits)
-            val bsBytes   = (instrReg.wNumCols * U(8)).resize(20 bits)
-            val bsAligned = (((bsBytes +^ U(axiBytes - 1)) / U(axiBytes)) * U(axiBytes)).resize(20 bits)
-            val beats     = ((wAligned +^ bsAligned) >> log2Up(axiBytes)).resize(17 bits)
-
             axiReader.io.cmd.valid         := True
-            axiReader.io.cmd.payload.addr  := (io.weightDdrAddr + instrReg.wDdrOffset.resize(axiConfig.addressWidth))
-            axiReader.io.cmd.payload.beats := beats
+            axiReader.io.cmd.payload.addr  := (io.weightDdrAddr + tileWDdrOff.resize(axiConfig.addressWidth))
+            axiReader.io.cmd.payload.beats := tileBeats
             when(axiReader.io.cmd.fire) {
               dmaWActive  := True
-              dmaWBank    := instrReg.bank(0)
-              dmaWTargetW := instrReg.wWords.resized
-              dmaWNCols   := instrReg.wNumCols.resized
+              dmaWBank    := tileBank
+              dmaWTargetW := tileWWords.resized
+              dmaWNCols   := tileCurN.resized
               dmaWIs4Bit  := instrReg.wIs4Bit
               wSub32Cnt   := 0
               wWordCnt    := 0
@@ -815,24 +873,24 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
           when(!dmaWActive && axiReader.io.cmd.ready) {
             rBufValid := False
             rChunkIdx := 0
-            wLoadedMask(instrReg.bank) := True
-            wBankOffset(instrReg.bank) := instrReg.wDdrOffset
-            activeBank := instrReg.bank(0)
+            wLoadedMask(tileBank.asUInt) := True
+            wBankOffset(tileBank.asUInt) := tileWDdrOff.resized
+            activeBank := tileBank
             activeWIs4 := instrReg.wIs4Bit
             phase := 2
           }
         } elsewhen(phase === 2) {
           // Issue GEMM command + AddrGen2D command
           gemm.io.cmd.valid               := True
-          gemm.io.cmd.payload.curM        := instrReg.curM
-          gemm.io.cmd.payload.curN        := instrReg.curN
-          gemm.io.cmd.payload.curChunksK  := instrReg.curChunksK
-          gemm.io.cmd.payload.curLastMask := instrReg.curLastMask
-          gemm.io.cmd.payload.seedFromAcc := instrReg.seedFromAcc
-          gemm.io.cmd.payload.emitOut     := instrReg.emitOut
+          gemm.io.cmd.payload.curM        := tileCurM
+          gemm.io.cmd.payload.curN        := tileCurN
+          gemm.io.cmd.payload.curChunksK  := tileCurChunksK
+          gemm.io.cmd.payload.curLastMask := tileLastMask
+          gemm.io.cmd.payload.seedFromAcc := tileSeedAcc
+          gemm.io.cmd.payload.emitOut     := tileEmitOut
 
           addrGen.io.cmd.isLinear    := instrReg.isLinear
-          addrGen.io.cmd.baseAddr    := instrReg.aBaseWord
+          addrGen.io.cmd.baseAddr    := tileABaseWord
           addrGen.io.cmd.hIn         := instrReg.hIn
           addrGen.io.cmd.wIn         := instrReg.wIn
           addrGen.io.cmd.wOut        := instrReg.wOut
@@ -844,20 +902,20 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
           addrGen.io.cmd.strideW     := instrReg.strideW
           addrGen.io.cmd.padTop      := 0
           addrGen.io.cmd.padLeft     := 0
-          addrGen.io.cmd.yOutStart   := instrReg.yOutStart
-          addrGen.io.cmd.xOutStart   := instrReg.xOutStart
-          addrGen.io.cmd.cStart      := instrReg.cStart
-          addrGen.io.cmd.kxStart     := instrReg.kxStart
-          addrGen.io.cmd.kyStart     := instrReg.kyStart
-          addrGen.io.cmd.kStart      := instrReg.kStart
+          addrGen.io.cmd.yOutStart   := tileYOut
+          addrGen.io.cmd.xOutStart   := tileXOut.resize(prof.addrCfg.wOutW)
+          addrGen.io.cmd.cStart      := tileC.resize(prof.addrCfg.cChunkW)
+          addrGen.io.cmd.kxStart     := tileKx
+          addrGen.io.cmd.kyStart     := tileKy
+          addrGen.io.cmd.kStart      := tileKOff.resize(addrGen.io.cmd.kStart.getWidth)
 
-          val wordsPerRowOut = ((instrReg.curN +^ U(macK - 1)) / U(macK)).resize(sramAddrW + 2)
+          val wordsPerRowOut = ((tileCurN +^ U(macK - 1)) >> log2Up(macK)).resize(sramAddrW + 2)
           when(gemm.io.cmd.fire) {
-            wbAddr       := instrReg.dstBaseWord
-            wbRow        := instrReg.dstBaseWord
-            wordsLeft    := (instrReg.curM * wordsPerRowOut).resize(sramAddrW + 2)
+            wbAddr       := tileDstWord
+            wbRow        := tileDstWord
+            wordsLeft    := (tileCurM * wordsPerRowOut).resize(sramAddrW + 2)
             gemmDoneFlag := False
-            packDoneFlag := !instrReg.emitOut
+            packDoneFlag := !tileEmitOut
             phase        := 3
           }
         } elsewhen(phase === 3) {
@@ -865,7 +923,7 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
           aRdEn   := addrGen.io.memEn
           aRdAddr := addrGen.io.memAddr
           addrGen.io.cmd.isLinear    := instrReg.isLinear
-          addrGen.io.cmd.baseAddr    := instrReg.aBaseWord
+          addrGen.io.cmd.baseAddr    := tileABaseWord
           addrGen.io.cmd.hIn         := instrReg.hIn
           addrGen.io.cmd.wIn         := instrReg.wIn
           addrGen.io.cmd.wOut        := instrReg.wOut
@@ -877,14 +935,14 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
           addrGen.io.cmd.strideW     := instrReg.strideW
           addrGen.io.cmd.padTop      := 0
           addrGen.io.cmd.padLeft     := 0
-          addrGen.io.cmd.yOutStart   := instrReg.yOutStart
-          addrGen.io.cmd.xOutStart   := instrReg.xOutStart
-          addrGen.io.cmd.cStart      := instrReg.cStart
-          addrGen.io.cmd.kxStart     := instrReg.kxStart
-          addrGen.io.cmd.kyStart     := instrReg.kyStart
-          addrGen.io.cmd.kStart      := instrReg.kStart
+          addrGen.io.cmd.yOutStart   := tileYOut
+          addrGen.io.cmd.xOutStart   := tileXOut.resize(prof.addrCfg.wOutW)
+          addrGen.io.cmd.cStart      := tileC.resize(prof.addrCfg.cChunkW)
+          addrGen.io.cmd.kxStart     := tileKx
+          addrGen.io.cmd.kyStart     := tileKy
+          addrGen.io.cmd.kStart      := tileKOff.resize(addrGen.io.cmd.kStart.getWidth)
 
-          packer.io.curCols   := instrReg.curN.resized
+          packer.io.curCols   := tileCurN.resized
           packerInMux         << postQuantOut
           packer.io.wordOut.ready := True
 
@@ -906,8 +964,93 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
           when(gemm.io.done) { gemmDoneFlag := True }
 
           when(gemmDoneFlag && packDoneFlag) {
-            pc := pc + 1
-            goto(stateFetchInstr)
+            val nextWDdrOff = (tileWDdrOff + tileWDdrBytes).resize(ddrOffW)
+            val nextBank    = !tileBank
+            val hasNextK    = (tileKt +^ U(1)) < instrReg.kTiles
+            val hasNextM    = (tileMStart +^ U(maxTileM)) < instrReg.mTot
+            val hasNextN    = (tileNStart +^ U(maxTileN)) < instrReg.nTot
+            val mDstStep    = (instrReg.dstRowStride * U(maxTileM)).resize(sramAddrW)
+            val mAStep      = (instrReg.cChunks * U(maxTileM)).resize(sramAddrW)
+
+            when(hasNextK) {
+              tileWDdrOff := nextWDdrOff
+              tileBank    := nextBank
+              tileKt      := (tileKt + 1).resized
+              tileKOff    := (tileKOff + U(maxChunksK)).resized
+              when(instrReg.isLinear) {
+                phase := 0
+              } otherwise {
+                tileC     := (tileC + U(maxChunksK)).resized
+                tileNormK := True
+                tileNormM := False
+                phase     := 4
+              }
+            } elsewhen(hasNextM) {
+              tileWDdrOff := nextWDdrOff
+              tileBank    := nextBank
+              tileKt      := 0
+              tileKOff    := 0
+              tileC       := 0
+              tileKx      := 0
+              tileKy      := 0
+              tileMStart  := (tileMStart + U(maxTileM)).resized
+              tileDstWord := (tileDstWord + mDstStep).resize(sramAddrW)
+              when(instrReg.isLinear) {
+                tileABaseWord := (tileABaseWord + mAStep).resize(sramAddrW)
+                phase := 0
+              } otherwise {
+                tileXOut  := (tileXOut + U(maxTileM)).resized
+                tileNormK := False
+                tileNormM := True
+                phase     := 4
+              }
+            } elsewhen(hasNextN) {
+              val nextNStart = (tileNStart + U(maxTileN)).resized
+              val nextDstN   = (instrReg.dstBaseWord + (nextNStart >> log2Up(macK)).resize(sramAddrW)).resize(sramAddrW)
+              tileWDdrOff   := nextWDdrOff
+              tileBank      := nextBank
+              tileKt        := 0
+              tileKOff      := 0
+              tileC         := 0
+              tileKx        := 0
+              tileKy        := 0
+              tileMStart    := 0
+              tileYOut      := 0
+              tileXOut      := 0
+              tileABaseWord := instrReg.aBaseWord
+              tileNStart    := nextNStart
+              tileDstWord   := nextDstN
+              phase         := 0
+            } otherwise {
+              pc := pc + 1
+              goto(stateFetchInstr)
+            }
+          }
+        } elsewhen(phase === 4) {
+          // Division-free coordinate normalization for Conv2D/Conv1D tile steps
+          when(tileNormK) {
+            when(tileC >= instrReg.cChunks.resize(tileCW)) {
+              tileC := (tileC - instrReg.cChunks.resize(tileCW)).resized
+              when((tileKx +^ U(1)) >= instrReg.kW) {
+                tileKx := 0
+                tileKy := (tileKy + 1).resized
+              } otherwise {
+                tileKx := (tileKx + 1).resized
+              }
+            } otherwise {
+              tileNormK := False
+              phase     := 0
+            }
+          } elsewhen(tileNormM) {
+            when(tileXOut >= instrReg.wOut.resize(tileXW)) {
+              tileXOut := (tileXOut - instrReg.wOut.resize(tileXW)).resized
+              tileYOut := (tileYOut + 1).resized
+            } otherwise {
+              tileNormM := False
+              phase     := 0
+            }
+          } otherwise {
+            phase := 0
           }
         }
       }
