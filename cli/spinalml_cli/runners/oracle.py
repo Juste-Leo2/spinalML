@@ -2,6 +2,7 @@
 
 """Two-pass PyTorch CPU oracle runner (mill -j 1 RTL trace export -> pytest)."""
 
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -79,25 +80,26 @@ def _run_scala_oracle(
     console.print(f"[bold cyan][1/2] Generating RTL simulation traces[/] (seed={seed}, out={out_dir})...")
     t0 = time.monotonic()
 
-    if verbose:
-        res = subprocess.run(cmd, cwd=str(project_root), env=env)
-        dt = time.monotonic() - t0
-        if res.returncode != 0:
-            console.print(f"[bold red]RTL trace generation failed[/] (rc={res.returncode}) in {dt:.1f}s")
-            return res.returncode
-        console.print(f"[green]RTL traces generated[/] in {dt:.1f}s")
-        return 0
-
-    res = subprocess.run(cmd, cwd=str(project_root), env=env, capture_output=True, text=True)
+    res = subprocess.run(cmd, cwd=str(project_root), env=env) if verbose else subprocess.run(
+        cmd, cwd=str(project_root), env=env, capture_output=True, text=True
+    )
     dt = time.monotonic() - t0
-    log_file = log_dir / "oracle_sim.log"
-    log_file.write_text((res.stdout or "") + "\n" + (res.stderr or ""), encoding="utf-8", errors="replace")
+    if not verbose:
+        log_file = log_dir / "oracle_sim.log"
+        log_file.write_text((res.stdout or "") + "\n" + (res.stderr or ""), encoding="utf-8", errors="replace")
+
+    for build_dir in (out_dir / "sim", out_dir / "rtl", project_root / "out" / "oracle" / "sim", project_root / "out" / "oracle" / "rtl"):
+        if build_dir.exists():
+            shutil.rmtree(build_dir, ignore_errors=True)
 
     if res.returncode != 0:
-        console.print(f"[bold red]RTL trace generation failed[/] (rc={res.returncode}) in {dt:.1f}s -> {log_file}")
-        tail = ((res.stdout or "") + "\n" + (res.stderr or "")).strip().splitlines()[-25:]
-        for line in tail:
-            console.print(line)
+        if verbose:
+            console.print(f"[bold red]RTL trace generation failed[/] (rc={res.returncode}) in {dt:.1f}s")
+        else:
+            console.print(f"[bold red]RTL trace generation failed[/] (rc={res.returncode}) in {dt:.1f}s -> {log_file}")
+            tail = ((res.stdout or "") + "\n" + (res.stderr or "")).strip().splitlines()[-25:]
+            for line in tail:
+                console.print(line)
         return res.returncode
 
     console.print(f"[green]RTL traces generated[/] in {dt:.1f}s")
@@ -157,7 +159,9 @@ def run_all_oracle_tests(
     console.print(f"[bold cyan][2/2] Comparing {len(traces)} RTL trace(s) against PyTorch CPU[/]...")
     cmd: List[str] = [py_bin, "-m", "pytest", str(tests_dir)]
     if filter_pattern:
-        cmd.extend(["-k", filter_pattern])
+        pytest_expr = " or ".join(t.strip() for t in filter_pattern.split(",") if t.strip())
+        if pytest_expr:
+            cmd.extend(["-k", pytest_expr])
     if strict:
         cmd.append("--strict-oracle")
     if fail_fast:

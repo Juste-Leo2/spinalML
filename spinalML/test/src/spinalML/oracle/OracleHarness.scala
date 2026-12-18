@@ -54,14 +54,41 @@ object OracleHarness {
   def matchesFilter(spec: OracleSpec, filter: Option[String]): Boolean = filter match {
     case None => true
     case Some(pat) =>
-      val low = pat.toLowerCase
-      spec.caseId.toLowerCase.contains(low) || spec.op.toLowerCase.contains(low)
+      val tokens = pat.split(",").map(_.trim.toLowerCase).filter(_.nonEmpty)
+      if (tokens.isEmpty) true
+      else {
+        val cid = spec.caseId.toLowerCase
+        val op = spec.op.toLowerCase
+        tokens.exists(t => cid.contains(t) || op.contains(t))
+      }
   }
 
   def simConfig(caseId: String): SpinalSimConfig =
     SimConfig
+      .workspacePath("out/oracle/sim")
       .workspaceName(caseId)
       .withConfig(SpinalConfig(targetDirectory = s"out/oracle/rtl/$caseId"))
+
+  private def deleteRecursive(p: Path): Unit = {
+    if (Files.exists(p)) {
+      Files.walkFileTree(p, new java.nio.file.SimpleFileVisitor[Path] {
+        override def visitFile(file: Path, attrs: java.nio.file.attribute.BasicFileAttributes): java.nio.file.FileVisitResult = {
+          try { Files.deleteIfExists(file) } catch { case _: Throwable => () }
+          java.nio.file.FileVisitResult.CONTINUE
+        }
+        override def postVisitDirectory(dir: Path, exc: java.io.IOException): java.nio.file.FileVisitResult = {
+          try { Files.deleteIfExists(dir) } catch { case _: Throwable => () }
+          java.nio.file.FileVisitResult.CONTINUE
+        }
+      })
+    }
+  }
+
+  /** Reclaim Verilator build/PCH artifacts (~275 MB/case) once JSON trace is written. */
+  def cleanupCaseWorkspace(outDir: Path, caseId: String): Unit = {
+    deleteRecursive(outDir.resolve("sim").resolve(caseId))
+    deleteRecursive(outDir.resolve("rtl").resolve(caseId))
+  }
 
   def encodeSIntBits(v: Int, width: Int): Long = {
     val mask = if (width >= 64) -1L else (1L << width) - 1L
@@ -71,6 +98,26 @@ object OracleHarness {
   def encodeUIntBits(v: Int, width: Int): Long = {
     val mask = if (width >= 64) -1L else (1L << width) - 1L
     v.toLong & mask
+  }
+
+  def genSIntValues(n: Int, bits: Int, lo: Int, hi: Int, fixed: Seq[Int], rng: Random): Seq[Long] = {
+    val vals = fixed ++ Seq.fill((n - fixed.length) max 0)(lo + rng.nextInt(hi - lo + 1))
+    vals.take(n).map(v => encodeSIntBits(v, bits))
+  }
+
+  def genUIntValues(n: Int, bits: Int, lo: Int, hi: Int, fixed: Seq[Int], rng: Random): Seq[Long] = {
+    val vals = fixed ++ Seq.fill((n - fixed.length) max 0)(lo + rng.nextInt(hi - lo + 1))
+    vals.take(n).map(v => encodeUIntBits(v, bits))
+  }
+
+  def genFloatValues(n: Int, expBits: Int, mantBits: Int, fixed: Seq[Double], scale: Double, rng: Random): Seq[Long] = {
+    val vals = fixed ++ Seq.fill((n - fixed.length) max 0)((rng.nextDouble() * 2.0 - 1.0) * scale)
+    vals.take(n).map(v => encodeFloatBits(expBits, mantBits, v))
+  }
+
+  def genFloatFromPool(n: Int, expBits: Int, mantBits: Int, fixed: Seq[Double], pool: Seq[Double], rng: Random): Seq[Long] = {
+    val vals = fixed ++ Seq.fill((n - fixed.length) max 0)(pool(rng.nextInt(pool.length)))
+    vals.take(n).map(v => encodeFloatBits(expBits, mantBits, v))
   }
 
   def encodeFloatBits(expBits: Int, mantBits: Int, v: Double): Long =
