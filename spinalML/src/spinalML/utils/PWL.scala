@@ -60,8 +60,15 @@ object PWLLUTs {
         val b = y_start - a * x_start
 
         val safeA = if (a.isNaN || a.isInfinity) 0.0 else a
-        val safeB = if (b.isNaN || b.isInfinity) y_start else b
-        (safeA, safeB)
+        // Integer PWL slope ROM stores integers: |a| < 0.5 quantizes to 0, so evaluate at midpoint instead of dropping a*x.
+        if (!isFloat && Math.abs(safeA) < 0.5) {
+          val yMid = mathFn((x_start + x_end) * 0.5)
+          val safeMid = if (yMid.isNaN || yMid.isInfinity) y_start else yMid
+          (0.0, safeMid)
+        } else {
+          val safeB = if (b.isNaN || b.isInfinity) y_start else b
+          (safeA, safeB)
+        }
       }
     }
   }

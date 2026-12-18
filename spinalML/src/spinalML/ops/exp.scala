@@ -22,13 +22,7 @@ case class ExpOp[T <: Data](dataType: HardType[T], shape: Seq[Int], lanes: Int,
   }
   
   if (bitWidth <= 8) {
-    val isFloat = dataType().isInstanceOf[FloatML]
-    val (valFn, encodeFn) = if (isFloat) {
-      val f = dataType().asInstanceOf[FloatML]
-      (MathLUTs.floatValFn(f.expBits, f.mantBits), MathLUTs.floatEncodeFn(f.expBits, f.mantBits, rounding))
-    } else {
-      (MathLUTs.intValFn(bitWidth), MathLUTs.intEncodeFn(bitWidth, rounding))
-    }
+    val (valFn, encodeFn) = MathLUTs.unaryCodecs(dataType, rounding)
     
     val lutOp = UnaryLUTOp(dataType, shape, lanes, valFn, encodeFn, Math.exp)
     lutOp.io.a <> io.a

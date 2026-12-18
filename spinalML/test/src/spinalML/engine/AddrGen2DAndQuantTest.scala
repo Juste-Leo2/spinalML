@@ -781,4 +781,231 @@ class AddrGen2DAndQuantTest extends AnyFunSuite {
       }
     }
   }
+
+  test("Equivalence: PreQuantVector == CastOp (I4/I8 -> I8) and PostQuant == RequantizeOp(Rne) (I32 -> I8/I4)") {
+    import spinalML.dtypes.I4
+    import spinalML.ops.{CastOp, RequantizeOp}
+
+    val preProfile = PreQuantProfile(
+      supportedFmts = Seq(QuantFmt.I4, QuantFmt.I8),
+      internalBits = 8,
+      enableZeroPoint = false,
+      pipelineStage = true
+    )
+
+    class PreQuantVsCastDut extends Component {
+      val preQ   = PreQuantVector(preProfile, lanes = 1)
+      val castI4 = CastOp(I4(), I8(), Seq(1), 1)
+      val castI8 = CastOp(I8(), I8(), Seq(1), 1)
+
+      val io = new Bundle {
+        val preCtrl   = spinal.core.in(PreQuantCtrl(preProfile))
+        val preIn     = slave(Stream(Vec(Bits(8 bits), 1)))
+        val preOut    = master(Stream(Vec(SInt(8 bits), 1)))
+        val castI4In  = slave(Stream(Vec(SInt(4 bits), 1)))
+        val castI4Out = master(Stream(Vec(SInt(8 bits), 1)))
+        val castI8In  = slave(Stream(Vec(SInt(8 bits), 1)))
+        val castI8Out = master(Stream(Vec(SInt(8 bits), 1)))
+      }
+
+      preQ.io.ctrl := io.preCtrl
+      preQ.io.in   <> io.preIn
+      io.preOut    <> preQ.io.out
+
+      castI4.io.a.stream <> io.castI4In
+      io.castI4Out       <> castI4.io.c.stream
+      castI8.io.a.stream <> io.castI8In
+      io.castI8Out       <> castI8.io.c.stream
+    }
+
+    SimConfig.compile(new PreQuantVsCastDut).doSim { dut =>
+      dut.clockDomain.forkStimulus(10)
+      dut.io.preIn.valid     #= false
+      dut.io.castI4In.valid  #= false
+      dut.io.castI8In.valid  #= false
+      dut.io.preOut.ready    #= true
+      dut.io.castI4Out.ready #= true
+      dut.io.castI8Out.ready #= true
+      dut.io.preCtrl.fmtId   #= 0
+      dut.io.preCtrl.subIdx  #= 0
+      dut.clockDomain.waitSampling(2)
+
+      def runPre(fmt: QuantFmt, subIdx: Int, rawByte: Int): Int = {
+        dut.io.preCtrl.fmtId  #= preProfile.fmtIndex(fmt)
+        dut.io.preCtrl.subIdx #= subIdx
+        dut.io.preIn.payload(0) #= (rawByte & 0xFF)
+        dut.io.preIn.valid #= true
+        dut.clockDomain.waitSamplingWhere(dut.io.preIn.ready.toBoolean)
+        dut.io.preIn.valid #= false
+        var guard = 0
+        while (!dut.io.preOut.valid.toBoolean && guard < 10) {
+          dut.clockDomain.waitSampling()
+          guard += 1
+        }
+        assert(dut.io.preOut.valid.toBoolean)
+        val res = dut.io.preOut.payload(0).toInt
+        dut.clockDomain.waitSampling()
+        res
+      }
+
+      def runCastI4(v: Int): Int = {
+        dut.io.castI4In.payload(0) #= v
+        dut.io.castI4In.valid #= true
+        dut.clockDomain.waitSamplingWhere(dut.io.castI4Out.valid.toBoolean)
+        val res = dut.io.castI4Out.payload(0).toInt
+        dut.io.castI4In.valid #= false
+        dut.clockDomain.waitSampling()
+        res
+      }
+
+      def runCastI8(v: Int): Int = {
+        dut.io.castI8In.payload(0) #= v
+        dut.io.castI8In.valid #= true
+        dut.clockDomain.waitSamplingWhere(dut.io.castI8Out.valid.toBoolean)
+        val res = dut.io.castI8Out.payload(0).toInt
+        dut.io.castI8In.valid #= false
+        dut.clockDomain.waitSampling()
+        res
+      }
+
+      // Exhaustive I4 [-8..7] on both low and high nibbles
+      for (v <- -8 to 7) {
+        val exp = runCastI4(v)
+        val gotLo = runPre(QuantFmt.I4, subIdx = 0, rawByte = v & 0xF)
+        val gotHi = runPre(QuantFmt.I4, subIdx = 1, rawByte = (v & 0xF) << 4)
+        assert(gotLo == exp, s"PreQuant I4 lo mismatch for $v: got=$gotLo cast=$exp")
+        assert(gotHi == exp, s"PreQuant I4 hi mismatch for $v: got=$gotHi cast=$exp")
+      }
+
+      // Edge + random I8 [-128..127]
+      val rngPre = new Random(42)
+      val i8Samples = Seq(-128, -127, -1, 0, 1, 127) ++ Seq.fill(32)(rngPre.nextInt(256) - 128)
+      for (v <- i8Samples) {
+        val exp = runCastI8(v)
+        val got = runPre(QuantFmt.I8, subIdx = 0, rawByte = v & 0xFF)
+        assert(got == exp, s"PreQuant I8 mismatch for $v: got=$got cast=$exp")
+      }
+    }
+
+    val pqCfg = PostQuantConfig(
+      vecLanes = 1,
+      macK = 4,
+      accBits = 32,
+      outElemBits = 8,
+      multBits = 18,
+      maxShiftBits = 6,
+      enableBias = false,
+      enableRequant = true,
+      enableRelu = false,
+      enableZeroPointOut = false,
+      outFmts = Seq(QuantFmt.I8, QuantFmt.I4),
+      rounding = RoundingMode.Rne
+    )
+
+    class PostQuantVsRequantizeDut(shiftVal: Int) extends Component {
+      val postQ = PostQuant(pqCfg)
+      val reqI8 = RequantizeOp(I32(), I8(), Seq(1), 1, shift = shiftVal, rounding = RoundingMode.Rne)
+      val reqI4 = RequantizeOp(I32(), I4(), Seq(1), 1, shift = shiftVal, rounding = RoundingMode.Rne)
+
+      val io = new Bundle {
+        val pqParams  = spinal.core.in(PostQuantParams(pqCfg))
+        val pqScale   = spinal.core.in(Vec(UInt(pqCfg.multBits bits), 1))
+        val pqIn      = slave(Stream(Vec(SInt(32 bits), 1)))
+        val pqOut     = master(Stream(Vec(Bits(8 bits), 1)))
+        val reqI8In   = slave(Stream(Vec(SInt(32 bits), 1)))
+        val reqI8Out  = master(Stream(Vec(SInt(8 bits), 1)))
+        val reqI4In   = slave(Stream(Vec(SInt(32 bits), 1)))
+        val reqI4Out  = master(Stream(Vec(SInt(4 bits), 1)))
+      }
+
+      postQ.io.params   := io.pqParams
+      postQ.io.scaleMul := io.pqScale
+      postQ.io.in       <> io.pqIn
+      io.pqOut          <> postQ.io.out
+
+      reqI8.io.a.stream <> io.reqI8In
+      io.reqI8Out       <> reqI8.io.c.stream
+      reqI4.io.a.stream <> io.reqI4In
+      io.reqI4Out       <> reqI4.io.c.stream
+    }
+
+    for (shiftVal <- Seq(1, 4)) {
+      SimConfig.compile(new PostQuantVsRequantizeDut(shiftVal)).doSim { dut =>
+        dut.clockDomain.forkStimulus(10)
+        dut.io.pqIn.valid     #= false
+        dut.io.reqI8In.valid  #= false
+        dut.io.reqI4In.valid  #= false
+        dut.io.pqOut.ready    #= true
+        dut.io.reqI8Out.ready #= true
+        dut.io.reqI4Out.ready #= true
+        dut.io.pqParams.requantEn #= true
+        dut.io.pqParams.shift     #= shiftVal
+        dut.io.pqParams.outFmtId  #= pqCfg.fmtIndex(QuantFmt.I8)
+        dut.io.pqScale(0)         #= 1
+        dut.clockDomain.waitSampling(2)
+
+        def runPostQuant(x: Int, fmt: QuantFmt): Int = {
+          dut.io.pqParams.outFmtId #= pqCfg.fmtIndex(fmt)
+          dut.io.pqIn.payload(0) #= x
+          dut.io.pqIn.valid #= true
+          dut.clockDomain.waitSamplingWhere(dut.io.pqIn.ready.toBoolean)
+          dut.io.pqIn.valid #= false
+          var guard = 0
+          while (!dut.io.pqOut.valid.toBoolean && guard < 16) {
+            dut.clockDomain.waitSampling()
+            guard += 1
+          }
+          assert(dut.io.pqOut.valid.toBoolean)
+          val raw = dut.io.pqOut.payload(0).toInt
+          dut.clockDomain.waitSampling()
+          fmt match {
+            case QuantFmt.I8 => (raw << 24) >> 24
+            case QuantFmt.I4 => (raw << 28) >> 28
+            case _           => raw
+          }
+        }
+
+        def runReqI8(x: Int): Int = {
+          dut.io.reqI8In.payload(0) #= x
+          dut.io.reqI8In.valid #= true
+          dut.clockDomain.waitSamplingWhere(dut.io.reqI8Out.valid.toBoolean)
+          val res = dut.io.reqI8Out.payload(0).toInt
+          dut.io.reqI8In.valid #= false
+          dut.clockDomain.waitSampling()
+          res
+        }
+
+        def runReqI4(x: Int): Int = {
+          dut.io.reqI4In.payload(0) #= x
+          dut.io.reqI4In.valid #= true
+          dut.clockDomain.waitSamplingWhere(dut.io.reqI4Out.valid.toBoolean)
+          val res = dut.io.reqI4Out.payload(0).toInt
+          dut.io.reqI4In.valid #= false
+          dut.clockDomain.waitSampling()
+          res
+        }
+
+        val half = 1 << (shiftVal - 1)
+        val rngPq = new Random(100 + shiftVal)
+        val samples = Seq(
+          0, 1, -1, half, -half, half - 1, -half + 1,
+          (1 << shiftVal) + half, -(1 << shiftVal) - half,
+          127 << shiftVal, (-128) << shiftVal,
+          (127 << shiftVal) + (1 << shiftVal), ((-128) << shiftVal) - (1 << shiftVal),
+          7 << shiftVal, (-8) << shiftVal,
+          2040, -2040, 2048, -2048, 1000000, -1000000
+        ) ++ Seq.fill(40)(rngPq.nextInt(40000) - 20000)
+
+        for (x <- samples) {
+          val gotPqI8  = runPostQuant(x, QuantFmt.I8)
+          val gotReqI8 = runReqI8(x)
+          assert(gotPqI8 == gotReqI8, s"PostQuant vs RequantizeOp(I8, shift=$shiftVal) mismatch for x=$x: pq=$gotPqI8 req=$gotReqI8")
+
+          val gotPqI4  = runPostQuant(x, QuantFmt.I4)
+          val gotReqI4 = runReqI4(x)
+          assert(gotPqI4 == gotReqI4, s"PostQuant vs RequantizeOp(I4, shift=$shiftVal) mismatch for x=$x: pq=$gotPqI4 req=$gotReqI4")
+        }
+      }
+    }
+  }
 }

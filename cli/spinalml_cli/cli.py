@@ -619,6 +619,37 @@ def test_python_alias(
         ci_sleep=ci_sleep
     )
 
+@app.command(name="test-all-oracle", context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+def test_all_oracle(
+    ctx: typer.Context,
+    filter: Optional[str] = typer.Option(None, "-k", "--filter", help="Filter oracle ops/cases by name pattern"),
+    seed: int = typer.Option(42, "--seed", help="Deterministic RNG seed for RTL trace generation [default: 42]"),
+    skip_sim: bool = typer.Option(False, "--skip-sim", help="Reuse existing out/oracle/*.json traces without running mill"),
+    strict: bool = typer.Option(False, "--strict", help="Require 0 ULP / exact match on all ops including BF16"),
+    fail_fast: bool = typer.Option(False, "-x", "--fail-fast", help="Stop pytest immediately on first failure"),
+    verbose: bool = typer.Option(False, "-v", "--verbose", help="Stream Scala/Verilator and pytest verbose output"),
+    log_dir: Optional[Path] = typer.Option(None, "--log-dir", help="Directory for RTL logs & metrics (default: out/oracle_reports)"),
+    out_dir: Optional[Path] = typer.Option(None, "--out-dir", help="Directory for JSON traces (default: out/oracle)"),
+):
+    """
+    Run RTL simulation traces via `mill -j 1` and verify them against PyTorch CPU oracles.
+    Works natively across Windows, Linux, and ARM64 without cocotb.
+    """
+    from .runners.oracle import run_all_oracle_tests
+    code = run_all_oracle_tests(
+        filter_pattern=filter,
+        seed=seed,
+        skip_sim=skip_sim,
+        strict=strict,
+        fail_fast=fail_fast,
+        verbose=verbose,
+        log_dir=log_dir,
+        out_dir=out_dir,
+        extra_args=ctx.args if ctx.args else None,
+    )
+    if code != 0:
+        raise typer.Exit(code=code)
+
 @app.command()
 def build(
     src: Optional[Path] = typer.Argument(None, help="Source Verilog directory, single .v file, or .scala model [default: rtl/]"),
