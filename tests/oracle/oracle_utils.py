@@ -305,6 +305,16 @@ def format_metric_line(m: Dict[str, Any]) -> str:
     )
 
 
+def mark_case_xfail(case_id: str, reason: str = "") -> None:
+    """Relabel the recorded metric entry for an expected pytest failure as XFAIL."""
+    for entry in reversed(_SESSION_METRICS):
+        if entry["case_id"] == case_id and entry["status"] == "FAIL":
+            entry["status"] = "XFAIL"
+            if reason:
+                entry["xfail_reason"] = reason
+            break
+
+
 def flush_metrics_reports() -> None:
     if not _SESSION_METRICS:
         return
