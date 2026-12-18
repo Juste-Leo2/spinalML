@@ -10,7 +10,7 @@ on:
         type: boolean
         default: false
       test_simulations:
-        description: "1. ScalaTest Simulations (75 Suites)"
+        description: "1. ScalaTest Simulations"
         type: boolean
         default: true
       test_universal:
@@ -18,11 +18,15 @@ on:
         type: boolean
         default: true
       test_formal:
-        description: "3. SymbiYosys Formal Proofs (56 Suites)"
+        description: "3. SymbiYosys Formal Proofs"
+        type: boolean
+        default: true
+      test_oracle:
+        description: "4. PyTorch CPU Oracle Tests"
         type: boolean
         default: true
       test_python:
-        description: "4. Python Co-Simulations (Pytest) [Disabled on push - slow on Radxa]"
+        description: "5. Python Co-Simulations (Pytest) [Disabled on push - slow on Radxa]"
         type: boolean
         default: false
 
@@ -149,7 +153,7 @@ jobs:
           python cli/main.py setup --dev
 
   # =========================================================================
-  # 1. SCALATEST DYNAMIC SIMULATIONS (75 SUITES)
+  # 1. SCALATEST DYNAMIC SIMULATIONS
   # =========================================================================
   simulation-tests:
     name: ScalaTest Dynamic Simulations
@@ -183,7 +187,7 @@ jobs:
           fi
           echo "[OK] .venv ready on ${{ env.PYTHON_TARGET }}."
 
-      - name: Run Dynamic Hardware Simulations (75 Suites)
+      - name: Run Dynamic Hardware Simulations
         run: |
           export PATH="$HOME/.spinalml_tools:$HOME/.spinalml_tools/oss-cad-suite/bin:$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
           source .venv/bin/activate
@@ -236,7 +240,7 @@ jobs:
           taskset -c 0,1,2,3 python cli/main.py test tests/universal --ci 3 --retry 1
 
   # =========================================================================
-  # 3. SYMBIYOSYS FORMAL VERIFICATION (56 SUITES)
+  # 3. SYMBIYOSYS FORMAL VERIFICATION
   # =========================================================================
   formal-proofs:
     name: SymbiYosys Formal Proofs
@@ -274,18 +278,75 @@ jobs:
           fi
           echo "[OK] .venv ready on ${{ env.PYTHON_TARGET }}."
 
-      - name: Run Formal Verification Proofs (56 Suites)
+      - name: Run Formal Verification Proofs
         run: |
           export PATH="$HOME/.spinalml_tools:$HOME/.spinalml_tools/oss-cad-suite/bin:$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
           source .venv/bin/activate
           taskset -c 0,1,2,3 python cli/main.py test-all-formal -v --ci 3
 
   # =========================================================================
-  # 4. PYTHON HARDWARE CO-SIMULATIONS (PYTEST)
+  # 4. PYTORCH CPU ORACLE VERIFICATION
+  # =========================================================================
+  oracle-tests:
+    name: PyTorch CPU Oracle Tests
+    needs: [prepare-env, simulation-tests, universal-tests, formal-proofs]
+    if: |
+      always() &&
+      (github.event_name == 'push' || inputs.test_oracle == true || inputs.test_oracle == 'true') &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled')
+    runs-on: [self-hosted, arm64, radxa]
+    timeout-minutes: 720
+    env:
+      COURSIER_JVM: system
+      JAVA_HOME: /usr/lib/jvm/default-java
+      JAVA_OPTS: "-Xmx8G"
+      MAKEFLAGS: "-j 1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Bootstrap .venv & Dependencies
+        run: |
+          export PATH="$HOME/.pyenv/bin:$HOME/.pyenv/shims:$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
+          PYENV_PY="$PYENV_ROOT/versions/${{ env.PYTHON_TARGET }}/bin/python"
+          if [ ! -x "$PYENV_PY" ]; then
+            echo "[ERROR] Global interpreter $PYENV_PY missing - the prepare-env job must run first."
+            exit 1
+          fi
+          uv venv -p 3.12 --clear .venv
+          source .venv/bin/activate
+          uv pip install -r requirements.txt
+          python cli/main.py setup --dev
+          MAJMIN=$(uv run python -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")' 2>&1)
+          if [ "$MAJMIN" != "3.12" ]; then
+            echo "[ERROR] .venv python is not 3.12 (VPI teardown crash). Aborting."
+            exit 1
+          fi
+          echo "[OK] .venv ready on ${{ env.PYTHON_TARGET }}."
+
+      - name: Install Oracle Dependencies (PyTorch CPU)
+        run: |
+          export PATH="$HOME/.pyenv/bin:$HOME/.pyenv/shims:$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
+          ORACLE_PY="$HOME/.spinalml_tools/.venv/bin/python"
+          if [ ! -x "$ORACLE_PY" ]; then
+            echo "[ERROR] Managed oracle Python $ORACLE_PY missing - setup --dev must run first."
+            exit 1
+          fi
+          uv pip install --python "$ORACLE_PY" -r requirements/oracle.txt
+
+      - name: Run PyTorch CPU Oracle Tests
+        run: |
+          export PATH="$HOME/.spinalml_tools:$HOME/.spinalml_tools/oss-cad-suite/bin:$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
+          source .venv/bin/activate
+          # Restricted to LITTLE cores (0,1,2,3) on Radxa Rock to prevent thermal/power crashes
+          taskset -c 0,1,2,3 python cli/main.py test-all-oracle -v
+
+  # =========================================================================
+  # 5. PYTHON HARDWARE CO-SIMULATIONS (PYTEST)
   # =========================================================================
   python-tests:
     name: Python Hardware Co-Simulations
-    needs: [prepare-env, simulation-tests, universal-tests, formal-proofs]
+    needs: [prepare-env, simulation-tests, universal-tests, formal-proofs, oracle-tests]
     if: |
       always() &&
       (github.event_name == 'workflow_dispatch' && (inputs.test_python == true || inputs.test_python == 'true')) &&
