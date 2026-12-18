@@ -145,6 +145,19 @@ object MathLUTs {
       BigInt((sign << (expBits + mantBits)) | (expEnc << mantBits) | mantEnc)
     }
   }
+
+  /** Codecs matching Data runtime type (FloatML, UInt, or signed SInt) for <=8-bit LUTs. */
+  def unaryCodecs[T <: Data](
+    dataType: HardType[T],
+    rounding: RoundingMode = RoundingConfig.current
+  ): (Int => Double, Double => BigInt) = {
+    val bw = dataType.getBitsWidth
+    dataType() match {
+      case f: spinalML.dtypes.FloatML => (floatValFn(f.expBits, f.mantBits), floatEncodeFn(f.expBits, f.mantBits, rounding))
+      case _: UInt                    => (uintValFn(bw), uintEncodeFn(bw, rounding))
+      case _                          => (intValFn(bw), intEncodeFn(bw, rounding))
+    }
+  }
 }
 
 case class UnaryLUTOp[T <: Data](

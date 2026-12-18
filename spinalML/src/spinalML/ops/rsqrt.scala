@@ -26,13 +26,7 @@ case class RsqrtOp[T <: Data](dataType: HardType[T], shape: Seq[Int], lanes: Int
   val negToZeroFn = (x: Double) => if (x < 0.0) 0.0 else 1.0 / Math.sqrt(x + 1e-9)
 
   if (bitWidth <= 8 && !forceAlg) {
-    val isFloat = dataType().isInstanceOf[FloatML]
-    val (valFn, encodeFn) = if (isFloat) {
-      val f = dataType().asInstanceOf[FloatML]
-      (MathLUTs.floatValFn(f.expBits, f.mantBits), MathLUTs.floatEncodeFn(f.expBits, f.mantBits, rounding))
-    } else {
-      (MathLUTs.intValFn(bitWidth), MathLUTs.intEncodeFn(bitWidth, rounding))
-    }
+    val (valFn, encodeFn) = MathLUTs.unaryCodecs(dataType, rounding)
     
     val lutOp = UnaryLUTOp(dataType, shape, lanes, valFn, encodeFn, negToZeroFn)
     lutOp.io.a <> io.a
@@ -96,18 +90,16 @@ case class RsqrtOp[T <: Data](dataType: HardType[T], shape: Seq[Int], lanes: Int
       // via expIsNeg below.
       outX.sign := False
       
-      val newExpSInt = - (expSInt >> 1)
-      val e_adj_bit = readVal(mantBits)
-      val e_adj = Mux(e_adj_bit, S(-1, expBits+2 bits), S(0, expBits+2 bits))
-      
-      val finalExpSInt = newExpSInt + e_adj + biasSInt
-      
-      val regFinalExp = RegNextWhen(finalExpSInt, io.a.stream.ready)
-      
-      val expUnderflow = RegNextWhen(finalExpSInt <= 0, io.a.stream.ready)
-      val expOverflow = RegNextWhen(finalExpSInt >= ((1 << expBits) - 1), io.a.stream.ready)
+      // Stage 0 -> 1 aligned with readSync 1-cycle latency
+      val regHalfExp = RegNextWhen(-(expSInt >> 1), io.a.stream.ready)
       val expIsZero = RegNextWhen(isZero, io.a.stream.ready)
       val expIsNeg = RegNextWhen(x.sign, io.a.stream.ready)
+
+      val e_adj_bit = readVal(mantBits)
+      val e_adj = Mux(e_adj_bit, S(-1, expBits+2 bits), S(0, expBits+2 bits))
+      val finalExpSInt = regHalfExp + e_adj + biasSInt
+      val expUnderflow = finalExpSInt <= 0
+      val expOverflow = finalExpSInt >= ((1 << expBits) - 1)
 
       when(expIsNeg) {
         outX.exponent := 0
@@ -122,7 +114,7 @@ case class RsqrtOp[T <: Data](dataType: HardType[T], shape: Seq[Int], lanes: Int
         outX.exponent := ((1 << expBits) - 1)
         outX.mantissa := 0
       } otherwise {
-        outX.exponent := regFinalExp.asUInt.resize(expBits)
+        outX.exponent := finalExpSInt.asUInt.resize(expBits)
         outX.mantissa := readVal(mantBits - 1 downto 0).asUInt
       }
       

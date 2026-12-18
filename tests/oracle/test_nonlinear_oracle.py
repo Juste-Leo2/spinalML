@@ -79,7 +79,7 @@ def test_sqrt_matches_pytorch(case):
     rtl_c = decode_tensor(case["outputs"]["c"], case["acc_dtype"])
     if dtype_name in INT_SPECS:
         ref_c = torch.round(torch.sqrt(a.to(torch.float64))).to(torch.int64)
-        int_tol = 64 if dtype_name == "I16" else 1
+        int_tol = 12 if dtype_name == "I16" else 1
         assert_oracle_match(case["case_id"], rtl_c, ref_c, case["acc_dtype"], int_atol=int_tol, op_name=case["op"], seed=case.get("seed"), rtl_bits=case["outputs"]["c"]["bits"])
     else:
         ref_c = torch.sqrt(a)
