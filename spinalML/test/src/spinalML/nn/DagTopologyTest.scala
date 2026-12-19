@@ -36,16 +36,34 @@ class DagTopologyTest extends AnyFunSuite {
   }
 
   test("Concat DAG compilation") {
+    val g = DagGraph(Seq(2, 4)) { x =>
+      val h = x.linear(outFeatures = 4).relu().linear(outFeatures = 4)
+      x.concat(h)
+    }
     SpinalConfig().generateVerilog(
       Sequential(
         globalDataType = BF16(),
-        inputShape = Seq(2, 4),
-        layers = Seq(
-          Linear(inFeatures = 4, outFeatures = 4),
-          ReLU(),
-          Linear(inFeatures = 4, outFeatures = 4),
-          Concat(a = 0, b = 3)
-        ),
+        inputShape = g.inputShape,
+        layers = g.layers,
+        layerInputs = g.layerInputs,
+        axiConfig = axiConfig
+      )
+    )
+  }
+
+  test("Diverging multi-branch DAG compilation on Sequential (Dataflow)") {
+    val g = DagGraph(Seq(2, 4)) { x =>
+      val h  = x.linear(outFeatures = 4)
+      val b1 = h.linear(outFeatures = 4).relu()
+      val b2 = h.linear(outFeatures = 4)
+      b1 + b2
+    }
+    SpinalConfig().generateVerilog(
+      Sequential(
+        globalDataType = BF16(),
+        inputShape = g.inputShape,
+        layers = g.layers,
+        layerInputs = g.layerInputs,
         axiConfig = axiConfig
       )
     )
@@ -53,28 +71,27 @@ class DagTopologyTest extends AnyFunSuite {
 
   test("DAG validation: forward reference rejected") {
     intercept[Exception] {
-      Sequential(
-        globalDataType = BF16(),
+      DagGraph(
         inputShape = Seq(2, 4),
-        layers = Seq(
-          Linear(inFeatures = 4, outFeatures = 4),
-          Add(a = 2, b = 1)
-        ),
-        axiConfig = axiConfig
+        nodes = Seq(
+          DagNode(id = 1, spec = Linear(inFeatures = 4, outFeatures = 4), inputs = Seq(0)),
+          DagNode(id = 2, spec = Add(), inputs = Seq(2, 1))
+        )
       )
     }
   }
 
   test("DAG validation: dtype mismatch rejected") {
     intercept[Exception] {
+      val g = DagGraph(Seq(2, 4)) { x =>
+        val h = x.cast(targetType = I8()).linear(outFeatures = 4)
+        x + h
+      }
       Sequential(
         globalDataType = BF16(),
-        inputShape = Seq(2, 4),
-        layers = Seq(
-          Cast(targetType = I8()),
-          Linear(inFeatures = 4, outFeatures = 4),
-          Add(a = 0, b = 2)
-        ),
+        inputShape = g.inputShape,
+        layers = g.layers,
+        layerInputs = g.layerInputs,
         axiConfig = axiConfig
       )
     }
@@ -82,15 +99,46 @@ class DagTopologyTest extends AnyFunSuite {
 
   test("DAG validation: shape mismatch on Add rejected") {
     intercept[Exception] {
-      Sequential(
-        globalDataType = BF16(),
-        inputShape = Seq(2, 4),
-        layers = Seq(
-          Linear(inFeatures = 4, outFeatures = 5),
-          Add(a = 0, b = 1)
-        ),
-        axiConfig = axiConfig
-      )
+      DagGraph(Seq(2, 4)) { x =>
+        val h = x.linear(outFeatures = 5)
+        x + h
+      }
+    }
+  }
+
+  test("DAG validation: Add/Concat rejected inside flat Seq[LayerSpec]") {
+    intercept[IllegalArgumentException] {
+      DagGraph.fromSequential(Seq(2, 4), Seq(Linear(4, 4), Add()))
+    }
+  }
+
+  test("ModelReplica DagHandlers.evalConcat supports axis=0 and axis=-1 for IntTensor and FloatTensor") {
+    import spinalML.replica.{FloatTensor, IntTensor}
+    import spinalML.replica.HWArithmetic.fromDouble
+    import spinalML.replica.handlers.DagHandlers
+
+    // IntTensor: [2, 2, 2] and [2, 2, 1] -> axis=-1 yields [2, 2, 3]
+    val ia = IntTensor(Seq(2, 2, 2), Seq(1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L), 8)
+    val ib = IntTensor(Seq(2, 2, 1), Seq(9L, 10L, 11L, 12L), 8)
+    val (shChI, outChI) = DagHandlers.evalConcat(Concat(axis = -1), Seq(0, 1), ia.shape, Seq(ia, ib))
+    assert(shChI == Seq(2, 2, 3))
+    assert(outChI.asInts == Seq(1L, 2L, 9L, 3L, 4L, 10L, 5L, 6L, 11L, 7L, 8L, 12L))
+
+    // IntTensor: axis=0 yields [4, 2, 2]
+    val (sh0I, out0I) = DagHandlers.evalConcat(Concat(axis = 0), Seq(0, 1), ia.shape, Seq(ia, ia))
+    assert(sh0I == Seq(4, 2, 2))
+    assert(out0I.asInts == ia.asInts ++ ia.asInts)
+
+    // FloatTensor: [2, 2] and [2, 1] -> axis=-1 yields [2, 3]
+    val fa = FloatTensor(Seq(2, 2), Seq(1.0, 2.0, 3.0, 4.0).map(fromDouble(_, 8, 7)), 8, 7)
+    val fb = FloatTensor(Seq(2, 1), Seq(5.0, 6.0).map(fromDouble(_, 8, 7)), 8, 7)
+    val (shChF, outChF) = DagHandlers.evalConcat(Concat(axis = -1), Seq(0, 1), fa.shape, Seq(fa, fb))
+    assert(shChF == Seq(2, 3))
+    assert(outChF.toDoubles == Seq(1.0, 2.0, 5.0, 3.0, 4.0, 6.0))
+
+    // Unsupported middle axis rejected
+    intercept[IllegalArgumentException] {
+      DagHandlers.evalConcat(Concat(axis = 1), Seq(0, 1), ia.shape, Seq(ia, ia))
     }
   }
 

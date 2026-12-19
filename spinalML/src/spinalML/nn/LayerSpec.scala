@@ -347,26 +347,17 @@ case class Repack(newLanes: Int) extends LayerSpec {
 }
 
 /**
- * DAG merge nodes: consume two earlier tensors by node index (position in the
- * modelSpec, where node 0 is the network input and node k is the output of the
- * k-th spec entry). References must point strictly backwards, which makes the
- * graph acyclic by construction.
- *
- * Their real shape/type inference is performed by the Sequential builder, which
- * knows the shapes of both referenced nodes; getOutShape is therefore unused.
+ * DAG merge operators: their input node references live in [[DagNode.inputs]]
+ * inside a [[DagGraph]], keeping LayerSpec free of manual integer node indices.
+ * Shape and dtype compatibility are validated by [[DagGraph]] and the backends.
  */
-case class Add(a: Int, b: Int) extends LayerSpec {
-  require(a >= 0 && b >= 0, "Add node references must be non-negative")
-  require(a != b, "Add requires two distinct nodes")
+case class Add() extends LayerSpec {
   override def getOutShape(inShape: Seq[Int]): Seq[Int] = inShape
   override def getWeightShape(): Seq[Int] = Seq(0)
   override def getBiasShape(): Seq[Int] = Seq(0)
 }
 
-case class Concat(a: Int, b: Int, axis: Int = 0, lanes: Int = 1) extends LayerSpec {
-  require(a >= 0 && b >= 0, "Concat node references must be non-negative")
-  require(a != b, "Concat requires two distinct nodes")
-  require(axis == 0, "Concat supports axis 0 only (sequential juxtaposition)")
+case class Concat(axis: Int = 0, lanes: Int = 1) extends LayerSpec {
   override def getOutShape(inShape: Seq[Int]): Seq[Int] = inShape
   override def getWeightShape(): Seq[Int] = Seq(0)
   override def getBiasShape(): Seq[Int] = Seq(0)

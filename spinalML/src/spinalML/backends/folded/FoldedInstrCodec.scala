@@ -217,6 +217,17 @@ object FoldedInstrCodec {
         defaults("aBaseWord")    = sp.sramBaseWord
         defaults("wDdrOffset")   = sp.ddrOffsetBytes
         defaults("totalWords")   = sp.numWords
+      case cat: ConcatPassDesc =>
+        defaults("opcode")       = FoldedOpcode.CONCAT
+        defaults("vpuSubOp")     = if (cat.isChannelAxis) 1 else 0
+        defaults("aBaseWord")    = cat.srcABaseWord
+        defaults("srcBBaseWord") = cat.srcBBaseWord
+        defaults("dstBaseWord")  = cat.dstBaseWord
+        defaults("totalWords")   = cat.countA
+        defaults("dstRowStride") = cat.countB
+        defaults("cChunks")      = cat.cChunksA
+        defaults("curCols")      = cat.chA
+        defaults("vpuRowElems")  = cat.chB
     }
 
     var acc = BigInt(0)

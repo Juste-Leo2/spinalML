@@ -66,14 +66,14 @@ class FoldedMultiTopologyTest extends AnyFunSuite {
       tileMax = (32, 32, 64),
       onChipSramBudgetBytes = 1024 // sramAWords=192 (3 tensors); 4 live tensors at Add(0,2) force Node 1 spill + reload at Add(1,3)
     )
-    // Node 0: (16, 16) = 64w; L0 Linear->Node1(64w); L1 Linear->Node2(64w);
-    // L2 Add(0,2)->Node3(64w, spills Node1); L3 Add(1,3)->Node4 (reloads Node1)
-    val spec: Seq[LayerSpec] = Seq(
-      Linear(16, 16, customWeightType = Some(I4())),
-      Linear(16, 16, customWeightType = Some(I4())),
-      Add(0, 2),
-      Add(1, 3)
-    )
+    // Node 0: (16, 16) = 64w; h1=L0(x)->64w; h2=L1(h1)->64w;
+    // h3 = x + h2 (spills h1); out = h1 + h3 (reloads h1)
+    val graph = DagGraph(Seq(16, 16)) { x =>
+      val h1 = x.linear(16, customWeightType = Some(I4()))
+      val h2 = h1.linear(16, customWeightType = Some(I4()))
+      val h3 = x + h2
+      h1 + h3
+    }
     val rng = new Random(0x31337)
     val w0  = Seq.fill(16 * 16)(signExtend4(rng.nextInt(16)))
     val b0  = Seq.fill(16)(rng.nextInt(11) - 5)
@@ -86,7 +86,7 @@ class FoldedMultiTopologyTest extends AnyFunSuite {
       0 -> FoldedLayerParams(weightsInt = w0, biasesInt = b0, scaleMuls = m0, shift = 10, isW4 = true),
       1 -> FoldedLayerParams(weightsInt = w1, biasesInt = b1, scaleMuls = m1, shift = 10, isW4 = true)
     )
-    val plan = FoldedPlanner.plan(I8(), Seq(16, 16), spec, paramsMap, engCfg, axiCfg.dataWidth)
+    val plan = FoldedPlanner.planGraph(I8(), graph, paramsMap, engCfg, axiCfg.dataWidth)
     assert(plan.hwProfile.needSpillDma, "Expected SRAM_A spill to trigger")
     assert(plan.totalSpillBytes > 0, s"Expected positive totalSpillBytes, got ${plan.totalSpillBytes}")
     assert(plan.passes.exists { case DmaSpillPassDesc(true, _, _, _) => true; case _ => false }, "Missing spill store pass")
@@ -122,7 +122,7 @@ class FoldedMultiTopologyTest extends AnyFunSuite {
     val inBytes = xMat.flatten.map(_.toByte).toArray
     val compiled = SimConfig.compile(
       new Accelerator(
-        dataType = I8(), inputShape = Seq(16, 16), modelSpec = spec,
+        dataType = I8(), inputShape = Seq(16, 16), modelGraph = Some(graph),
         axiConfig = axiCfg, memory = memSpec, engineConfig = engCfg, foldedParams = paramsMap
       )
     )
@@ -314,5 +314,171 @@ class FoldedMultiTopologyTest extends AnyFunSuite {
       }
       rm(tmpDir)
     }
+  }
+
+  test("GemmFolded: diverging multi-branch DagGraph (shared Linear feeding ReLU and Linear without unsound ReLU fusion)") {
+    val axiCfg = Axi4Config(addressWidth = 32, dataWidth = 128, idWidth = 4)
+    val engCfg = EngineConfig.tang20kCompact
+    // Layer 0 (node 1): h = x.linear(8) — shared by ReLU (layer 1) AND Linear (layer 2).
+    // ReLU must NOT fuse into layer 0 because layer 2 needs un-ReLU'd negative values from h.
+    val graph = DagGraph(Seq(4, 8)) { x =>
+      val h  = x.linear(8)
+      val b1 = h.relu()
+      val b2 = h.linear(8)
+      b1 + b2
+    }
+    val rng = new Random(0xDA601)
+    val w0  = Seq.fill(8 * 8)(rng.nextInt(15) - 7)
+    val b0  = Seq.fill(8)(rng.nextInt(11) - 5)
+    val m0  = Seq.fill(8)(120)
+    val w2  = Seq.fill(8 * 8)(rng.nextInt(15) - 7)
+    val b2  = Seq.fill(8)(rng.nextInt(11) - 5)
+    val m2  = Seq.fill(8)(120)
+
+    val paramsMap = Map(
+      0 -> FoldedLayerParams(weightsInt = w0, biasesInt = b0, scaleMuls = m0, shift = 9),
+      2 -> FoldedLayerParams(weightsInt = w2, biasesInt = b2, scaleMuls = m2, shift = 9)
+    )
+    val plan = FoldedPlanner.planGraph(I8(), graph, paramsMap, engCfg, axiCfg.dataWidth)
+    val blob = plan.buildWeightBlob(paramsMap, axiCfg.dataWidth)
+
+    val xMat = Array.fill(4, 8)(rng.nextInt(25) - 12)
+    def wrapI8(v: Int): Int = ((v << 24) >> 24)
+    val h = Array.ofDim[Int](4, 8)
+    for (r <- 0 until 4; c <- 0 until 8) {
+      var acc = 0L
+      for (k <- 0 until 8) acc += xMat(r)(k).toLong * w0(c * 8 + k).toLong
+      h(r)(c) = clampI8(refRneShift((acc + b0(c)) * m0(c).toLong, 9))
+    }
+    assert(h.flatten.exists(_ < 0), "Test requires negative values in shared node h to catch unsound ReLU fusion")
+
+    val golden = for (r <- 0 until 4; c <- 0 until 8) yield {
+      val reluH = scala.math.max(0, h(r)(c))
+      var acc = 0L
+      for (k <- 0 until 8) acc += h(r)(k).toLong * w2(c * 8 + k).toLong
+      val linH = clampI8(refRneShift((acc + b2(c)) * m2(c).toLong, 9))
+      wrapI8(reluH + linH).toDouble
+    }
+
+    val compiled = SimConfig.compile(
+      new Accelerator(
+        dataType = I8(), inputShape = graph.inputShape, modelGraph = Some(graph),
+        axiConfig = axiCfg, engineConfig = engCfg, foldedParams = paramsMap
+      )
+    )
+    UniversalTestHarness.run(
+      compiled = compiled,
+      weightsWords = bytesToWords(blob, 8),
+      imageWords = bytesToWords(xMat.flatten.map(_.toByte).toArray, 8),
+      expectedLogits = Some(golden),
+      imgBase = 0x10000L,
+      weightBase = 0x20000L,
+      timeoutCycles = 80000
+    )
+  }
+
+  test("GemmFolded: Concat(axis=0) merges two parallel Linear branches bit-exact (I8)") {
+    val axiCfg = Axi4Config(addressWidth = 32, dataWidth = 128, idWidth = 4)
+    val engCfg = EngineConfig.tang20kCompact
+    val graph = DagGraph(Seq(3, 8)) { x =>
+      val a = x.linear(8)
+      val b = x.linear(8)
+      a.concat(b, axis = 0)
+    }
+    val rng = new Random(0xCA700)
+    val wa = Seq.fill(8 * 8)(rng.nextInt(15) - 7)
+    val ba = Seq.fill(8)(rng.nextInt(11) - 5)
+    val wb = Seq.fill(8 * 8)(rng.nextInt(15) - 7)
+    val bb = Seq.fill(8)(rng.nextInt(11) - 5)
+    val m  = Seq.fill(8)(120)
+    val paramsMap = Map(
+      0 -> FoldedLayerParams(weightsInt = wa, biasesInt = ba, scaleMuls = m, shift = 9),
+      1 -> FoldedLayerParams(weightsInt = wb, biasesInt = bb, scaleMuls = m, shift = 9)
+    )
+    val plan = FoldedPlanner.planGraph(I8(), graph, paramsMap, engCfg, axiCfg.dataWidth)
+    val blob = plan.buildWeightBlob(paramsMap, axiCfg.dataWidth)
+
+    val xMat = Array.fill(3, 8)(rng.nextInt(25) - 12)
+    def runLin(w: Seq[Int], b: Seq[Int]): Seq[Double] = {
+      for (r <- 0 until 3; c <- 0 until 8) yield {
+        var acc = 0L
+        for (k <- 0 until 8) acc += xMat(r)(k).toLong * w(c * 8 + k).toLong
+        clampI8(refRneShift((acc + b(c)) * m(c).toLong, 9)).toDouble
+      }
+    }
+    val golden = runLin(wa, ba) ++ runLin(wb, bb)
+
+    val compiled = SimConfig.compile(
+      new Accelerator(
+        dataType = I8(), inputShape = graph.inputShape, modelGraph = Some(graph),
+        axiConfig = axiCfg, engineConfig = engCfg, foldedParams = paramsMap
+      )
+    )
+    UniversalTestHarness.run(
+      compiled = compiled,
+      weightsWords = bytesToWords(blob, 8),
+      imageWords = bytesToWords(xMat.flatten.map(_.toByte).toArray, 8),
+      expectedLogits = Some(golden),
+      imgBase = 0x10000L,
+      weightBase = 0x20000L,
+      timeoutCycles = 80000
+    )
+  }
+
+  test("GemmFolded: Concat(axis=-1) interleaves unaligned NHWC channels (3 + 5 = 8 on macK=4) bit-exact (I8)") {
+    val axiCfg = Axi4Config(addressWidth = 32, dataWidth = 128, idWidth = 4)
+    val engCfg = EngineConfig.tang20kCompact
+    val graph = DagGraph(Seq(4, 4, 3)) { x =>
+      val a = x.conv2d(outChannels = 3, kernelSize = 3)
+      val b = x.conv2d(outChannels = 5, kernelSize = 3)
+      a.concat(b, axis = -1)
+    }
+    val rng = new Random(0xCA7C4)
+    val wa = Seq.fill(3 * 9 * 3)(rng.nextInt(15) - 7)
+    val ba = Seq.fill(3)(rng.nextInt(11) - 5)
+    val ma = Seq.fill(3)(110)
+    val wb = Seq.fill(5 * 9 * 3)(rng.nextInt(15) - 7)
+    val bb = Seq.fill(5)(rng.nextInt(11) - 5)
+    val mb = Seq.fill(5)(110)
+    val paramsMap = Map(
+      0 -> FoldedLayerParams(weightsInt = wa, biasesInt = ba, scaleMuls = ma, shift = 9),
+      1 -> FoldedLayerParams(weightsInt = wb, biasesInt = bb, scaleMuls = mb, shift = 9)
+    )
+    val plan = FoldedPlanner.planGraph(I8(), graph, paramsMap, engCfg, axiCfg.dataWidth)
+    val blob = plan.buildWeightBlob(paramsMap, axiCfg.dataWidth)
+
+    val img = Array.fill(4, 4, 3)(rng.nextInt(25) - 12)
+    def runConv(outC: Int, w: Seq[Int], b: Seq[Int], m: Seq[Int]): Array[Array[Array[Int]]] = {
+      val out = Array.ofDim[Int](2, 2, outC)
+      for (y <- 0 until 2; x <- 0 until 2; oc <- 0 until outC) {
+        var acc = 0L
+        for (ky <- 0 until 3; kx <- 0 until 3; ic <- 0 until 3) {
+          acc += img(y + ky)(x + kx)(ic).toLong * w(oc * 27 + (ky * 3 + kx) * 3 + ic).toLong
+        }
+        out(y)(x)(oc) = clampI8(refRneShift((acc + b(oc)) * m(oc).toLong, 9))
+      }
+      out
+    }
+    val ca = runConv(3, wa, ba, ma)
+    val cb = runConv(5, wb, bb, mb)
+    val golden = for (y <- 0 until 2; x <- 0 until 2; c <- 0 until 8) yield {
+      if (c < 3) ca(y)(x)(c).toDouble else cb(y)(x)(c - 3).toDouble
+    }
+
+    val compiled = SimConfig.compile(
+      new Accelerator(
+        dataType = I8(), inputShape = graph.inputShape, modelGraph = Some(graph),
+        axiConfig = axiCfg, engineConfig = engCfg, foldedParams = paramsMap
+      )
+    )
+    UniversalTestHarness.run(
+      compiled = compiled,
+      weightsWords = bytesToWords(blob, 8),
+      imageWords = bytesToWords((for (y <- 0 until 4; x <- 0 until 4; c <- 0 until 3) yield img(y)(x)(c).toByte).toArray, 8),
+      expectedLogits = Some(golden),
+      imgBase = 0x10000L,
+      weightBase = 0x20000L,
+      timeoutCycles = 80000
+    )
   }
 }

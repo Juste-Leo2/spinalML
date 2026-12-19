@@ -13,6 +13,7 @@ object FoldedOpcode {
   val COMPACT_FLAT = 6
   val DMA_STORE_A  = 7
   val DMA_LOAD_A   = 8
+  val CONCAT       = 9
 }
 
 /** Elaborated pass descriptor translated into `FoldedHwInstr` inside [[GemmFoldedEngine]]. */
@@ -110,4 +111,16 @@ case class DmaSpillPassDesc(
   sramBaseWord: Int,
   ddrOffsetBytes: Int,
   numWords: Int
+) extends FoldedPassDesc
+
+case class ConcatPassDesc(
+  isChannelAxis: Boolean, // false: axis-0 word copy; true: last/channel-axis row interleave
+  srcABaseWord: Int,
+  srcBBaseWord: Int,
+  dstBaseWord: Int,
+  countA: Int,            // wordsA (axis 0) or numRows (channel axis)
+  countB: Int,            // wordsB (axis 0) or cChunksB (channel axis)
+  cChunksA: Int,          // unused (1) for axis 0; cChunksA for channel axis
+  chA: Int,               // unused (1) for axis 0; chA for channel axis
+  chB: Int                // unused (1) for axis 0; chB for channel axis
 ) extends FoldedPassDesc

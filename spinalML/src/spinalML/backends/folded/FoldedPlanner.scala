@@ -110,42 +110,92 @@ object FoldedPlanner {
     engineCfg: EngineConfig,
     axiDataWidth: Int,
     accBits: Int = 32,
-    logBase: Double = Math.E
+    logBase: Double = Math.E,
+    layerInputs: Seq[Seq[Int]] = Nil
   ): FoldedPlan = {
     require(engineCfg.mode == EngineMode.GemmFolded, "FoldedPlanner requires EngineMode.GemmFolded")
+    val effInputs = if (layerInputs.nonEmpty) layerInputs else DagGraph.fromSequential(inputShape, modelSpec).layerInputs
 
     val prevGlobal = GlobalData.get
     if (prevGlobal == null) GlobalData.reset(SpinalConfig())
     try {
-      planImpl(dataType, inputShape, modelSpec, paramsByLayer, engineCfg, axiDataWidth, accBits, logBase)
+      planImpl(dataType, inputShape, modelSpec, effInputs, paramsByLayer, engineCfg, axiDataWidth, accBits, logBase)
     } finally {
       if (prevGlobal == null) GlobalData.set(null)
     }
   }
 
+  /** Convenience overload compiling a [[DagGraph]] directly. */
+  def planGraph[T <: Data](
+    dataType: HardType[T],
+    graph: DagGraph,
+    paramsByLayer: Map[Int, FoldedLayerParams],
+    engineCfg: EngineConfig,
+    axiDataWidth: Int,
+    accBits: Int = 32,
+    logBase: Double = Math.E
+  ): FoldedPlan = plan(
+    dataType = dataType,
+    inputShape = graph.inputShape,
+    modelSpec = graph.layers,
+    paramsByLayer = paramsByLayer,
+    engineCfg = engineCfg,
+    axiDataWidth = axiDataWidth,
+    accBits = accBits,
+    logBase = logBase,
+    layerInputs = graph.layerInputs
+  )
+
   private def inferShapesAndLiveness(
     inputShape: Seq[Int],
-    modelSpec: Seq[LayerSpec]
-  ): (Seq[Seq[Int]], Map[Int, Int]) = {
-    val nodeShapes  = scala.collection.mutable.ArrayBuffer[Seq[Int]](inputShape)
-    val nodeLastUse = scala.collection.mutable.HashMap[Int, Int](0 -> 0).withDefaultValue(0)
+    modelSpec: Seq[LayerSpec],
+    layerInputs: Seq[Seq[Int]]
+  ): (Seq[Seq[Int]], Map[Int, Int], Map[Int, Int]) = {
+    require(layerInputs.length == modelSpec.length,
+      s"FoldedPlanner: layerInputs.length (${layerInputs.length}) must match modelSpec.length (${modelSpec.length})")
+    val nodeShapes     = scala.collection.mutable.ArrayBuffer[Seq[Int]](inputShape)
+    val nodeLastUse    = scala.collection.mutable.HashMap[Int, Int](0 -> 0).withDefaultValue(0)
+    val consumerCounts = scala.collection.mutable.HashMap[Int, Int]().withDefaultValue(0)
     for ((spec, idx) <- modelSpec.zipWithIndex) {
       val nodeIdx = idx + 1
-      spec match {
-        case a: Add =>
-          nodeLastUse(a.a) = nodeLastUse(a.a) max idx
-          nodeLastUse(a.b) = nodeLastUse(a.b) max idx
-        case _ =>
-          nodeLastUse(idx) = nodeLastUse(idx) max idx
+      val inNodes = layerInputs(idx)
+      for (inp <- inNodes) {
+        require(inp >= 0 && inp <= idx,
+          s"FoldedPlanner: layer $idx (${spec.getClass.getSimpleName}) references invalid/forward node $inp")
+        nodeLastUse(inp) = nodeLastUse(inp) max idx
+        consumerCounts(inp) = consumerCounts(inp) + 1
       }
       val outShape = spec match {
-        case a: Add => nodeShapes(a.a)
-        case _      => spec.getOutShape(nodeShapes(idx))
+        case _: Add =>
+          require(inNodes.length == 2, s"Add requires 2 inputs (got ${inNodes.length})")
+          val sa = nodeShapes(inNodes(0)); val sb = nodeShapes(inNodes(1))
+          require(sa == sb, s"Add(${inNodes(0)}, ${inNodes(1)}) requires identical shapes: $sa vs $sb")
+          sa
+        case cc: Concat =>
+          require(inNodes.length == 2, s"Concat requires 2 inputs (got ${inNodes.length})")
+          val sa = nodeShapes(inNodes(0)); val sb = nodeShapes(inNodes(1))
+          require(sa.length == sb.length, s"Concat rank mismatch: $sa vs $sb")
+          val effAxis = if (cc.axis < 0) sa.length + cc.axis else cc.axis
+          if (effAxis == 0) {
+            require(sa.tail == sb.tail,
+              s"Concat(${inNodes(0)}, ${inNodes(1)}, axis=0) requires identical tail shapes: $sa vs $sb")
+            sa.updated(0, sa.head + sb.head)
+          } else if (effAxis == sa.length - 1) {
+            require(sa.dropRight(1) == sb.dropRight(1),
+              s"Concat(${inNodes(0)}, ${inNodes(1)}, axis=$effAxis) requires identical leading shapes: $sa vs $sb")
+            sa.dropRight(1) :+ (sa.last + sb.last)
+          } else {
+            throw new IllegalArgumentException(
+              s"FoldedPlanner: Concat supports axis 0 or last/channel axis (${sa.length - 1} / -1), got axis=${cc.axis}")
+          }
+        case _ =>
+          require(inNodes.length == 1, s"${spec.getClass.getSimpleName} requires 1 input (got ${inNodes.length})")
+          spec.getOutShape(nodeShapes(inNodes.head))
       }
       nodeShapes += outShape
       nodeLastUse(nodeIdx) = nodeIdx
     }
-    (nodeShapes.toSeq, nodeLastUse.toMap.withDefaultValue(0))
+    (nodeShapes.toSeq, nodeLastUse.toMap.withDefaultValue(0), consumerCounts.toMap.withDefaultValue(0))
   }
 
   private def gemmHasBias(spec: LayerSpec): Boolean = spec match {
@@ -215,6 +265,18 @@ object FoldedPlanner {
       case l: Linear =>
         val w4 = l.customWeightType.exists(_.getBitsWidth == 4) || p.isW4
         recordGemmParams(l.inFeatures, l.outFeatures, w4, l.hasBias)
+      case _ =>
+    }
+
+    def scanConcat(spec: LayerSpec, shA: Seq[Int], shB: Seq[Int]): Unit = spec match {
+      case cc: Concat =>
+        val effAxis = if (cc.axis < 0) shA.length + cc.axis else cc.axis
+        if (effAxis != 0 && effAxis == shA.length - 1) {
+          val chA = shA.last
+          val chB = shB.last
+          maxCChunks  = maxCChunks max ((chA + macK - 1) / macK) max ((chB + macK - 1) / macK)
+          maxRowElems = maxRowElems max alignUp(chB, vecLanes)
+        }
       case _ =>
     }
 
@@ -306,8 +368,10 @@ object FoldedPlanner {
 
   private class PassScheduler(
     modelSpec: Seq[LayerSpec],
+    layerInputs: Seq[Seq[Int]],
     nodeShapes: Seq[Seq[Int]],
     nodeLastUse: Map[Int, Int],
+    consumerCounts: Map[Int, Int],
     paramsByLayer: Map[Int, FoldedLayerParams],
     engineCfg: EngineConfig,
     isFloat: Boolean,
@@ -368,94 +432,138 @@ object FoldedPlanner {
     private def scheduleOne(idx: Int): Int = {
       val spec      = modelSpec(idx)
       val outNodeId = idx + 1
-      val inShape   = nodeShapes(idx)
+      val inNodes   = layerInputs(idx)
+      val inNode    = inNodes.head
+      val inShape   = nodeShapes(inNode)
       val outShape  = nodeShapes(outNodeId)
 
       spec match {
         case _: Flatten =>
-          emitFlatten(idx, outNodeId, inShape, outShape); idx + 1
+          emitFlatten(idx, inNode, outNodeId, inShape, outShape); idx + 1
         case _: Conv2D | _: Conv1D | _: Linear =>
-          emitGemm(idx, outNodeId, spec, inShape)
+          emitGemm(idx, inNode, outNodeId, spec, inShape)
         case mp: MaxPool2D =>
-          emitPool(idx, outNodeId, inShape, outShape, isAvg = false, avgShift = 0, hIn = inShape(0), wIn = inShape(1), hOut = outShape(0), wOut = outShape(1), kH = mp.poolSize, kW = mp.poolSize, stride = mp.stride); idx + 1
+          emitPool(idx, inNode, outNodeId, inShape, outShape, isAvg = false, avgShift = 0, hIn = inShape(0), wIn = inShape(1), hOut = outShape(0), wOut = outShape(1), kH = mp.poolSize, kW = mp.poolSize, stride = mp.stride); idx + 1
         case ap: AvgPool2D =>
-          emitPool(idx, outNodeId, inShape, outShape, isAvg = true, avgShift = log2Up(ap.poolSize * ap.poolSize), hIn = inShape(0), wIn = inShape(1), hOut = outShape(0), wOut = outShape(1), kH = ap.poolSize, kW = ap.poolSize, stride = ap.stride); idx + 1
+          emitPool(idx, inNode, outNodeId, inShape, outShape, isAvg = true, avgShift = log2Up(ap.poolSize * ap.poolSize), hIn = inShape(0), wIn = inShape(1), hOut = outShape(0), wOut = outShape(1), kH = ap.poolSize, kW = ap.poolSize, stride = ap.stride); idx + 1
         case mp: MaxPool1D =>
-          emitPool(idx, outNodeId, inShape, outShape, isAvg = false, avgShift = 0, hIn = 1, wIn = inShape(0), hOut = 1, wOut = outShape(0), kH = 1, kW = mp.poolSize, stride = mp.stride); idx + 1
+          emitPool(idx, inNode, outNodeId, inShape, outShape, isAvg = false, avgShift = 0, hIn = 1, wIn = inShape(0), hOut = 1, wOut = outShape(0), kH = 1, kW = mp.poolSize, stride = mp.stride); idx + 1
         case ap: AvgPool1D =>
-          emitPool(idx, outNodeId, inShape, outShape, isAvg = true, avgShift = log2Up(ap.poolSize), hIn = 1, wIn = inShape(0), hOut = 1, wOut = outShape(0), kH = 1, kW = ap.poolSize, stride = ap.stride); idx + 1
-        case a: Add =>
-          ensureLoaded(a.a, Set(a.b))
-          ensureLoaded(a.b, Set(a.a))
-          val dstB = allocDst(shapeToSramWords(outShape, macK), outNodeId, Set(a.a, a.b))
-          passes += VpuAluPassDesc(VecAluOp.Add, nodeWordAddrs(a.a), nodeWordAddrs(a.b), dstB, shapeToSramWords(outShape, macK), outShape.product, 0)
+          emitPool(idx, inNode, outNodeId, inShape, outShape, isAvg = true, avgShift = log2Up(ap.poolSize), hIn = 1, wIn = inShape(0), hOut = 1, wOut = outShape(0), kH = 1, kW = ap.poolSize, stride = ap.stride); idx + 1
+        case _: Add =>
+          val a = inNodes(0)
+          val b = inNodes(1)
+          ensureLoaded(a, Set(b))
+          ensureLoaded(b, Set(a))
+          val dstB = allocDst(shapeToSramWords(outShape, macK), outNodeId, Set(a, b))
+          passes += VpuAluPassDesc(VecAluOp.Add, nodeWordAddrs(a), nodeWordAddrs(b), dstB, shapeToSramWords(outShape, macK), outShape.product, 0)
+          nodeWordAddrs(outNodeId) = dstB; arena.releaseDead(idx); idx + 1
+        case cc: Concat =>
+          val a = inNodes(0)
+          val b = inNodes(1)
+          val shA = nodeShapes(a)
+          val shB = nodeShapes(b)
+          val effAxis = if (cc.axis < 0) shA.length + cc.axis else cc.axis
+          ensureLoaded(a, Set(b))
+          ensureLoaded(b, Set(a))
+          val dstB = allocDst(shapeToSramWords(outShape, macK), outNodeId, Set(a, b))
+          if (effAxis == 0) {
+            passes += ConcatPassDesc(
+              isChannelAxis = false,
+              srcABaseWord = nodeWordAddrs(a),
+              srcBBaseWord = nodeWordAddrs(b),
+              dstBaseWord = dstB,
+              countA = shapeToSramWords(shA, macK),
+              countB = shapeToSramWords(shB, macK),
+              cChunksA = 1,
+              chA = 1,
+              chB = 1
+            )
+          } else {
+            val numRows = if (shA.length >= 2) shA.dropRight(1).product else 1
+            val chA = shA.last
+            val chB = shB.last
+            val cChunksA = (chA + macK - 1) / macK
+            val cChunksB = (chB + macK - 1) / macK
+            passes += ConcatPassDesc(
+              isChannelAxis = true,
+              srcABaseWord = nodeWordAddrs(a),
+              srcBBaseWord = nodeWordAddrs(b),
+              dstBaseWord = dstB,
+              countA = numRows,
+              countB = cChunksB,
+              cChunksA = cChunksA,
+              chA = chA,
+              chB = chB
+            )
+          }
           nodeWordAddrs(outNodeId) = dstB; arena.releaseDead(idx); idx + 1
         case lr: LeakyReLU =>
-          ensureLoaded(idx, Set.empty)
-          emitUnaryAlu(idx, outNodeId, outShape, VecAluOp.LeakyRelu, lr.shift); idx + 1
+          ensureLoaded(inNode, Set.empty)
+          emitUnaryAlu(idx, inNode, outNodeId, outShape, VecAluOp.LeakyRelu, lr.shift); idx + 1
         case _: ReLU =>
-          ensureLoaded(idx, Set.empty)
-          emitUnaryAlu(idx, outNodeId, outShape, VecAluOp.Relu, 0); idx + 1
+          ensureLoaded(inNode, Set.empty)
+          emitUnaryAlu(idx, inNode, outNodeId, outShape, VecAluOp.Relu, 0); idx + 1
         case _: Sigmoid | _: Tanh =>
-          ensureLoaded(idx, Set.empty)
+          ensureLoaded(inNode, Set.empty)
           val fn = if (spec.isInstanceOf[Sigmoid]) SfuFunc.Sigmoid else SfuFunc.Tanh
           val words = shapeToSramWords(outShape, macK)
-          val dstB = allocDst(words, outNodeId, Set(idx))
-          passes += VpuSfuPassDesc(fn, nodeWordAddrs(idx), dstB, words, outShape.product)
+          val dstB = allocDst(words, outNodeId, Set(inNode))
+          passes += VpuSfuPassDesc(fn, nodeWordAddrs(inNode), dstB, words, outShape.product)
           nodeWordAddrs(outNodeId) = dstB; arena.releaseDead(idx); idx + 1
         case _: Softmax =>
-          ensureLoaded(idx, Set.empty)
-          emitRowNorm(idx, outNodeId, inShape, outShape, isLayerNorm = false, inShape.last); idx + 1
+          ensureLoaded(inNode, Set.empty)
+          emitRowNorm(idx, inNode, outNodeId, inShape, outShape, isLayerNorm = false, inShape.last); idx + 1
         case ln: LayerNorm1D =>
-          ensureLoaded(idx, Set.empty)
-          emitRowNorm(idx, outNodeId, inShape, outShape, isLayerNorm = true, ln.features); idx + 1
+          ensureLoaded(inNode, Set.empty)
+          emitRowNorm(idx, inNode, outNodeId, inShape, outShape, isLayerNorm = true, ln.features); idx + 1
         case other =>
           throw new IllegalArgumentException(s"FoldedPlanner: unsupported LayerSpec ${other.getClass.getSimpleName}")
       }
     }
 
-    private def emitFlatten(idx: Int, outNodeId: Int, inShape: Seq[Int], outShape: Seq[Int]): Unit = {
-      val inBase = ensureLoaded(idx, Set.empty)
+    private def emitFlatten(idx: Int, inNode: Int, outNodeId: Int, inShape: Seq[Int], outShape: Seq[Int]): Unit = {
+      val inBase = ensureLoaded(inNode, Set.empty)
       if (inShape.length == 3 && (inShape(0) * inShape(1) > 1) && (inShape(2) % macK != 0)) {
         features.needCompact = true
-        val dstAddr = allocDst(shapeToSramWords(outShape, macK), outNodeId, Set(idx))
+        val dstAddr = allocDst(shapeToSramWords(outShape, macK), outNodeId, Set(inNode))
         passes += CompactFlattenPassDesc(inBase, dstAddr, numPixels = inShape(0) * inShape(1),
           channels = inShape(2), cChunks = (inShape(2) + macK - 1) / macK)
         nodeWordAddrs(outNodeId) = dstAddr
       } else {
-        arena.aliasNode(idx, outNodeId, nodeLastUse(outNodeId))
+        arena.aliasNode(inNode, outNodeId, nodeLastUse(outNodeId))
         nodeWordAddrs(outNodeId) = inBase
       }
       arena.releaseDead(idx)
     }
 
-    private def emitUnaryAlu(idx: Int, outNodeId: Int, outShape: Seq[Int], op: VecAluOp, shift: Int): Unit = {
-      val inB   = nodeWordAddrs(idx)
+    private def emitUnaryAlu(idx: Int, inNode: Int, outNodeId: Int, outShape: Seq[Int], op: VecAluOp, shift: Int): Unit = {
+      val inB   = nodeWordAddrs(inNode)
       val words = shapeToSramWords(outShape, macK)
-      val dstB  = allocDst(words, outNodeId, Set(idx))
+      val dstB  = allocDst(words, outNodeId, Set(inNode))
       passes += VpuAluPassDesc(op, inB, inB, dstB, words, outShape.product, shift)
       nodeWordAddrs(outNodeId) = dstB
       arena.releaseDead(idx)
     }
 
     private def emitPool(
-      idx: Int, outNodeId: Int, inShape: Seq[Int], outShape: Seq[Int],
+      idx: Int, inNode: Int, outNodeId: Int, inShape: Seq[Int], outShape: Seq[Int],
       isAvg: Boolean, avgShift: Int, hIn: Int, wIn: Int, hOut: Int, wOut: Int, kH: Int, kW: Int, stride: Int
     ): Unit = {
       val ch   = outShape.last
       val cc   = (ch + macK - 1) / macK
-      val inB  = ensureLoaded(idx, Set.empty)
+      val inB  = ensureLoaded(inNode, Set.empty)
       val dstW = shapeToSramWords(outShape, macK)
-      val dstB = allocDst(dstW, outNodeId, Set(idx))
+      val dstB = allocDst(dstW, outNodeId, Set(inNode))
       passes += Pool2dPassDesc(isAvg, avgShift, inB, hIn, wIn, cc, dstB, hOut, wOut, kH, kW, stride)
       nodeWordAddrs(outNodeId) = dstB
       arena.releaseDead(idx)
     }
 
-    private def emitRowNorm(idx: Int, outNodeId: Int, inShape: Seq[Int], outShape: Seq[Int], isLayerNorm: Boolean, cols: Int): Unit = {
+    private def emitRowNorm(idx: Int, inNode: Int, outNodeId: Int, inShape: Seq[Int], outShape: Seq[Int], isLayerNorm: Boolean, cols: Int): Unit = {
       val rows  = if (inShape.length >= 2) inShape.dropRight(1).product else 1
       val words = shapeToSramWords(outShape, macK)
-      val dstB  = allocDst(words, outNodeId, Set(idx))
+      val dstB  = allocDst(words, outNodeId, Set(inNode))
       val (paramOff, paramBeats) = if (isLayerNorm) {
         val beats = (cols + vecLanes - 1) / vecLanes
         val beatB = alignUp(2 * vecLanes * (elemBits / 8), axiBytes)
@@ -463,7 +571,7 @@ object FoldedPlanner {
         ddrCursor += beats * beatB
         (off, beats)
       } else (0, 0)
-      passes += RowNormPassDesc(isLayerNorm, nodeWordAddrs(idx), dstB, rows, cols, log2Up(cols), paramOff, paramBeats, idx)
+      passes += RowNormPassDesc(isLayerNorm, nodeWordAddrs(inNode), dstB, rows, cols, log2Up(cols), paramOff, paramBeats, idx)
       nodeWordAddrs(outNodeId) = dstB
       arena.releaseDead(idx)
     }
@@ -484,17 +592,20 @@ object FoldedPlanner {
       case other => throw new IllegalArgumentException(s"Not a GEMM layer: $other")
     }
 
-    private def emitGemm(idx: Int, outNodeId: Int, spec: LayerSpec, inShape: Seq[Int]): Int = {
+    private def emitGemm(idx: Int, inNode: Int, outNodeId: Int, spec: LayerSpec, inShape: Seq[Int]): Int = {
       val p = paramsByLayer.getOrElse(idx, FoldedLayerParams())
-      val fuseRelu = (idx + 1 < modelSpec.length) && modelSpec(idx + 1).isInstanceOf[ReLU]
+      val fuseRelu = (idx + 1 < modelSpec.length) &&
+        modelSpec(idx + 1).isInstanceOf[ReLU] &&
+        layerInputs(idx + 1) == Seq(outNodeId) &&
+        consumerCounts(outNodeId) == 1
       val effOutNodeId = if (fuseRelu) idx + 2 else outNodeId
       val (isLinear, mTot, nTot, hIn, wIn, _, wOut, inC, kH, kW, specW4) = gemmDims(spec, inShape)
 
       val cChunks     = (inC + macK - 1) / macK
       val totalChunks = kH * kW * cChunks
       val dstRowWords = (nTot + macK - 1) / macK
-      val inBase      = ensureLoaded(idx, Set.empty)
-      val dstBase     = allocDst(mTot * dstRowWords, effOutNodeId, Set(idx))
+      val inBase      = ensureLoaded(inNode, Set.empty)
+      val dstBase     = allocDst(mTot * dstRowWords, effOutNodeId, Set(inNode))
 
       val wIs4Bit    = specW4 || p.isW4
       val wWordBytes = (macN * macK * (if (wIs4Bit) 4 else elemBits)) / 8
@@ -545,6 +656,7 @@ object FoldedPlanner {
     dataType: HardType[T],
     inputShape: Seq[Int],
     modelSpec: Seq[LayerSpec],
+    layerInputs: Seq[Seq[Int]],
     paramsByLayer: Map[Int, FoldedLayerParams],
     engineCfg: EngineConfig,
     axiDataWidth: Int,
@@ -560,13 +672,14 @@ object FoldedPlanner {
     val wordBytes = (macK * elemBits) / 8
     require((macK * elemBits) % 8 == 0, s"macK=$macK * elemBits=$elemBits must be byte-aligned")
 
-    val (nodeShapes, nodeLastUse) = inferShapesAndLiveness(inputShape, modelSpec)
+    val (nodeShapes, nodeLastUse, consumerCounts) = inferShapesAndLiveness(inputShape, modelSpec, layerInputs)
     val budgetWords = (engineCfg.onChipSramBudgetBytes * 2 / 3) / wordBytes
     val maxSingleTensorWords = nodeShapes.map(sh => shapeToSramWords(sh, macK)).max max 16
     val minLayerLiveWords = modelSpec.zipWithIndex.map { case (spec, idx) =>
+      val inNodes = layerInputs(idx)
       val inW = spec match {
-        case a: Add => shapeToSramWords(nodeShapes(a.a), macK) + shapeToSramWords(nodeShapes(a.b), macK)
-        case _      => shapeToSramWords(nodeShapes(idx), macK)
+        case _: Add | _: Concat => shapeToSramWords(nodeShapes(inNodes(0)), macK) + shapeToSramWords(nodeShapes(inNodes(1)), macK)
+        case _                  => shapeToSramWords(nodeShapes(inNodes.head), macK)
       }
       inW + shapeToSramWords(nodeShapes(idx + 1), macK)
     }.foldLeft(maxSingleTensorWords * 2)(_ max _)
@@ -574,13 +687,16 @@ object FoldedPlanner {
 
     val features = new FeatureAccumulator(inputShape, engineCfg, isFloat, elemBits, accBits, logBase, sramAWords)
     for ((spec, idx) <- modelSpec.zipWithIndex) {
-      features.recordShapes(nodeShapes(idx), nodeShapes(idx + 1))
+      val inNodes = layerInputs(idx)
+      val inShape = nodeShapes(inNodes.head)
+      features.recordShapes(inShape, nodeShapes(idx + 1))
       features.scanGemm(spec, paramsByLayer.getOrElse(idx, FoldedLayerParams()))
-      features.scanVectorOrPool(spec, nodeShapes(idx), nodeShapes(idx + 1))
+      if (inNodes.length == 2) features.scanConcat(spec, nodeShapes(inNodes(0)), nodeShapes(inNodes(1)))
+      features.scanVectorOrPool(spec, inShape, nodeShapes(idx + 1))
     }
 
     val scheduler = new PassScheduler(
-      modelSpec, nodeShapes, nodeLastUse, paramsByLayer, engineCfg, isFloat, elemBits, axiBytes, wordBytes, features, sramAWords
+      modelSpec, layerInputs, nodeShapes, nodeLastUse, consumerCounts, paramsByLayer, engineCfg, isFloat, elemBits, axiBytes, wordBytes, features, sramAWords
     )
     val inWords = shapeToSramWords(inputShape, macK)
     scheduler.scheduleAll(inWords)

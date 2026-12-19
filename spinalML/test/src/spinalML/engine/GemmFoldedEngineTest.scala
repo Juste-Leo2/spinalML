@@ -393,23 +393,11 @@ class GemmFoldedEngineTest extends AnyFunSuite {
       onChipSramBudgetBytes = 32768
     )
 
-    // Node 0 = Input (3, 8)
-    // Node 1 = LayerNorm(8)
-    // Node 2 = Linear(8 -> 16)
-    // Node 3 = ReLU
-    // Node 4 = Linear(16 -> 8)
-    // Node 5 = Add(0, 4)  (residual x + MLP(LN(x)))
-    // Node 6 = Softmax
-    val modelSpec: Seq[LayerSpec] = Seq(
-      LayerNorm1D(features = 8),
-      Linear(8, 16),
-      ReLU(),
-      Linear(16, 8),
-      Add(0, 4),
-      Softmax()
-    )
-
     val seqLen = 3
+    val graph = DagGraph(Seq(seqLen, 8)) { x =>
+      val mlp = x.layerNorm1d().linear(16).relu().linear(8)
+      (x + mlp).softmax()
+    }
     val xIn = Array.fill(seqLen, 8)(quantizeBf16((rng.nextDouble() - 0.5) * 2.0))
     val gamma = Seq.fill(8)(quantizeBf16(0.5 + rng.nextDouble()))
     val beta  = Seq.fill(8)(quantizeBf16((rng.nextDouble() - 0.5) * 0.5))
@@ -425,7 +413,7 @@ class GemmFoldedEngineTest extends AnyFunSuite {
     )
 
     val axiCfg = Axi4Config(addressWidth = 32, dataWidth = 32, idWidth = 4)
-    val plan   = FoldedPlanner.plan(BF16(), Seq(seqLen, 8), modelSpec, paramsMap, engCfg, axiCfg.dataWidth, accBits = 16)
+    val plan   = FoldedPlanner.planGraph(BF16(), graph, paramsMap, engCfg, axiCfg.dataWidth, accBits = 16)
     val blob   = plan.buildWeightBlob(paramsMap, axiCfg.dataWidth)
 
     val ddrMem = new Array[Byte](256 * 1024)

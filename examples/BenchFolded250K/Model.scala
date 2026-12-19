@@ -25,8 +25,8 @@ case class Model(
   override val engineConfig: EngineConfig = EngineConfig.tang20kCompact
 ) extends Accelerator(
   dataType = I8(),
-  inputShape = Seq(8, 8, 4),
-  modelSpec = Model.spec,
+  inputShape = Model.inputShape,
+  modelGraph = Some(Model.graph),
   axiConfig = axiConfig,
   engineConfig = engineConfig
 )
@@ -34,19 +34,17 @@ case class Model(
 object Model {
   val inputShape: Seq[Int] = Seq(8, 8, 4)
 
-  val spec: Seq[LayerSpec] = Seq(
-    Conv2D(inChannels = 4, outChannels = 16, kernelSize = 3), // L0 -> node 1 (6x6x16)
-    ReLU(),                                                    // L1 -> node 2 (fused)
-    MaxPool2D(poolSize = 2, stride = 2),                       // L2 -> node 3 (3x3x16)
-    Flatten(),                                                 // L3 -> node 4 (144)
-    Linear(inFeatures = 144, outFeatures = 256),               // L4 -> node 5 (256)
-    ReLU(),                                                    // L5 -> node 6 (fused, residual A)
-    Linear(inFeatures = 256, outFeatures = 256),               // L6 -> node 7 (256)
-    ReLU(),                                                    // L7 -> node 8 (fused)
-    Linear(inFeatures = 256, outFeatures = 256),               // L8 -> node 9 (256, residual B)
-    Add(6, 9),                                                 // L9 -> node 10 (residual Add)
-    Linear(inFeatures = 256, outFeatures = 256),               // L10 -> node 11 (256)
-    ReLU(),                                                    // L11 -> node 12 (fused)
-    Linear(inFeatures = 256, outFeatures = 16)                 // L12 -> node 13 (16)
-  )
+  val graph: DagGraph = DagGraph(inputShape) { x =>
+    val h = x
+      .conv2d(outChannels = 16, kernelSize = 3)
+      .relu()
+      .maxPool2d(poolSize = 2, stride = 2)
+      .flatten()
+      .linear(outFeatures = 256)
+      .relu()
+    val branch = h.linear(outFeatures = 256).relu().linear(outFeatures = 256)
+    (h + branch).linear(outFeatures = 256).relu().linear(outFeatures = 16)
+  }
+
+  val spec: Seq[LayerSpec] = graph.layers
 }
