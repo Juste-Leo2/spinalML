@@ -23,14 +23,11 @@ case class GemmPassDesc(
   needLoadW: Boolean,
   wIs4Bit: Boolean,
   wDdrOffsetBytes: Int,
-  wWords: Int,             // (macN * macK)-element words for SRAM_W
-  wDdrBytes: Int,          // aligned weight + bias/scale DDR transfer size in bytes
-  curM: Int,
-  curN: Int,
-  curChunksK: Int,
-  curLastMask: Int,
-  seedFromAcc: Boolean,
-  emitOut: Boolean,
+  mTot: Int,
+  nTot: Int,
+  totalChunks: Int,
+  kTiles: Int,
+  tailMask: Int,
   isLinear: Boolean,
   aBaseWord: Int,
   hIn: Int,
@@ -44,25 +41,15 @@ case class GemmPassDesc(
   strideW: Int,
   padTop: Int,
   padLeft: Int,
-  yOutStart: Int,
-  xOutStart: Int,
-  cStart: Int,
-  kxStart: Int,
-  kyStart: Int,
-  kStart: Int,
-  dstWriteWord: Int,       // first output word address in SRAM_A
-  dstRowStrideWords: Int,  // word stride between consecutive output rows
-  curCols: Int,            // active output channels in this tile (curN)
+  dstBaseWord: Int,
+  dstRowStrideWords: Int,
   biasEn: Boolean,
   requantEn: Boolean,
   reluEn: Boolean,
   zpOut: Int,
-  // Logical layer index and tile bounds for host weight packing
+  // Logical layer index and input channels for host weight packing
   srcLayerIdx: Int,
-  inKReal: Int,
-  mStart: Int,
-  nStart: Int,
-  kChunkOffset: Int
+  inKReal: Int
 ) extends FoldedPassDesc
 
 case class VpuAluPassDesc(

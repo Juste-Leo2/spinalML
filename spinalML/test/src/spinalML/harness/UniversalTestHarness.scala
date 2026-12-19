@@ -147,6 +147,12 @@ object UniversalTestHarness {
     var collectedOutput = ArrayBuffer[Float]()
     cd.forkStimulus(period = 10)
 
+    ctrl.aw.valid #= false
+    ctrl.w.valid  #= false
+    ctrl.ar.valid #= false
+    ctrl.b.ready  #= false
+    ctrl.r.ready  #= false
+
     val memorySim = AxiMemorySim(
       axi = axi,
       clockDomain = cd,

@@ -504,38 +504,29 @@ object FoldedPlanner {
       val tailMask   = if (inC % macK == 0) fullMask else (1 << (inC % macK)) - 1
       val biasEn     = gemmHasBias(spec)
 
+      val layerBank   = wBankCursor & 1
+      val layerDdrOff = ddrCursor
       for (nStart <- 0 until nTot by engineCfg.maxTileN; mStart <- 0 until mTot by engineCfg.maxTileM; kt <- 0 until kTiles) {
-        val curN      = (nTot - nStart) min engineCfg.maxTileN
-        val curM      = (mTot - mStart) min engineCfg.maxTileM
-        val kOff      = kt * maxChunksK
-        val curChunks = (totalChunks - kOff) min maxChunksK
-        val lastKt    = (kt == kTiles - 1)
-        val (cS, kxS, kyS) = if (isLinear) (kOff, 0, 0) else {
-          val tapOff = kOff / cChunks
-          (kOff % cChunks, tapOff % kW, tapOff / kW)
-        }
+        val curN       = (nTot - nStart) min engineCfg.maxTileN
+        val kOff       = kt * maxChunksK
+        val curChunks  = (totalChunks - kOff) min maxChunksK
         val wWordsTile = ((curN + macN - 1) / macN) * curChunks
         val wTotalB    = alignUp(wWordsTile * wWordBytes, axiBytes) + alignUp(curN * 8, axiBytes)
-        val wDdrOff    = ddrCursor
         ddrCursor += wTotalB
-        val bank = wBankCursor & 1
         wBankCursor += 1
-
-        passes += GemmPassDesc(
-          bank = bank, needLoadW = true, wIs4Bit = wIs4Bit, wDdrOffsetBytes = wDdrOff,
-          wWords = wWordsTile, wDdrBytes = wTotalB, curM = curM, curN = curN, curChunksK = curChunks,
-          curLastMask = if (isLinear && lastKt) tailMask else fullMask,
-          seedFromAcc = (kt > 0), emitOut = lastKt, isLinear = isLinear,
-          aBaseWord = if (isLinear) inBase + mStart * cChunks else inBase,
-          hIn = hIn, wIn = wIn, wOut = wOut, cChunks = cChunks, wordsPerRow = wIn * cChunks,
-          kH = kH, kW = kW, strideH = 1, strideW = 1, padTop = 0, padLeft = 0,
-          yOutStart = if (isLinear) 0 else mStart / wOut, xOutStart = if (isLinear) 0 else mStart % wOut,
-          cStart = cS, kxStart = kxS, kyStart = kyS, kStart = kOff,
-          dstWriteWord = dstBase + mStart * dstRowWords + (nStart / macK), dstRowStrideWords = dstRowWords,
-          curCols = curN, biasEn = biasEn, requantEn = !isFloat, reluEn = fuseRelu, zpOut = p.zpOut,
-          srcLayerIdx = idx, inKReal = inC, mStart = mStart, nStart = nStart, kChunkOffset = kOff
-        )
       }
+
+      passes += GemmPassDesc(
+        bank = layerBank, needLoadW = true, wIs4Bit = wIs4Bit, wDdrOffsetBytes = layerDdrOff,
+        mTot = mTot, nTot = nTot, totalChunks = totalChunks, kTiles = kTiles,
+        tailMask = tailMask, isLinear = isLinear,
+        aBaseWord = inBase,
+        hIn = hIn, wIn = wIn, wOut = wOut, cChunks = cChunks, wordsPerRow = wIn * cChunks,
+        kH = kH, kW = kW, strideH = 1, strideW = 1, padTop = 0, padLeft = 0,
+        dstBaseWord = dstBase, dstRowStrideWords = dstRowWords,
+        biasEn = biasEn, requantEn = !isFloat, reluEn = fuseRelu, zpOut = p.zpOut,
+        srcLayerIdx = idx, inKReal = inC
+      )
 
       nodeWordAddrs(outNodeId) = dstBase
       if (fuseRelu) {
