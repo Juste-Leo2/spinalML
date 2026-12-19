@@ -102,6 +102,64 @@ def _quantize_layer_fp32_to_i8(
     )
 
 
+def calibrate_onnx_activations(
+    model_path: Path,
+    samples_path: Path,
+    layer_output_tensors: Dict[int, str],
+) -> Tuple[float, Dict[int, float]]:
+    """Measure real activation ranges via ONNX Runtime CPU without modifying the ONNX file.
+
+    `samples_path` points to a `.npy` array containing either one sample `[C, H, W]`
+    (or `[K]`) or a batch `[N, C, H, W]` (or `[N, K]`).
+    Returns `(input_scale, {layer_idx: out_scale})`.
+    """
+    import onnx  # type: ignore
+    import onnxruntime as ort  # type: ignore
+
+    raw_samples = np.load(str(samples_path)).astype(np.float32)
+    model = onnx.load(str(model_path))
+    inp_info = model.graph.input[0]
+    inp_name = inp_info.name
+    expected_rank = len(inp_info.type.tensor_type.shape.dim)
+
+    if raw_samples.ndim == expected_rank - 1:
+        samples = raw_samples[None, ...]
+    elif raw_samples.ndim == expected_rank:
+        samples = raw_samples
+    else:
+        raise ValueError(
+            f"Calibration array shape {list(raw_samples.shape)} incompatible with ONNX input rank {expected_rank}"
+        )
+
+    existing_outputs = {o.name for o in model.graph.output}
+    target_names: List[str] = []
+    for lidx in sorted(layer_output_tensors.keys()):
+        t_name = layer_output_tensors[lidx]
+        if t_name not in target_names:
+            target_names.append(t_name)
+        if t_name not in existing_outputs:
+            model.graph.output.append(onnx.helper.make_tensor_value_info(t_name, onnx.TensorProto.FLOAT, None))
+            existing_outputs.add(t_name)
+
+    sess = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"])
+    in_max = float(np.max(np.abs(samples)))
+    input_scale = max(in_max / 127.0, 1e-6)
+
+    layer_max: Dict[str, float] = {n: 0.0 for n in target_names}
+    for i in range(samples.shape[0]):
+        outs = sess.run(target_names, {inp_name: samples[i:i + 1]})
+        for name, arr in zip(target_names, outs):
+            cur = float(np.max(np.abs(arr)))
+            if cur > layer_max[name]:
+                layer_max[name] = cur
+
+    output_scales = {
+        lidx: max(layer_max[t_name] / 127.0, 1e-6)
+        for lidx, t_name in layer_output_tensors.items()
+    }
+    return input_scale, output_scales
+
+
 def quantize_layers_i8(
     layer_weights: Dict[int, Dict[str, Any]],
     input_scale: float = 1.0 / 32.0,

@@ -29,6 +29,8 @@ class CodegenResult:
     layer_count: int
     # {layer_idx: {"w": array, "b": array, ...}} when weights dict was supplied
     layer_weights: Dict[int, Dict[str, Any]] = field(default_factory=dict)
+    # {layer_idx: onnx_output_tensor_name} for ORT activation calibration (--calib)
+    layer_output_tensors: Dict[int, str] = field(default_factory=dict)
     warnings: List[str] = field(default_factory=list)
 
 
@@ -116,6 +118,7 @@ def generate_model_scala(
     lines: List[str] = []
     warnings: List[str] = []
     layer_weights: Dict[int, Dict[str, Any]] = {}
+    layer_output_tensors: Dict[int, str] = {}
     layer_idx = 0
     last_var = "x"
 
@@ -197,6 +200,7 @@ def generate_model_scala(
                     layer_weights[layer_idx] = entry
             else:
                 raise ValueError(f"Conv ({node.name}) expects 3D or 4D weights, got {w_shape}")
+            layer_output_tensors[layer_idx] = out_name
             layer_idx += 1
 
         elif op in ("Gemm", "MatMul"):
@@ -231,6 +235,7 @@ def generate_model_scala(
                 if has_bias and b_name in weights:
                     entry["b"] = weights[b_name].copy()
                 layer_weights[layer_idx] = entry
+            layer_output_tensors[layer_idx] = out_name
             layer_idx += 1
 
         elif op == "Relu":
@@ -398,5 +403,6 @@ object {class_name} {{
         output_shape=out_shape,
         layer_count=layer_idx,
         layer_weights=layer_weights,
+        layer_output_tensors=layer_output_tensors,
         warnings=warnings,
     )

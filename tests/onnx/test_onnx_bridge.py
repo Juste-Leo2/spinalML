@@ -15,6 +15,7 @@ if str(CLI_DIR) not in sys.path:
 from spinalml_cli.onnx_bridge import (  # noqa: E402
     OpStatus,
     SpinalIrGraph,
+    calibrate_onnx_activations,
     canonicalize_graph,
     check_graph,
     compute_catalog_coverage,
@@ -345,5 +346,18 @@ def test_canonicalize_mnist12_and_ort_parity(tmp_path: Path):
         assert mcg.input_shape == [28, 28, 1]
         assert mcg.output_shape == [10]
         assert mcg.layer_count == 8
+        assert set(mcg.layer_output_tensors.keys()) == {0, 3, 7}
+
+        # Verify ORT activation calibration produces tighter scales than blind L1 bound
+        calib_npy = tmp_path / "mnist_calib.npy"
+        np.save(calib_npy, np.random.default_rng(0).uniform(0.0, 1.0, size=(8, 1, 28, 28)).astype(np.float32))
+        cal_in, cal_outs = calibrate_onnx_activations(mnist_path, calib_npy, mcg.layer_output_tensors)
+        q_blind = quantize_layers_i8(mcg.layer_weights, input_scale=cal_in)
+        q_calib = quantize_layers_i8(mcg.layer_weights, input_scale=cal_in, output_scales=cal_outs)
+        assert 0.0 < cal_in < 1.0
+        assert q_calib[7].out_scale < q_blind[7].out_scale
+        for entry in q_calib.values():
+            assert 0 <= entry.shift <= 63
+            assert np.all(entry.scale_muls_int32 < (1 << 17))
 
 
