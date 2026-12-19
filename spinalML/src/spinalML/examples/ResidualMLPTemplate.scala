@@ -26,19 +26,17 @@ import spinalML.dtypes._
  */
 case class ResidualMLPTemplate(override val axiConfig: Axi4Config = Axi4Config(addressWidth = 32, dataWidth = 64, idWidth = 4)) extends Accelerator(
   dataType = BF16(),
-  inputShape = Seq(2, 4),
-
-  // Define your neural network topology here
-  modelSpec = Seq(
-    Linear(inFeatures = 4, outFeatures = 4),
-    ReLU(),
-    Linear(inFeatures = 4, outFeatures = 4),
-    Add(a = 0, b = 3),
-    ReLU()
-  ),
-
+  inputShape = ResidualMLPTemplate.graph.inputShape,
+  modelGraph = Some(ResidualMLPTemplate.graph),
   axiConfig = axiConfig
 )
+
+object ResidualMLPTemplate {
+  val graph: DagGraph = DagGraph(Seq(2, 4)) { x =>
+    val h = x.linear(outFeatures = 4).relu().linear(outFeatures = 4)
+    (x + h).relu()
+  }
+}
 
 object ResidualMLPTemplateVerilog extends App {
   val axiConfig = Axi4Config(addressWidth = 32, dataWidth = 64, idWidth = 4)

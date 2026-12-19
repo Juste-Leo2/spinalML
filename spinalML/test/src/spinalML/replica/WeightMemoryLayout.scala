@@ -95,15 +95,18 @@ object WeightMemoryLayout {
 
   private[replica] def resolveNodeTypes(
     layers: Seq[LayerSpec],
-    pipelineDataType: HardType[Data]
+    pipelineDataType: HardType[Data],
+    layerInputs: Seq[Seq[Int]] = Nil
   ): scala.collection.mutable.ArrayBuffer[HardType[Data]] = {
+    val effInputs = if (layerInputs.nonEmpty) layerInputs else Seq.tabulate(layers.length)(i => Seq(i))
     val nodeTypes = scala.collection.mutable.ArrayBuffer[HardType[Data]](pipelineDataType)
     for (i <- layers.indices) {
       val l = layers(i)
+      val in0 = effInputs(i).head
       val outType = l match {
-        case ad: Add => nodeTypes(ad.a)
-        case cc: Concat => nodeTypes(cc.a)
-        case _ => l.outType(nodeTypes(i))
+        case _: Add    => nodeTypes(in0)
+        case _: Concat => nodeTypes(in0)
+        case _         => l.outType(nodeTypes(in0))
       }
       nodeTypes += outType
     }
@@ -241,7 +244,8 @@ object WeightMemoryLayout {
     pipelineDataType: HardType[Data],
     axiConfig: Axi4Config,
     expBits: Int = 8,
-    mantBits: Int = 7
+    mantBits: Int = 7,
+    layerInputs: Seq[Seq[Int]] = Nil
   ): PackedWeightsResult = {
     val beatBytes = axiConfig.dataWidth / 8
     var currentOffset = 0
@@ -250,11 +254,12 @@ object WeightMemoryLayout {
     // Memory buffer as byte array
     val memoryBytes = scala.collection.mutable.ArrayBuffer.fill(65536)(0.toByte)
 
-    val nodeTypes = resolveNodeTypes(layers, pipelineDataType)
+    val effInputs = if (layerInputs.nonEmpty) layerInputs else Seq.tabulate(layers.length)(i => Seq(i))
+    val nodeTypes = resolveNodeTypes(layers, pipelineDataType, effInputs)
 
     for (i <- layers.indices) {
       val layer = layers(i)
-      val layerInputType = nodeTypes(i)
+      val layerInputType = nodeTypes(effInputs(i).head)
       val wType = layer.weightType(layerInputType)
       val bType = layer.outType(layerInputType)
 

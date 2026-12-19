@@ -34,6 +34,7 @@ object ModelReplica {
    */
   private def dispatchLayer(
     layer: LayerSpec,
+    inputs: Seq[Int],
     curTensor: ReplicaTensor,
     curShape: Seq[Int],
     wInfo: WeightMemoryLayout.LayerWeightInfo,
@@ -56,8 +57,8 @@ object ModelReplica {
     case _: Flatten      => TransformHandlers.evalFlatten(curTensor, curShape)
     case rq: Requantize  => TransformHandlers.evalRequantize(rq, curTensor, curShape)
     case rp: Repack      => TransformHandlers.evalRepack(rp, curTensor, curShape)
-    case ad: Add         => DagHandlers.evalAdd(ad, curShape, nodeOutputs)
-    case cc: Concat      => DagHandlers.evalConcat(cc, curShape, nodeOutputs)
+    case _: Add          => DagHandlers.evalAdd(inputs, curShape, nodeOutputs)
+    case _: Concat       => DagHandlers.evalConcat(inputs, curShape, nodeOutputs)
     case a: ClassicalAttention => AttentionHandlers.evalClassicalAttention(a, curTensor, curShape, wInfo)
     case _: Softmax      => ActivationHandlers.evalSoftmax(curTensor, curShape)
     case other           =>
@@ -73,6 +74,14 @@ object ModelReplica {
     inputShape: Seq[Int],
     inputTensor: ReplicaTensor,
     packedWeights: WeightMemoryLayout.PackedWeightsResult
+  ): ForwardResult = forwardWithTrace(layers, inputShape, inputTensor, packedWeights, Nil)
+
+  def forwardWithTrace(
+    layers: Seq[LayerSpec],
+    inputShape: Seq[Int],
+    inputTensor: ReplicaTensor,
+    packedWeights: WeightMemoryLayout.PackedWeightsResult,
+    layerInputs: Seq[Seq[Int]]
   ): ForwardResult = {
 
     println("\n" + "=" * 80)
@@ -87,7 +96,9 @@ object ModelReplica {
 
     println(f"Input Tensor        : shape ${inputShape.mkString("x")}%-12s | first3=${formatPreview(inFirst3)} ... last3=${formatPreview(inLast3)} | min=$inMin%6.3f, max=$inMax%6.3f")
 
+    val effInputs = if (layerInputs.nonEmpty) layerInputs else DagGraph.fromSequential(inputShape, layers).layerInputs
     val nodeOutputs = ArrayBuffer[ReplicaTensor]()
+    val nodeShapes  = ArrayBuffer[Seq[Int]](inputShape)
     val traces = ArrayBuffer[LayerExecutionTrace]()
 
     nodeOutputs += inputTensor
@@ -97,10 +108,13 @@ object ModelReplica {
 
     for (i <- layers.indices) {
       val layer = layers(i)
+      val inNodes = effInputs(i)
+      val inTensor = nodeOutputs(inNodes.head)
+      val inShape  = nodeShapes(inNodes.head)
       val wInfo = packedWeights.layers(i)
       val lName = layer.getClass.getSimpleName
 
-      val (nextShape, nextTensor) = dispatchLayer(layer, curTensor, curShape, wInfo, nodeOutputs)
+      val (nextShape, nextTensor) = dispatchLayer(layer, inNodes, inTensor, inShape, wInfo, nodeOutputs)
 
       val doubles = nextTensor.toDoubles
       val first3 = doubles.take(3)
@@ -124,6 +138,7 @@ object ModelReplica {
 
       traces += trace
       nodeOutputs += nextTensor
+      nodeShapes += nextShape
       curShape = nextShape
       curTensor = nextTensor
     }

@@ -200,12 +200,14 @@ def detect_model_parameters(scala_file: Path) -> Dict[str, Any]:
     except Exception:
         return detected
 
-    # Detect outFeatures (e.g. Linear(..., outFeatures = 10))
-    m_out = re.search(r'outFeatures\s*=\s*(\d+)', content)
-    if not m_out:
+    # Detect outFeatures from the final layer (e.g. Linear(..., outFeatures = 10))
+    out_matches = re.findall(r'outFeatures\s*=\s*(\d+)', content)
+    if out_matches:
+        detected["out_count"] = int(out_matches[-1])
+    else:
         m_out = re.search(r'outCount\s*=\s*(\d+)', content)
-    if m_out:
-        detected["out_count"] = int(m_out.group(1))
+        if m_out:
+            detected["out_count"] = int(m_out.group(1))
 
     # Detect AXI dataWidth (e.g. dataWidth = 64 or dataWidth = 32)
     m_data = re.search(r'dataWidth\s*=\s*(\d+)', content)

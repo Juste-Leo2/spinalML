@@ -53,7 +53,8 @@ case class Sequential(
   // replay Mem, passes > 0 re-read it. Layers above budget (and not on
   // node 0) fail elaboration with a pointer at A-spill (v2). 0 disables
   // the replay path (node-0 spill only).
-  val spillReplayBudgetBytes: Int = 4096
+  val spillReplayBudgetBytes: Int = 4096,
+  val layerInputs: Seq[Seq[Int]] = Nil
 ) extends Component {
   require(temporal >= 0, s"Sequential temporal=$temporal must be >= 0")
   require(spillReplayBudgetBytes >= 0,
@@ -87,16 +88,19 @@ case class Sequential(
 
   // 0. Topology analysis (pure elaboration-time, no hardware yet)
   // Node 0 is the network input; node k (k >= 1) is the output of layers(k - 1).
-  // Standard layers implicitly consume the previous node (index = their position);
-  // merge layers (Add / Concat) consume two explicitly referenced earlier nodes,
-  // which keeps the graph acyclic by construction.
+  // Each layer reads its explicit input node IDs from `effInputs(i)` (defaulting
+  // to a purely linear chain when `layerInputs` is empty).
   val nNodes = layers.length + 1
+  private val effInputs: Seq[Seq[Int]] =
+    if (layerInputs.nonEmpty) {
+      require(layerInputs.length == layers.length,
+        s"Sequential: layerInputs.length (${layerInputs.length}) must match layers.length (${layers.length})")
+      layerInputs
+    } else {
+      DagGraph.fromSequential(inputShape, layers).layerInputs
+    }
 
-  private def consumedNodes(layerIdx: Int): Seq[Int] = layers(layerIdx) match {
-    case ad: Add    => Seq(ad.a, ad.b)
-    case cc: Concat => Seq(cc.a, cc.b)
-    case _          => Seq(layerIdx)
-  }
+  private def consumedNodes(layerIdx: Int): Seq[Int] = effInputs(layerIdx)
 
   private def sameDtype(x: HardType[Data], y: HardType[Data]): Boolean = {
     val dx = x(); val dy = y()
@@ -132,36 +136,40 @@ case class Sequential(
 
   for (i <- layers.indices) {
     val l = layers(i)
+    val inNodes = effInputs(i)
+    val in0 = inNodes.head
     val outShape = l match {
-      case ad: Add =>
-        val sa = nodeShapes(ad.a); val sb = nodeShapes(ad.b)
+      case _: Add =>
+        require(inNodes.length == 2, s"Add requires 2 inputs (got ${inNodes.length})")
+        val sa = nodeShapes(inNodes(0)); val sb = nodeShapes(inNodes(1))
         require(sa == sb,
-          s"Add(${ad.a}, ${ad.b}) requires identical shapes: $sa vs $sb")
+          s"Add(${inNodes(0)}, ${inNodes(1)}) requires identical shapes: $sa vs $sb")
         sa
-      case cc: Concat =>
-        val sa = nodeShapes(cc.a); val sb = nodeShapes(cc.b)
+      case _: Concat =>
+        require(inNodes.length == 2, s"Concat requires 2 inputs (got ${inNodes.length})")
+        val sa = nodeShapes(inNodes(0)); val sb = nodeShapes(inNodes(1))
         require(sa.length == sb.length && sa.tail == sb.tail,
-          s"Concat(${cc.a}, ${cc.b}, axis=0) requires identical tail shapes: $sa vs $sb")
+          s"Concat(${inNodes(0)}, ${inNodes(1)}, axis=0) requires identical tail shapes: $sa vs $sb")
         sa.updated(0, sa.head + sb.head)
-      case _ => l.getOutShape(nodeShapes(i))
+      case _ => l.getOutShape(nodeShapes(in0))
     }
     val outType = l match {
-      case ad: Add =>
-        require(sameDtype(nodeTypes(ad.a), nodeTypes(ad.b)),
-          s"Add(${ad.a}, ${ad.b}) requires identical dtypes: ${nodeTypes(ad.a)} vs ${nodeTypes(ad.b)} (insert a Cast layer on one branch)")
-        nodeTypes(ad.a)
-      case cc: Concat =>
-        require(sameDtype(nodeTypes(cc.a), nodeTypes(cc.b)),
-          s"Concat(${cc.a}, ${cc.b}) requires identical dtypes: ${nodeTypes(cc.a)} vs ${nodeTypes(cc.b)} (insert a Cast layer on one branch)")
-        nodeTypes(cc.a)
-      case _ => l.outType(nodeTypes(i))
+      case _: Add =>
+        require(sameDtype(nodeTypes(inNodes(0)), nodeTypes(inNodes(1))),
+          s"Add(${inNodes(0)}, ${inNodes(1)}) requires identical dtypes: ${nodeTypes(inNodes(0))} vs ${nodeTypes(inNodes(1))} (insert a Cast layer on one branch)")
+        nodeTypes(inNodes(0))
+      case _: Concat =>
+        require(sameDtype(nodeTypes(inNodes(0)), nodeTypes(inNodes(1))),
+          s"Concat(${inNodes(0)}, ${inNodes(1)}) requires identical dtypes: ${nodeTypes(inNodes(0))} vs ${nodeTypes(inNodes(1))} (insert a Cast layer on one branch)")
+        nodeTypes(inNodes(0))
+      case _ => l.outType(nodeTypes(in0))
     }
     val outLane = l match {
       case c: Conv2D => c.lanes
       case l: Linear => l.lanes
       case c: Conv1D => c.lanes
-      case mp: MaxPool1D => if (mp.lanes > 0) mp.lanes else (if (nodeShapes(i).length > 1) nodeShapes(i)(1) else 1)
-      case ap: AvgPool1D => if (ap.lanes > 0) ap.lanes else (if (nodeShapes(i).length > 1) nodeShapes(i)(1) else 1)
+      case mp: MaxPool1D => if (mp.lanes > 0) mp.lanes else (if (nodeShapes(in0).length > 1) nodeShapes(in0)(1) else 1)
+      case ap: AvgPool1D => if (ap.lanes > 0) ap.lanes else (if (nodeShapes(in0).length > 1) nodeShapes(in0)(1) else 1)
       case mp2: MaxPool2D => mp2.lanes
       case ap2: AvgPool2D => ap2.lanes
       case bn: BatchNorm1D => if (bn.lanes > 0) bn.lanes else bn.features
@@ -169,9 +177,9 @@ case class Sequential(
       case a: ClassicalAttention => a.lanes
       case sm: Softmax => sm.lanes
       case rp: Repack => rp.newLanes
-      case ad: Add => nodeLanes(ad.a)
+      case _: Add => nodeLanes(inNodes(0))
       case cc: Concat => cc.lanes
-      case _ => nodeLanes(i)
+      case _ => nodeLanes(in0)
     }
     nodeShapes += outShape
     nodeTypes += outType
@@ -464,8 +472,10 @@ case class Sequential(
 
   for (i <- layers.indices) {
     val layer = layers(i)
-    val lType = layer.outType(nodeTypes(i))
-    val wType = layer.weightType(nodeTypes(i))
+    val inNodes = effInputs(i)
+    val in0 = inNodes.head
+    val lType = layer.outType(nodeTypes(in0))
+    val wType = layer.weightType(nodeTypes(in0))
 
     val wShape = layer.getWeightShape()
     val bShape = layer.getBiasShape()
@@ -745,7 +755,7 @@ case class Sequential(
       layerBias.stream << bStreamer.io.streamOut
     }
 
-    val inTensor = inputFor(i, i)
+    val inTensor: Tensor[Data] = if (inNodes.length == 1) inputFor(in0, i) else null
 
     val nextTensor: Tensor[Data] = layer match {
       case c: Conv1D =>
@@ -756,14 +766,14 @@ case class Sequential(
           require(temporal >= 1,
             s"Sequential: Conv1D layer $i spills (spillKSlice=${c.spillKSlice}) but temporal=$temporal — " +
               "the spill drain reuses the windowed row drain, require temporal >= 1")
-          val aElems = nodeShapes(i).product
-          val aBytes = MemLayout.regionBytes(aElems, nodeTypes(i).getBitsWidth)
-          require((i == 0 && consumers(0).size == 1) || aBytes <= spillReplayBudgetBytes,
-            s"Sequential: Conv1D layer $i spills but its A operand (node $i, ${aBytes}B) is neither " +
+          val aElems = nodeShapes(in0).product
+          val aBytes = MemLayout.regionBytes(aElems, nodeTypes(in0).getBitsWidth)
+          require((in0 == 0 && consumers(0).size == 1) || aBytes <= spillReplayBudgetBytes,
+            s"Sequential: Conv1D layer $i spills but its A operand (node $in0, ${aBytes}B) is neither " +
               "exclusively DDR-backed (sole consumer of node 0, re-fired per pass) nor within " +
               "spillReplayBudgetBytes=$spillReplayBudgetBytes (StreamTap replay) — " +
               "spill A to DDR first (v2)")
-          val mRows1D = nodeShapes(i)(0) - c.kernelSize + 1
+          val mRows1D = nodeShapes(in0)(0) - c.kernelSize + 1
           val spillElems = mRows1D * c.outChannels
           spillBytesAcc += alignToBeat(MemLayout.regionBytes(spillElems, lType.getBitsWidth))
         }
@@ -777,20 +787,20 @@ case class Sequential(
           // DDR (seq2col reproduces cols verbatim per pass, self-restarting);
           // shared/deep nodes replay through an on-chip StreamTap.
           val inFed: Tensor[Data] = if (!spillImgRefire) {
-            val tap = StreamTap(nodeTypes(i), nodeShapes(i), nodeLanes(i))
+            val tap = StreamTap(nodeTypes(in0), nodeShapes(in0), nodeLanes(in0))
             tap.io.arm := io.start.valid && !prevStartValid
             tap.io.replay := spillCtrl.get.io.restartA
             tap.io.streamIn.stream << inTensor.stream
-            val fed = Tensor(nodeTypes(i), nodeShapes(i), nodeLanes(i))
+            val fed = Tensor(nodeTypes(in0), nodeShapes(in0), nodeLanes(in0))
             fed.stream << tap.io.streamOut.stream
             fed
           } else inTensor
-          val lIn = nodeShapes(i)(0)
-          val chIn = if (nodeShapes(i).length >= 2) nodeShapes(i)(1) else 1
+          val lIn = nodeShapes(in0)(0)
+          val chIn = if (nodeShapes(in0).length >= 2) nodeShapes(in0)(1) else 1
           val mRows = lIn - c.kernelSize + 1
           // Seed-region pad (MatmulOp spillPadElems, same contract as the
           // Conv2D block): the engine drop-drains it per non-first pass.
-          val conv1AccBits = c.outType(nodeTypes(i)).getBitsWidth
+          val conv1AccBits = c.outType(nodeTypes(in0)).getBitsWidth
           require(conv1AccBits == lType.getBitsWidth,
             s"Sequential: spilling Conv1D layer $i accumulator (${conv1AccBits}b) != compute dtype (${lType.getBitsWidth}b) — seed pad math needs equal widths")
           val conv1PadElems = spillSpec.get._2 * (axiConfig.dataWidth / lType.getBitsWidth) - mRows * c.outChannels
@@ -864,14 +874,14 @@ case class Sequential(
           require(temporal >= 1,
             s"Sequential: Conv2D layer $i spills (spillKSlice=${c.spillKSlice}) but temporal=$temporal — " +
               "the spill drain reuses the windowed row drain, require temporal >= 1")
-          val aElems = nodeShapes(i).product
-          val aBytes = MemLayout.regionBytes(aElems, nodeTypes(i).getBitsWidth)
-          require((i == 0 && consumers(0).size == 1) || aBytes <= spillReplayBudgetBytes,
-            s"Sequential: Conv2D layer $i spills but its A operand (node $i, ${aBytes}B) is neither " +
+          val aElems = nodeShapes(in0).product
+          val aBytes = MemLayout.regionBytes(aElems, nodeTypes(in0).getBitsWidth)
+          require((in0 == 0 && consumers(0).size == 1) || aBytes <= spillReplayBudgetBytes,
+            s"Sequential: Conv2D layer $i spills but its A operand (node $in0, ${aBytes}B) is neither " +
               "exclusively DDR-backed (sole consumer of node 0, re-fired per pass) nor within " +
               "spillReplayBudgetBytes=$spillReplayBudgetBytes (StreamTap replay) — " +
               "spill A to DDR first (v2)")
-          val mRows = (nodeShapes(i)(0) - c.kernelSize + 1) * (nodeShapes(i)(1) - c.kernelSize + 1)
+          val mRows = (nodeShapes(in0)(0) - c.kernelSize + 1) * (nodeShapes(in0)(1) - c.kernelSize + 1)
           val spillElems = mRows * c.outChannels
           spillBytesAcc += alignToBeat(MemLayout.regionBytes(spillElems, lType.getBitsWidth))
         }
@@ -885,24 +895,24 @@ case class Sequential(
           // (im2col reproduces cols verbatim per pass, self-restarting);
           // shared/deep nodes replay through an on-chip StreamTap.
           val inFed: Tensor[Data] = if (!spillImgRefire) {
-            val tap = StreamTap(nodeTypes(i), nodeShapes(i), nodeLanes(i))
+            val tap = StreamTap(nodeTypes(in0), nodeShapes(in0), nodeLanes(in0))
             tap.io.arm := io.start.valid && !prevStartValid
             tap.io.replay := spillCtrl.get.io.restartA
             tap.io.streamIn.stream << inTensor.stream
-            val fed = Tensor(nodeTypes(i), nodeShapes(i), nodeLanes(i))
+            val fed = Tensor(nodeTypes(in0), nodeShapes(in0), nodeLanes(in0))
             fed.stream << tap.io.streamOut.stream
             fed
           } else inTensor
-          val hIn = nodeShapes(i)(0)
-          val wIn = nodeShapes(i)(1)
-          val chIn = if (nodeShapes(i).length >= 3) nodeShapes(i)(2) else 1
+          val hIn = nodeShapes(in0)(0)
+          val wIn = nodeShapes(in0)(1)
+          val chIn = if (nodeShapes(in0).length >= 3) nodeShapes(in0)(2) else 1
           val mRows = (hIn - c.kernelSize + 1) * (wIn - c.kernelSize + 1)
           // Seed-region pad (MatmulOp spillPadElems): trailing elements
           // closing the region's last AXI beat. The controller fetches the
           // seed in single-beat chunks (no per-command trim — the trim
           // counter restarts at every cmd.fire), so the engine drop-drains
           // this pad per non-first pass. spillSpec beats already cover it.
-          val convAccBits = c.outType(nodeTypes(i)).getBitsWidth
+          val convAccBits = c.outType(nodeTypes(in0)).getBitsWidth
           require(convAccBits == lType.getBitsWidth,
             s"Sequential: spilling Conv2D layer $i accumulator (${convAccBits}b) != compute dtype (${lType.getBitsWidth}b) — seed pad math needs equal widths")
           val convPadElems = spillSpec.get._2 * (axiConfig.dataWidth / lType.getBitsWidth) - mRows * c.outChannels
@@ -962,9 +972,9 @@ case class Sequential(
         leaky_relu(inTensor, lr.shift)
 
       case sm: Softmax =>
-        val seqLen = nodeShapes(i)(0)
-        val channels = if (nodeShapes(i).length > 1) nodeShapes(i)(1) else 1
-        val comp = spinalML.activations.Softmax1D(nodeTypes(i), channels, seqLen)
+        val seqLen = nodeShapes(in0)(0)
+        val channels = if (nodeShapes(in0).length > 1) nodeShapes(in0)(1) else 1
+        val comp = spinalML.activations.Softmax1D(nodeTypes(in0), channels, seqLen)
         comp.io.x <> (if (inTensor.lanes != channels) repack(inTensor, channels) else inTensor)
         val smOut = comp.io.y
         if (smOut.lanes != sm.lanes) repack(smOut, sm.lanes) else smOut
@@ -978,10 +988,10 @@ case class Sequential(
         if (bnOut.lanes != targetLanes) repack(bnOut, targetLanes) else bnOut
 
       case ln: LayerNorm1D =>
-        val seqLen = nodeShapes(i)(0)
+        val seqLen = nodeShapes(in0)(0)
         val targetLanes = if (ln.lanes > 0) ln.lanes else ln.features
         val inRepacked = if (inTensor.lanes != ln.features) repack(inTensor, ln.features) else inTensor
-        val comp = spinalML.layers.LayerNorm1D(nodeTypes(i), ln.features, seqLen)
+        val comp = spinalML.layers.LayerNorm1D(nodeTypes(in0), ln.features, seqLen)
         comp.io.x <> inRepacked
         comp.io.gamma <> layerWeights
         comp.io.beta <> layerBias
@@ -990,14 +1000,14 @@ case class Sequential(
         if (lnOut.lanes != targetLanes) repack(lnOut, targetLanes) else lnOut
 
       case mp: MaxPool1D =>
-        val c = if (nodeShapes(i).length > 1) nodeShapes(i)(1) else 1
+        val c = if (nodeShapes(in0).length > 1) nodeShapes(in0)(1) else 1
         val targetLanes = if (mp.lanes > 0) mp.lanes else c
         val repacked = if (inTensor.lanes != c) repack(inTensor, c) else inTensor
         val pooled = maxpool1d(repacked, mp.poolSize, mp.stride)
         if (pooled.lanes != targetLanes) repack(pooled, targetLanes) else pooled
 
       case ap: AvgPool1D =>
-        val c = if (nodeShapes(i).length > 1) nodeShapes(i)(1) else 1
+        val c = if (nodeShapes(in0).length > 1) nodeShapes(in0)(1) else 1
         val targetLanes = if (ap.lanes > 0) ap.lanes else c
         val repacked = if (inTensor.lanes != c) repack(inTensor, c) else inTensor
         val pooled = avgpool1d(repacked, ap.poolSize, ap.stride,
@@ -1036,11 +1046,11 @@ case class Sequential(
         // each restartA pulse — the replay flows through the SAME reshape +
         // repack below, bit-exact by construction).
         val inFed: Tensor[Data] = if (l.spilling && !spillImgRefire) {
-          val tap = StreamTap(nodeTypes(i), nodeShapes(i), nodeLanes(i))
+          val tap = StreamTap(nodeTypes(in0), nodeShapes(in0), nodeLanes(in0))
           tap.io.arm := io.start.valid && !prevStartValid
           tap.io.replay := spillCtrl.get.io.restartA
           tap.io.streamIn.stream << inTensor.stream
-          val fed = Tensor(nodeTypes(i), nodeShapes(i), nodeLanes(i))
+          val fed = Tensor(nodeTypes(in0), nodeShapes(in0), nodeLanes(in0))
           fed.stream << tap.io.streamOut.stream
           fed
         } else inTensor
@@ -1111,11 +1121,11 @@ case class Sequential(
           // Seed-region pad (MatmulOp spillPadElems): trailing elements
           // closing the region's last AXI beat; the engine drop-drains them
           // per non-first pass. spillSpec beats already cover them.
-          val linAccBits = l.outType(nodeTypes(i)).getBitsWidth
+          val linAccBits = l.outType(nodeTypes(in0)).getBitsWidth
           require(linAccBits == lType.getBitsWidth,
             s"Sequential: spilling Linear layer $i accumulator (${linAccBits}b) != compute dtype (${lType.getBitsWidth}b) — seed pad math needs equal widths")
           val linPadElems = spillSpec.get._2 * (axiConfig.dataWidth / lType.getBitsWidth) -
-            nodeShapes(i).dropRight(1).product * l.outFeatures
+            nodeShapes(in0).dropRight(1).product * l.outFeatures
           require(linPadElems >= 0,
             s"Sequential: spilling Linear layer $i pad $linPadElems < 0 (region beats ${spillSpec.get._2} do not cover the partials)")
           val linComp = spinalML.layers.LinearLayer(repackedTensor.dataType, layerWeights.dataType, lType,
@@ -1128,7 +1138,7 @@ case class Sequential(
           val ctrl = spillCtrl.get // Some <=> spilling (v1 single layer)
           // M*N full-width partial geometries (accType = lType, as noted in
           // the sizing block below; beats match the controller's command).
-          val mRows = nodeShapes(i).dropRight(1).product
+          val mRows = nodeShapes(in0).dropRight(1).product
           val spillWriter = DMAWriter(lType, Seq(mRows, l.outFeatures), 1, spillWriteLeafCfg)
           // The seed reader fetches single-beat chunks (controller
           // beat loop), so trimToElements is OFF — the trim counter restarts
@@ -1208,18 +1218,18 @@ case class Sequential(
           require(temporal >= 1,
             s"Sequential: Linear layer $i spills (spillKSlice=${l.spillKSlice}) but temporal=$temporal — " +
               "the spill drain reuses the windowed row drain, require temporal >= 1")
-          val aElems = nodeShapes(i).product
-          val aBytes = MemLayout.regionBytes(aElems, nodeTypes(i).getBitsWidth)
+          val aElems = nodeShapes(in0).product
+          val aBytes = MemLayout.regionBytes(aElems, nodeTypes(in0).getBitsWidth)
           // Exclusive node 0 re-fires DDR (no budget needed); shared
           // node 0 and deep nodes replay from an on-chip StreamTap within
           // budget (A-spill to DDR is the v2 follow-up).
-          require((i == 0 && consumers(0).size == 1) || aBytes <= spillReplayBudgetBytes,
-            s"Sequential: Linear layer $i spills but its A operand (node $i, ${aBytes}B) is neither " +
+          require((in0 == 0 && consumers(0).size == 1) || aBytes <= spillReplayBudgetBytes,
+            s"Sequential: Linear layer $i spills but its A operand (node $in0, ${aBytes}B) is neither " +
               "exclusively DDR-backed (sole consumer of node 0, re-fired per pass) nor within " +
               "spillReplayBudgetBytes=$spillReplayBudgetBytes (StreamTap replay) — " +
               "spill A to DDR first (v2)")
           // M*N full-width partials (accType = lType at both call sites above).
-          val mRows = nodeShapes(i).dropRight(1).product
+          val mRows = nodeShapes(in0).dropRight(1).product
           val spillElems = mRows * l.outFeatures
           spillBytesAcc += alignToBeat(MemLayout.regionBytes(spillElems, lType.getBitsWidth))
         }
@@ -1231,15 +1241,15 @@ case class Sequential(
       case rp: Repack =>
         repack(inTensor, rp.newLanes)
 
-      case ad: Add =>
-        val ta = inputFor(ad.a, i)
-        val tbRaw = inputFor(ad.b, i)
+      case _: Add =>
+        val ta = inputFor(inNodes(0), i)
+        val tbRaw = inputFor(inNodes(1), i)
         val tb = if (tbRaw.lanes != ta.lanes) repack(tbRaw, ta.lanes) else tbRaw
         spinalML.ops.add(ta, tb)
 
       case cc: Concat =>
-        val ta0 = inputFor(cc.a, i)
-        val tb0 = inputFor(cc.b, i)
+        val ta0 = inputFor(inNodes(0), i)
+        val tb0 = inputFor(inNodes(1), i)
         // ConcatenateAxis0Op counts streamed beats (one axis-0 cell
         // = tailProduct/lanes beats). Repack both inputs to one full row per
         // beat so the beat count is exactly L_A + L_B (bit-exact against the
@@ -1251,10 +1261,10 @@ case class Sequential(
         if (catOut.lanes != cc.lanes) repack(catOut, cc.lanes) else catOut
 
       case a: ClassicalAttention =>
-        val seqLen = nodeShapes(i)(0)
+        val seqLen = nodeShapes(in0)(0)
         // wType carries the (possibly quantized) weight dtype declared via
         // customWeightType; scales drive the in-layer dequantization.
-        val comp = ClassicalAttentionHW(nodeTypes(i), wType, lType, seqLen, a.embedDim, a.numHeads, inTensor.lanes, layerWeights.lanes, weightScales = a.weightScales)
+        val comp = ClassicalAttentionHW(nodeTypes(in0), wType, lType, seqLen, a.embedDim, a.numHeads, inTensor.lanes, layerWeights.lanes, weightScales = a.weightScales)
         comp.io.x <> inTensor
 
         val wForks = StreamFork(layerWeights.stream, 4)

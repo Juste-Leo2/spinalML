@@ -19,17 +19,22 @@ case class UniversalResidualDemo(
   override val axiConfig: Axi4Config = Axi4Config(addressWidth = 32, dataWidth = 64, idWidth = 4)
 ) extends Accelerator(
   dataType = I8(),
-  inputShape = Seq(6, 6, 1),
-  modelSpec = Seq(
-    Conv2D(inChannels = 1, outChannels = 2, kernelSize = 3, customType = Some(I16())), // 0: 6x6x1 -> 4x4x2 (I16)
-    ReLU(),                                                                           // 1
-    Flatten(),                                                                        // 2: 1x32
-    Linear(inFeatures = 32, outFeatures = 8, customType = Some(I16())),               // 3: 1x8
-    ReLU(),                                                                           // 4
-    Linear(inFeatures = 8, outFeatures = 32, customType = Some(I16())),               // 5: 1x32
-    Add(a = 3, b = 6),                                                                // 6: skip y = x + MLP(x) (I16)
-    Requantize(shift = 1, targetType = I8())                                          // 7: out I8
-  ),
+  inputShape = UniversalResidualDemo.graph.inputShape,
+  modelGraph = Some(UniversalResidualDemo.graph),
   axiConfig = axiConfig
 )
+
+object UniversalResidualDemo {
+  val graph: DagGraph = DagGraph(Seq(6, 6, 1)) { x =>
+    val flat = x
+      .conv2d(outChannels = 2, kernelSize = 3, customType = Some(I16()))
+      .relu()
+      .flatten()
+    val mlp = flat
+      .linear(outFeatures = 8, customType = Some(I16()))
+      .relu()
+      .linear(outFeatures = 32, customType = Some(I16()))
+    (flat + mlp).requantize(shift = 1, targetType = I8())
+  }
+}
 

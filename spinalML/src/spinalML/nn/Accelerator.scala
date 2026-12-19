@@ -18,7 +18,7 @@ import spinalML.engine.{EngineConfig, EngineMode, FoldedAcceleratorBackend, Fold
 class Accelerator[T <: Data](
   val dataType: HardType[T],
   val inputShape: Seq[Int],
-  val modelSpec: Seq[spinalML.nn.LayerSpec],
+  val modelSpec: Seq[spinalML.nn.LayerSpec] = Nil,
   val axiConfig: Axi4Config,
   val weightResidencyCSR: Boolean = true,
   val tileHeight: Int = -1,
@@ -27,8 +27,13 @@ class Accelerator[T <: Data](
   val target: Target = Target.Simulation,
   val memory: MemorySpec = MemorySpec.default,
   val engineConfig: EngineConfig = EngineConfig.dataflow,
-  val foldedParams: Map[Int, FoldedLayerParams] = Map.empty
+  val foldedParams: Map[Int, FoldedLayerParams] = Map.empty,
+  val modelGraph: Option[DagGraph] = None
 ) extends Component {
+
+  val graph: DagGraph = modelGraph.getOrElse(DagGraph.fromSequential(inputShape, modelSpec))
+  private val effLayers: Seq[LayerSpec]   = graph.layers
+  private val effInputs: Seq[Seq[Int]]    = graph.layerInputs
 
   val axiLiteConfig  = AxiLite4Config(addressWidth = 8, dataWidth = 32)
   val globalDataType = dataType.asInstanceOf[HardType[Data]]
@@ -39,13 +44,14 @@ class Accelerator[T <: Data](
     DataflowAcceleratorBackend(
       globalDataType = globalDataType,
       inputShape = inputShape,
-      modelSpec = modelSpec,
+      modelSpec = effLayers,
       axiConfig = axiConfig,
       weightResidencyCSR = weightResidencyCSR,
       tileHeight = tileHeight,
       temporal = temporal,
       inLanes = inLanes,
-      target = target
+      target = target,
+      layerInputs = effInputs
     )
   } else null
 
@@ -53,10 +59,11 @@ class Accelerator[T <: Data](
     FoldedAcceleratorBackend(
       dataType = globalDataType,
       inputShape = inputShape,
-      modelSpec = modelSpec,
+      modelSpec = effLayers,
       paramsByLayer = foldedParams,
       engineConfig = engineConfig,
-      axiConfig = axiConfig
+      axiConfig = axiConfig,
+      layerInputs = effInputs
     )
   } else null
 

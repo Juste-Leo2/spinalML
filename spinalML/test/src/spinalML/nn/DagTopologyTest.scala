@@ -36,16 +36,34 @@ class DagTopologyTest extends AnyFunSuite {
   }
 
   test("Concat DAG compilation") {
+    val g = DagGraph(Seq(2, 4)) { x =>
+      val h = x.linear(outFeatures = 4).relu().linear(outFeatures = 4)
+      x.concat(h)
+    }
     SpinalConfig().generateVerilog(
       Sequential(
         globalDataType = BF16(),
-        inputShape = Seq(2, 4),
-        layers = Seq(
-          Linear(inFeatures = 4, outFeatures = 4),
-          ReLU(),
-          Linear(inFeatures = 4, outFeatures = 4),
-          Concat(a = 0, b = 3)
-        ),
+        inputShape = g.inputShape,
+        layers = g.layers,
+        layerInputs = g.layerInputs,
+        axiConfig = axiConfig
+      )
+    )
+  }
+
+  test("Diverging multi-branch DAG compilation on Sequential (Dataflow)") {
+    val g = DagGraph(Seq(2, 4)) { x =>
+      val h  = x.linear(outFeatures = 4)
+      val b1 = h.linear(outFeatures = 4).relu()
+      val b2 = h.linear(outFeatures = 4)
+      b1 + b2
+    }
+    SpinalConfig().generateVerilog(
+      Sequential(
+        globalDataType = BF16(),
+        inputShape = g.inputShape,
+        layers = g.layers,
+        layerInputs = g.layerInputs,
         axiConfig = axiConfig
       )
     )
@@ -53,28 +71,27 @@ class DagTopologyTest extends AnyFunSuite {
 
   test("DAG validation: forward reference rejected") {
     intercept[Exception] {
-      Sequential(
-        globalDataType = BF16(),
+      DagGraph(
         inputShape = Seq(2, 4),
-        layers = Seq(
-          Linear(inFeatures = 4, outFeatures = 4),
-          Add(a = 2, b = 1)
-        ),
-        axiConfig = axiConfig
+        nodes = Seq(
+          DagNode(id = 1, spec = Linear(inFeatures = 4, outFeatures = 4), inputs = Seq(0)),
+          DagNode(id = 2, spec = Add(), inputs = Seq(2, 1))
+        )
       )
     }
   }
 
   test("DAG validation: dtype mismatch rejected") {
     intercept[Exception] {
+      val g = DagGraph(Seq(2, 4)) { x =>
+        val h = x.cast(targetType = I8()).linear(outFeatures = 4)
+        x + h
+      }
       Sequential(
         globalDataType = BF16(),
-        inputShape = Seq(2, 4),
-        layers = Seq(
-          Cast(targetType = I8()),
-          Linear(inFeatures = 4, outFeatures = 4),
-          Add(a = 0, b = 2)
-        ),
+        inputShape = g.inputShape,
+        layers = g.layers,
+        layerInputs = g.layerInputs,
         axiConfig = axiConfig
       )
     }
@@ -82,15 +99,16 @@ class DagTopologyTest extends AnyFunSuite {
 
   test("DAG validation: shape mismatch on Add rejected") {
     intercept[Exception] {
-      Sequential(
-        globalDataType = BF16(),
-        inputShape = Seq(2, 4),
-        layers = Seq(
-          Linear(inFeatures = 4, outFeatures = 5),
-          Add(a = 0, b = 1)
-        ),
-        axiConfig = axiConfig
-      )
+      DagGraph(Seq(2, 4)) { x =>
+        val h = x.linear(outFeatures = 5)
+        x + h
+      }
+    }
+  }
+
+  test("DAG validation: Add/Concat rejected inside flat Seq[LayerSpec]") {
+    intercept[IllegalArgumentException] {
+      DagGraph.fromSequential(Seq(2, 4), Seq(Linear(4, 4), Add()))
     }
   }
 

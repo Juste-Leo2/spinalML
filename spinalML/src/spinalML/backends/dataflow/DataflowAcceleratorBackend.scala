@@ -22,13 +22,14 @@ case class DataflowAcceleratorBackend(
   tileHeight: Int,
   temporal: Int,
   inLanes: Int,
-  target: Target
+  target: Target,
+  layerInputs: Seq[Seq[Int]] = Nil
 ) extends Component with AcceleratorBackend {
 
   val model: Sequential = Sequential(
     globalDataType, inputShape, modelSpec, axiConfig,
     weightResidency = weightResidencyCSR, tileHeight = tileHeight, temporal = temporal, inLanes = inLanes,
-    target = target
+    target = target, layerInputs = layerInputs
   )
 
   private val spillActive = modelSpec.exists { case s: SpillableGEMM if s.spilling => true; case _ => false }

@@ -375,7 +375,10 @@ import spinalML.nn.{{Accelerator, Linear, MemorySpec}}
     var dutWeightBase: Long = 0x20000L
     var dutSpill: Boolean = false
 
-{compile_open}      val layers = dut.modelSpec
+{compile_open}      val (layers, layerInputs) = dut match {{
+        case a: Accelerator[_] => (a.graph.layers, a.graph.layerInputs)
+        case _ => (dut.modelSpec, Nil)
+      }}
       val inputShape = dut.inputShape
       val pipelineDtype = dut.globalDataType
       val memSpec: MemorySpec = dut match {{
@@ -387,7 +390,7 @@ import spinalML.nn.{{Accelerator, Linear, MemorySpec}}
       dutSpill = layers.exists {{ case l: Linear if l.spilling => true; case _ => false }}
       
       // 1. Build deterministic test weights packed to AXI beats
-      val packed = WeightMemoryLayout.buildDeterministicWeights(layers, pipelineDtype, axiConfig)
+      val packed = WeightMemoryLayout.buildDeterministicWeights(layers, pipelineDtype, axiConfig, layerInputs = layerInputs)
       packedWords = packed.words
       
       // 2. Build deterministic input tensor
@@ -426,7 +429,7 @@ import spinalML.nn.{{Accelerator, Linear, MemorySpec}}
       }}
       
       // 3. Compute software oracle with intermediate activation previews
-      val replicaResult = ModelReplica.forwardWithTrace(layers, inputShape, inputTensor, packed)
+      val replicaResult = ModelReplica.forwardWithTrace(layers, inputShape, inputTensor, packed, layerInputs)
       replicaLogits = replicaResult.logits
 {compile_close}
     

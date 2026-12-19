@@ -156,7 +156,7 @@ class LayerSpecTest extends AnyFunSuite {
       ReLU(), LeakyReLU(), Softmax(), Sigmoid(), Tanh(),
       MaxPool1D(2, 2), AvgPool1D(2, 2), MaxPool2D(2, 2), AvgPool2D(2, 2),
       Flatten(), Cast(BF16()), Requantize(1, BF16()), Repack(2),
-      Add(0, 1), Concat(0, 1)
+      Add(), Concat()
     )
     for (spec <- weightless) {
       assert(spec.getWeightShape() == Seq(0), s"$spec weight shape")
