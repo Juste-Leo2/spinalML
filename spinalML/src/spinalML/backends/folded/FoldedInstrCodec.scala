@@ -57,6 +57,8 @@ object FoldedInstrCodec {
       "kW"           -> addrCfg.kWW,
       "strideH"      -> addrCfg.strideHW,
       "strideW"      -> addrCfg.strideWW,
+      "padTop"       -> addrCfg.padTW,
+      "padLeft"      -> addrCfg.padLW,
 
       "dstBaseWord"  -> sramAddrW,
       "dstRowStride" -> sramAddrW,
@@ -117,6 +119,8 @@ object FoldedInstrCodec {
       "kW"           -> 1,
       "strideH"      -> 1,
       "strideW"      -> 1,
+      "padTop"       -> 0,
+      "padLeft"      -> 0,
       "dstBaseWord"  -> 0,
       "dstRowStride" -> 1,
       "biasEn"       -> 0,
@@ -160,6 +164,8 @@ object FoldedInstrCodec {
         defaults("kW")           = g.kW
         defaults("strideH")      = g.strideH
         defaults("strideW")      = g.strideW
+        defaults("padTop")       = g.padTop
+        defaults("padLeft")      = g.padLeft
         defaults("dstBaseWord")  = g.dstBaseWord
         defaults("dstRowStride") = g.dstRowStrideWords
         defaults("biasEn")       = b(g.biasEn)

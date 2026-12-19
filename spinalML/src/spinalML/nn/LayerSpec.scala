@@ -62,8 +62,16 @@ case class Conv2D(
   // (same gabarit as Linear).
   // -1 (default) = no spill, legacy one-shot convolution.
   spillKSlice: Int = -1,
-  hasBias: Boolean = true
+  hasBias: Boolean = true,
+  // Explicit 2D zero-padding matching ONNX [top, left, bottom, right].
+  // Default all-zero preserves legacy valid-padded convolutions.
+  padTop: Int = 0,
+  padLeft: Int = 0,
+  padBottom: Int = 0,
+  padRight: Int = 0
 ) extends SpillableGEMM {
+  require(padTop >= 0 && padLeft >= 0 && padBottom >= 0 && padRight >= 0,
+    s"Conv2D padding must be non-negative (got top=$padTop, left=$padLeft, bottom=$padBottom, right=$padRight)")
   require(weightLanes == -1 || (weightLanes > 0 && (kernelSize * kernelSize * inChannels) % weightLanes == 0),
     s"Conv2D weightLanes=$weightLanes must be -1 or a positive divisor of K*K*inChannels=${kernelSize * kernelSize * inChannels}")
   require(spillKSlice == -1 || (spillKSlice > 0 && (kernelSize * kernelSize * inChannels) % spillKSlice == 0),
@@ -83,8 +91,8 @@ case class Conv2D(
     require(inShape.length >= 2, "Conv2D requires at least 2D input shape (H, W)")
     val h = inShape(0)
     val w = inShape(1)
-    val hOut = h - kernelSize + 1
-    val wOut = w - kernelSize + 1
+    val hOut = h + padTop + padBottom - kernelSize + 1
+    val wOut = w + padLeft + padRight - kernelSize + 1
     Seq(hOut, wOut, outChannels)
   }
   

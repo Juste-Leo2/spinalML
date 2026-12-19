@@ -852,6 +852,8 @@ case class Sequential(
         conv1Out
 
       case c: Conv2D =>
+        require(c.padTop == 0 && c.padLeft == 0 && c.padBottom == 0 && c.padRight == 0,
+          s"Conv2D padding (top=${c.padTop}, left=${c.padLeft}, bottom=${c.padBottom}, right=${c.padRight}) is only supported on EngineMode.GemmFolded (not Dataflow)")
         // Integer-domain convolutions: narrow SInt weights (e.g. true I4
         // nibbles fetched from DDR) are sign-extended to the activation width
         // so the single-width int matmul can consume them.

@@ -119,18 +119,27 @@ final class NodeRef private[nn] (
     weightLanes: Int = -1,
     lanes: Int = 1,
     spillKSlice: Int = -1,
-    hasBias: Boolean = true
-  ): NodeRef = apply(Conv2D(
-    inChannels = shape.last,
-    outChannels = outChannels,
-    kernelSize = kernelSize,
-    customType = customType,
-    customWeightType = customWeightType,
-    weightLanes = weightLanes,
-    lanes = lanes,
-    spillKSlice = spillKSlice,
-    hasBias = hasBias
-  ))
+    hasBias: Boolean = true,
+    padding: Int = 0,
+    pads: Option[(Int, Int, Int, Int)] = None // (top, left, bottom, right)
+  ): NodeRef = {
+    val (pTop, pLeft, pBottom, pRight) = pads.getOrElse((padding, padding, padding, padding))
+    apply(Conv2D(
+      inChannels = shape.last,
+      outChannels = outChannels,
+      kernelSize = kernelSize,
+      customType = customType,
+      customWeightType = customWeightType,
+      weightLanes = weightLanes,
+      lanes = lanes,
+      spillKSlice = spillKSlice,
+      hasBias = hasBias,
+      padTop = pTop,
+      padLeft = pLeft,
+      padBottom = pBottom,
+      padRight = pRight
+    ))
+  }
 
   def conv1d(
     outChannels: Int,

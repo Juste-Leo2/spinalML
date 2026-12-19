@@ -19,7 +19,7 @@ class AddrGen2DFormal extends Component {
   val addrCfg = AddrGen2DConfig(
     maxHIn = 4, maxWIn = 4, maxHOut = 4, maxWOut = 4,
     maxCChunks = 2, maxKernelH = 3, maxKernelW = 3,
-    maxStrideH = 2, maxStrideW = 2, maxPadTop = 1, maxPadLeft = 1,
+    maxStrideH = 2, maxStrideW = 2, maxPadTop = 2, maxPadLeft = 2,
     maxMemDepth = 48
   )
   val dut = FormalDut(AddrGen2D(I8(), gemmCfg, addrCfg))
@@ -49,7 +49,7 @@ class AddrGen2DFormal extends Component {
     assume(dut.io.cmd.kW >= 1 && dut.io.cmd.kW <= 3)
     assume(dut.io.cmd.strideH >= 1 && dut.io.cmd.strideH <= 2)
     assume(dut.io.cmd.strideW >= 1 && dut.io.cmd.strideW <= 2)
-    assume(dut.io.cmd.padTop <= 1 && dut.io.cmd.padLeft <= 1)
+    assume(dut.io.cmd.padTop <= 2 && dut.io.cmd.padLeft <= 2)
     assume(dut.io.cmd.yOutStart === 0 && dut.io.cmd.xOutStart < dut.io.cmd.wOut)
     assume(dut.io.cmd.cStart < dut.io.cmd.cChunks)
     assume(dut.io.cmd.kxStart < dut.io.cmd.kW)
