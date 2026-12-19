@@ -19,6 +19,8 @@ from spinalml_cli.onnx_bridge import (  # noqa: E402
     compute_catalog_coverage,
     format_report_text,
     generate_model_scala,
+    quantize_layers_i8,
+    write_folded_params_raw,
 )
 from spinalml_cli.onnx_bridge.parser import (  # noqa: E402
     extract_onnx_weights,
@@ -223,3 +225,45 @@ def test_cnn_pool_flatten_linear_weight_layout_matches_ort(tmp_path: Path):
     flat_hwc = p_out.reshape(1, -1)
     spinal_out = flat_hwc @ cg.layer_weights[4]["w"].T + cg.layer_weights[4]["b"]
     assert np.max(np.abs(ort_out - spinal_out)) < 1e-5
+
+
+def test_ptq_i8_and_flat_params_raw_roundtrip(tmp_path: Path):
+    import json
+
+    rng = np.random.default_rng(42)
+    layer_weights = {
+        0: {"w": rng.normal(scale=0.5, size=(3, 3, 3, 2)).astype(np.float32), "b": rng.normal(size=(3,)).astype(np.float32)},
+        4: {"w": rng.normal(scale=0.3, size=(5, 12)).astype(np.float32), "b": rng.normal(size=(5,)).astype(np.float32)},
+    }
+    q = quantize_layers_i8(layer_weights, input_scale=1.0 / 32.0)
+    assert set(q.keys()) == {0, 4}
+    for entry in q.values():
+        assert 0 <= entry.shift <= 63
+        assert np.all(entry.scale_muls_int32 >= 0)
+        assert np.all(entry.scale_muls_int32 < (1 << 17))
+        assert np.all(entry.weights_int8 >= -127)
+        assert np.all(entry.weights_int8 <= 127)
+
+    p_json, p_raw = write_folded_params_raw(
+        out_dir=tmp_path,
+        stem="smoke",
+        input_shape=[6, 6, 2],
+        output_shape=[5],
+        quantized=q,
+        input_scale=1.0 / 32.0,
+        output_scale=q[4].out_scale,
+    )
+    meta = json.loads(p_json.read_text(encoding="utf-8"))
+    raw = p_raw.read_bytes()
+    assert meta["format"] == "spinalml-params/v1"
+    assert len(meta["layers"]) == 2
+    for lm in meta["layers"]:
+        assert lm["w_off"] % 4 == 0 and lm["b_off"] % 4 == 0 and lm["m_off"] % 4 == 0
+        w_rt = np.frombuffer(raw, dtype="<i1", count=lm["w_len"], offset=lm["w_off"])
+        b_rt = np.frombuffer(raw, dtype="<i4", count=lm["b_len"], offset=lm["b_off"])
+        m_rt = np.frombuffer(raw, dtype="<i4", count=lm["m_len"], offset=lm["m_off"])
+        orig = q[lm["layer_idx"]]
+        assert np.array_equal(w_rt, orig.weights_int8)
+        assert np.array_equal(b_rt, orig.biases_int32)
+        assert np.array_equal(m_rt, orig.scale_muls_int32)
+

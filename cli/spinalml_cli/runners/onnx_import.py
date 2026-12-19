@@ -6,14 +6,16 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Optional
 
 from rich.console import Console
 
-from ..config import CLI_DIR, get_active_framework_root
+from ..config import CLI_DIR, get_active_framework_root, get_bin_path
 from .cocotb import find_python_interpreter
+from .env import setup_tool_env
 
 
 console = Console(legacy_windows=False)
@@ -46,6 +48,91 @@ def _subprocess_env() -> dict:
     return env
 
 
+def _pack_bundle_via_scala(
+    out_dir: Path,
+    model_name: str,
+    package_name: str,
+    params_json: Path,
+    board: str,
+) -> int:
+    """Invoke Scala `FoldedParamsLoader` + `RuntimeArtifact.exportFoldedBundle` via `mill -j 1`."""
+    project_root = get_active_framework_root()
+    mill_bin = get_bin_path("mill")
+    if not mill_bin.exists():
+        console.print(f"[bold red]Error:[/] Mill executable not found at {mill_bin}. Run 'spinalml setup' first.")
+        return 1
+
+    model_scala = out_dir / "Model.scala"
+    if not model_scala.exists():
+        console.print(f"[bold red]Error:[/] Missing {model_scala} for --pack.")
+        return 1
+
+    auto_dir = project_root / "spinalML" / "src" / "spinalml_auto"
+    auto_dir.mkdir(parents=True, exist_ok=True)
+    tmp_model = auto_dir / "ImportedModel.scala"
+    tmp_runner = auto_dir / "BundleExportRunner.scala"
+
+    out_esc = str(out_dir.resolve()).replace("\\", "/")
+    params_esc = str(params_json.resolve()).replace("\\", "/")
+    runner_code = f"""package spinalml_auto
+
+import java.nio.file.Paths
+import {package_name}.Model
+import spinal.core._
+import spinalML.nn.FoldedParamsLoader
+
+object BundleExportRunner {{
+  def main(args: Array[String]): Unit = {{
+    var cfgPath: java.nio.file.Path = null
+    SpinalConfig().generateVerilog {{
+      val acc = new Model()
+      cfgPath = FoldedParamsLoader.exportBundleFromFile(
+        outDir = Paths.get("{out_esc}"),
+        modelName = "{model_name}",
+        acc = acc,
+        paramsJsonPath = Paths.get("{params_esc}"),
+        target = "{board}"
+      )
+      acc
+    }}
+    println(s"[ONNX-PACK] Wrote bundle: $cfgPath")
+  }}
+}}
+"""
+    try:
+        shutil.copy2(model_scala, tmp_model)
+        tmp_runner.write_text(runner_code, encoding="utf-8")
+        console.print("[bold cyan]Packing weights.bin + config.json via Scala FoldedWeightPacker...[/]")
+        cmd = [
+            str(mill_bin),
+            "-j", "1",
+            "--no-server",
+            "--disable-ticker",
+            "spinalML.runMain",
+            "spinalml_auto.BundleExportRunner",
+        ]
+        res = subprocess.run(cmd, cwd=str(project_root), env=setup_tool_env(), capture_output=True, text=True)
+        if res.returncode != 0:
+            tail = ((res.stdout or "") + "\n" + (res.stderr or "")).strip().splitlines()[-30:]
+            console.print("[bold red]Error:[/] Scala bundle export failed:")
+            for line in tail:
+                console.print(line)
+            return res.returncode
+        return 0
+    finally:
+        for f in (tmp_model, tmp_runner):
+            if f.exists():
+                try:
+                    f.unlink()
+                except OSError:
+                    pass
+        try:
+            if auto_dir.exists() and not any(auto_dir.iterdir()):
+                auto_dir.rmdir()
+        except OSError:
+            pass
+
+
 def run_onnx_import(
     model_path: Optional[Path] = None,
     check_only: bool = True,
@@ -53,11 +140,15 @@ def run_onnx_import(
     engine: str = "folded",
     dtype: str = "I8",
     package_name: str = "imported",
+    input_scale: float = 1.0 / 32.0,
+    dump_weights: bool = False,
+    pack: bool = False,
+    board: str = "tang-primer-20k-ddr3",
     as_json: bool = False,
     catalog: bool = False,
     no_shape_inference: bool = False,
 ) -> int:
-    """Validate an ONNX model, generate IR/Model.scala/weights, or dump the ONNX catalog."""
+    """Validate an ONNX model, generate IR/Model.scala/params (+ optional weights.bin), or dump the catalog."""
     py_bin = find_python_interpreter()
     if not py_bin:
         console.print("[bold red]Error:[/] Managed Python venv not found. Run 'spinalml setup' first.")
@@ -118,6 +209,8 @@ def run_onnx_import(
         "engine": engine,
         "dtype": dtype,
         "package_name": package_name,
+        "input_scale": float(input_scale),
+        "dump_weights": bool(dump_weights),
         "out_dir": str(resolved_out) if resolved_out else "",
         "codegen": (resolved_out is not None) and (not check_only),
         "shape_inference": not no_shape_inference,
@@ -130,6 +223,7 @@ import numpy as np
 from spinalml_cli.onnx_bridge.parser import parse_onnx_file, extract_onnx_weights
 from spinalml_cli.onnx_bridge.checker import check_graph, format_report_text
 from spinalml_cli.onnx_bridge.codegen import generate_model_scala
+from spinalml_cli.onnx_bridge.quantize import quantize_layers_i8, write_folded_params_raw
 
 req = json.loads(sys.argv[1])
 g = parse_onnx_file(Path(req["model"]), run_shape_inference=req["shape_inference"])
@@ -161,19 +255,29 @@ if req["out_dir"]:
         codegen_warnings = cg.warnings
 
         if cg.layer_weights:
-            npz_dict = {}
-            manifest = {}
-            for lidx, entry in cg.layer_weights.items():
-                manifest[str(lidx)] = {"layout": entry["layout"], "has_bias": "b" in entry}
-                npz_dict[f"layer_{lidx}_w"] = entry["w"]
-                if "b" in entry:
-                    npz_dict[f"layer_{lidx}_b"] = entry["b"]
-            w_path = out_d / f"{req['stem']}.weights.npz"
-            np.savez(w_path, **npz_dict)
-            m_path = out_d / f"{req['stem']}.weights.json"
-            m_path.write_text(json.dumps({"input_shape": cg.input_shape, "output_shape": cg.output_shape, "layers": manifest}, indent=2), encoding="utf-8")
-            artifacts["weights"] = str(w_path)
-            artifacts["manifest"] = str(m_path)
+            q_layers = quantize_layers_i8(cg.layer_weights, input_scale=req["input_scale"])
+            last_out_scale = q_layers[max(q_layers.keys())].out_scale
+            p_json, p_raw = write_folded_params_raw(
+                out_dir=out_d,
+                stem=req["stem"],
+                input_shape=cg.input_shape,
+                output_shape=cg.output_shape,
+                quantized=q_layers,
+                input_scale=req["input_scale"],
+                output_scale=last_out_scale,
+            )
+            artifacts["params"] = str(p_json)
+            artifacts["weights_raw"] = str(p_raw)
+
+            if req["dump_weights"]:
+                npz_dict = {}
+                for lidx, entry in cg.layer_weights.items():
+                    npz_dict[f"layer_{lidx}_w"] = entry["w"]
+                    if "b" in entry:
+                        npz_dict[f"layer_{lidx}_b"] = entry["b"]
+                w_path = out_d / f"{req['stem']}.weights.npz"
+                np.savez(w_path, **npz_dict)
+                artifacts["weights_npz"] = str(w_path)
 
 print(json.dumps({
     "ok": rep.ok,
@@ -195,12 +299,30 @@ print(json.dumps({
         return res.returncode
 
     payload = json.loads(res.stdout)
+    artifacts = payload.get("artifacts", {})
+
+    if payload["ok"] and pack and not check_only:
+        if resolved_out is None or "params" not in artifacts:
+            console.print("[bold red]Error:[/] --pack requires -o <out_dir> and at least one quantized Conv/Linear layer.")
+            return 1
+        rc_pack = _pack_bundle_via_scala(
+            out_dir=resolved_out,
+            model_name=resolved_model.stem,
+            package_name=package_name,
+            params_json=Path(artifacts["params"]),
+            board=board,
+        )
+        if rc_pack != 0:
+            return rc_pack
+        artifacts["config"] = str(resolved_out / "config.json")
+        artifacts["weights_bin"] = str(resolved_out / "weights.bin")
+
     if as_json:
         print(json.dumps(payload, indent=2))
     else:
         print(payload["text"])
         for w in payload.get("codegen_warnings", []):
             print(f"  [WARN] {w}")
-        for k, v in payload.get("artifacts", {}).items():
-            print(f"{k.upper():<10} : {v}")
+        for k, v in artifacts.items():
+            print(f"{k.upper():<12}: {v}")
     return 0 if payload["ok"] else 1

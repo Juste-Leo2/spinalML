@@ -657,17 +657,21 @@ def test_all_oracle(
 def import_onnx(
     model: Optional[Path] = typer.Argument(None, help="Path to input .onnx model file"),
     check: bool = typer.Option(False, "--check", help="Validate operator compatibility only (skip Model.scala/weight export)"),
-    out: Optional[Path] = typer.Option(None, "-o", "--out", help="Output directory for IR, Model.scala, and extracted weights"),
+    out: Optional[Path] = typer.Option(None, "-o", "--out", help="Output directory for IR, Model.scala, and params.json + weights_raw.bin"),
     engine: str = typer.Option("folded", "--engine", help="Target engine for compatibility checks: 'folded' or 'dataflow'"),
     dtype: str = typer.Option("I8", "--dtype", help="Target SpinalML dtype for generated Model.scala ('I8', 'I16', 'BF16', 'I4')"),
     package: str = typer.Option("imported", "--package", help="Scala package name for generated Model.scala"),
+    input_scale: float = typer.Option(1.0 / 32.0, "--input-scale", help="Input quantization scale for PTQ I8 export"),
+    dump_weights: bool = typer.Option(False, "--dump-weights", help="Also write raw FP32 weights as <model>.weights.npz for Python inspection"),
+    pack: bool = typer.Option(False, "--pack", help="Invoke Scala FoldedWeightPacker to emit weights.bin + config.json"),
+    board: str = typer.Option("tang-primer-20k-ddr3", "--board", help="Target board recorded in config.json when --pack is used"),
     as_json: bool = typer.Option(False, "--json", help="Print report or catalog as JSON"),
     catalog: bool = typer.Option(False, "--catalog", help="Show SpinalML coverage against all ONNX schemas installed in the managed env"),
     no_shape_inference: bool = typer.Option(False, "--no-shape-inference", help="Skip onnx.shape_inference pass"),
 ):
     """
-    Parse an ONNX model into the SpinalML IR, check compatibility, and emit Model.scala (DagGraph) + weights.
-    Delegates ONNX loading to the managed Python venv (requirements/onnx.txt).
+    Parse an ONNX model into the SpinalML IR, check compatibility, emit Model.scala (DagGraph) + quantized params,
+    and optionally pack weights.bin + config.json via Scala FoldedWeightPacker (--pack).
     """
     from .runners.onnx_import import run_onnx_import
     code = run_onnx_import(
@@ -677,6 +681,10 @@ def import_onnx(
         engine=engine,
         dtype=dtype,
         package_name=package,
+        input_scale=input_scale,
+        dump_weights=dump_weights,
+        pack=pack,
+        board=board,
         as_json=as_json,
         catalog=catalog,
         no_shape_inference=no_shape_inference,
