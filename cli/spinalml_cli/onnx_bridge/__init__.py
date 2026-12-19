@@ -2,6 +2,7 @@
 
 """ONNX -> SpinalML IR bridge package."""
 
+from .canonicalize import CANONICALIZE_RULES, CanonicalizeResult, CanonicalizeRule, canonicalize_graph
 from .checker import CheckReport, OpUsageRow, check_graph, format_report_text
 from .codegen import CodegenResult, generate_model_scala
 from .ir import IR_SCHEMA_VERSION, SpinalIrGraph, SpinalIrNode, SpinalIrTensor
@@ -9,8 +10,11 @@ from .ops import OP_REGISTRY, OpMapping, OpStatus, compute_catalog_coverage, loo
 from .quantize import QuantizedLayerEntry, quantize_layers_i8, write_folded_params_raw
 
 __all__ = [
+    "CANONICALIZE_RULES",
     "IR_SCHEMA_VERSION",
     "OP_REGISTRY",
+    "CanonicalizeResult",
+    "CanonicalizeRule",
     "CheckReport",
     "CodegenResult",
     "OpMapping",
@@ -20,6 +24,7 @@ __all__ = [
     "SpinalIrGraph",
     "SpinalIrNode",
     "SpinalIrTensor",
+    "canonicalize_graph",
     "check_graph",
     "compute_catalog_coverage",
     "format_report_text",

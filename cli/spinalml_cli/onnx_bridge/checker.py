@@ -119,6 +119,15 @@ def _check_node_constraints(
         if len(ks) not in (0, 1, 2):
             errors.append(f"{label}: only 1D/2D Conv supported, got kernel_shape={ks}")
             ok = False
+        auto_pad = node.attrs.get("auto_pad", "NOTSET")
+        pads = node.attrs.get("pads", [])
+        if auto_pad in ("SAME_UPPER", "SAME_LOWER"):
+            warnings.append(f"{label}: auto_pad='{auto_pad}' requires symmetric Conv2D padding (not yet exposed in LayerSpec.Conv2D / FoldedPlanner)")
+        elif any(p != 0 for p in pads):
+            warnings.append(f"{label}: explicit pads={pads} requires Conv2D padding (not yet exposed in LayerSpec.Conv2D / FoldedPlanner)")
+        strides = node.attrs.get("strides", [])
+        if any(s != 1 for s in strides):
+            warnings.append(f"{label}: strides={strides} not yet exposed in LayerSpec.Conv2D")
     elif node.op == "MatMul":
         if len(node.inputs) == 2:
             init_names = {t.name for t in graph.initializers}

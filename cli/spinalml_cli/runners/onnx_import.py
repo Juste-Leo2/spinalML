@@ -221,15 +221,19 @@ import json, sys
 from pathlib import Path
 import numpy as np
 from spinalml_cli.onnx_bridge.parser import parse_onnx_file, extract_onnx_weights
+from spinalml_cli.onnx_bridge.canonicalize import canonicalize_graph
 from spinalml_cli.onnx_bridge.checker import check_graph, format_report_text
 from spinalml_cli.onnx_bridge.codegen import generate_model_scala
 from spinalml_cli.onnx_bridge.quantize import quantize_layers_i8, write_folded_params_raw
 
 req = json.loads(sys.argv[1])
-g = parse_onnx_file(Path(req["model"]), run_shape_inference=req["shape_inference"])
+model_p = Path(req["model"])
+g = parse_onnx_file(model_p, run_shape_inference=req["shape_inference"])
+weights = extract_onnx_weights(model_p)
+canon = canonicalize_graph(g, weights=weights)
 rep = check_graph(g, engine=req["engine"])
 artifacts = {}
-codegen_warnings = []
+codegen_warnings = list(canon.warnings)
 
 if req["out_dir"]:
     out_d = Path(req["out_dir"])
@@ -239,7 +243,6 @@ if req["out_dir"]:
     artifacts["ir"] = str(ir_path)
 
     if req["codegen"] and rep.ok:
-        weights = extract_onnx_weights(Path(req["model"]))
         eng_arg = "dataflow" if req["engine"].lower().startswith("dataflow") else "folded-compact"
         cg = generate_model_scala(
             g,
@@ -252,7 +255,7 @@ if req["out_dir"]:
         scala_path = out_d / "Model.scala"
         scala_path.write_text(cg.scala_code, encoding="utf-8")
         artifacts["scala"] = str(scala_path)
-        codegen_warnings = cg.warnings
+        codegen_warnings.extend(cg.warnings)
 
         if cg.layer_weights:
             q_layers = quantize_layers_i8(cg.layer_weights, input_scale=req["input_scale"])
@@ -283,6 +286,7 @@ print(json.dumps({
     "ok": rep.ok,
     "report": rep.to_dict(),
     "text": format_report_text(rep),
+    "canonicalized": canon.applied,
     "artifacts": artifacts,
     "codegen_warnings": codegen_warnings,
 }))
@@ -321,6 +325,10 @@ print(json.dumps({
         print(json.dumps(payload, indent=2))
     else:
         print(payload["text"])
+        if payload.get("canonicalized"):
+            print("Canonicalized:")
+            for msg in payload["canonicalized"]:
+                print(f"  [PASS] {msg}")
         for w in payload.get("codegen_warnings", []):
             print(f"  [WARN] {w}")
         for k, v in artifacts.items():

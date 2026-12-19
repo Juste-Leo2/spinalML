@@ -15,6 +15,7 @@ if str(CLI_DIR) not in sys.path:
 from spinalml_cli.onnx_bridge import (  # noqa: E402
     OpStatus,
     SpinalIrGraph,
+    canonicalize_graph,
     check_graph,
     compute_catalog_coverage,
     format_report_text,
@@ -266,4 +267,75 @@ def test_ptq_i8_and_flat_params_raw_roundtrip(tmp_path: Path):
         assert np.array_equal(w_rt, orig.weights_int8)
         assert np.array_equal(b_rt, orig.biases_int32)
         assert np.array_equal(m_rt, orig.scale_muls_int32)
+
+
+def test_canonicalize_mnist12_and_ort_parity(tmp_path: Path):
+    """Validates all 4 canonicalization rules against ORT on a CNTK-style CNN and on real mnist-12.onnx."""
+    rng = np.random.default_rng(123)
+    w_conv = rng.normal(scale=0.3, size=(2, 1, 3, 3)).astype(np.float32)
+    b_conv = rng.normal(scale=0.2, size=(2, 1, 1)).astype(np.float32)
+    # After 4x4 -> Conv3x3 valid -> [1,2,2,2] -> Reshape [1,8] -> MatMul with Reshape([2,2,2,3], [8,3]) + Add([1,3])
+    w_fc_4d = rng.normal(scale=0.3, size=(2, 2, 2, 3)).astype(np.float32)
+    b_fc = rng.normal(scale=0.2, size=(1, 3)).astype(np.float32)
+    x_val = rng.normal(size=(1, 1, 4, 4)).astype(np.float32)
+
+    x = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 1, 4, 4])
+    y = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 3])
+    nodes = [
+        helper.make_node("Conv", ["x", "wc"], ["c0"], kernel_shape=[3, 3]),
+        helper.make_node("Add", ["c0", "bc"], ["c1"]),
+        helper.make_node("Relu", ["c1"], ["r1"]),
+        helper.make_node("Reshape", ["r1", "sh_flat"], ["f1"]),
+        helper.make_node("Reshape", ["wfc4d", "sh_wfc"], ["wfc2d"]),
+        helper.make_node("MatMul", ["f1", "wfc2d"], ["m1"]),
+        helper.make_node("Add", ["m1", "bfc"], ["y"]),
+    ]
+    path = _save_model(
+        tmp_path,
+        "cntk_style",
+        nodes,
+        [x],
+        [y],
+        inits=[
+            numpy_helper.from_array(w_conv, "wc"),
+            numpy_helper.from_array(b_conv, "bc"),
+            numpy_helper.from_array(np.array([1, 8], dtype=np.int64), "sh_flat"),
+            numpy_helper.from_array(w_fc_4d, "wfc4d"),
+            numpy_helper.from_array(np.array([8, 3], dtype=np.int64), "sh_wfc"),
+            numpy_helper.from_array(b_fc, "bfc"),
+        ],
+    )
+    ort_out = _ort_run(path, {"x": x_val})
+
+    ir = parse_onnx_file(path)
+    weights = extract_onnx_weights(path)
+    res = canonicalize_graph(ir, weights=weights)
+    assert len(res.applied) == 4
+    assert [n.op for n in ir.nodes] == ["Conv", "Relu", "Flatten", "Gemm"]
+    assert check_graph(ir, engine="folded").ok
+
+    # Replay through codegen's exported HWC weights and verify exact ORT parity
+    cg = generate_model_scala(ir, weights=weights)
+    x_hwc = np.transpose(x_val[0], (1, 2, 0))
+    c_out = np.zeros((2, 2, 2), dtype=np.float32)
+    for hy in range(2):
+        for hx in range(2):
+            for oc in range(2):
+                c_out[hy, hx, oc] = np.sum(x_hwc[hy:hy + 3, hx:hx + 3, :] * cg.layer_weights[0]["w"][oc]) + cg.layer_weights[0]["b"][oc]
+    flat_hwc = np.maximum(c_out, 0.0).reshape(1, -1)
+    spinal_out = flat_hwc @ cg.layer_weights[3]["w"].T + cg.layer_weights[3]["b"]
+    assert np.max(np.abs(ort_out - spinal_out)) < 1e-5
+
+    # Real examples/Mnist-12/mnist-12.onnx check
+    mnist_path = Path(__file__).resolve().parents[2] / "examples" / "Mnist-12" / "mnist-12.onnx"
+    if mnist_path.exists():
+        mg = parse_onnx_file(mnist_path)
+        mw = extract_onnx_weights(mnist_path)
+        mres = canonicalize_graph(mg, weights=mw)
+        assert len(mres.applied) == 5  # 1 const_fold_reshape + 1 reshape_to_flatten + 2 fuse_conv_bias_add + 1 fuse_matmul_bias_add
+        assert [n.op for n in mg.nodes] == ["Conv", "Relu", "MaxPool", "Conv", "Relu", "MaxPool", "Flatten", "Gemm"]
+        mrep = check_graph(mg, engine="folded")
+        assert mrep.ok, format_report_text(mrep)
+        assert sum("SAME_UPPER" in w for w in mrep.warnings) == 2
+
 
