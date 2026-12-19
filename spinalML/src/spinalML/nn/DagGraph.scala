@@ -50,12 +50,23 @@ case class DagGraph(
           val sb = shapes(node.inputs(1))
           require(sa == sb, s"Add(${node.inputs(0)}, ${node.inputs(1)}) requires identical shapes: $sa vs $sb")
           sa
-        case _: Concat =>
+        case cc: Concat =>
           val sa = shapes(node.inputs(0))
           val sb = shapes(node.inputs(1))
-          require(sa.length == sb.length && sa.tail == sb.tail,
-            s"Concat(${node.inputs(0)}, ${node.inputs(1)}, axis=0) requires identical tail shapes: $sa vs $sb")
-          sa.updated(0, sa.head + sb.head)
+          require(sa.length == sb.length, s"Concat rank mismatch: $sa vs $sb")
+          val effAxis = if (cc.axis < 0) sa.length + cc.axis else cc.axis
+          if (effAxis == 0) {
+            require(sa.tail == sb.tail,
+              s"Concat(${node.inputs(0)}, ${node.inputs(1)}, axis=0) requires identical tail shapes: $sa vs $sb")
+            sa.updated(0, sa.head + sb.head)
+          } else if (effAxis == sa.length - 1) {
+            require(sa.dropRight(1) == sb.dropRight(1),
+              s"Concat(${node.inputs(0)}, ${node.inputs(1)}, axis=$effAxis) requires identical leading shapes: $sa vs $sb")
+            sa.dropRight(1) :+ (sa.last + sb.last)
+          } else {
+            throw new IllegalArgumentException(
+              s"Concat supports axis 0 or last/channel axis (${sa.length - 1} / -1), got axis=${cc.axis}")
+          }
         case other =>
           other.getOutShape(shapes(node.inputs.head))
       }
@@ -251,13 +262,23 @@ final class DagBuilder(val inputShape: Seq[Int]) {
 
   def concat(a: NodeRef, b: NodeRef, axis: Int = 0, lanes: Int = 1): NodeRef = {
     checkOwner(a); checkOwner(b)
-    require(axis == 0, "Concat supports axis 0 only (sequential juxtaposition)")
     require(a.id != b.id, s"Concat requires two distinct nodes (got node ${a.id})")
-    require(a.shape.length == b.shape.length && a.shape.tail == b.shape.tail,
-      s"Concat(axis=0) tail shape mismatch: ${a.shape} vs ${b.shape}")
-    val id       = nodesBuf.length + 1
-    val outShape = a.shape.updated(0, a.shape.head + b.shape.head)
-    nodesBuf += DagNode(id = id, spec = Concat(axis = axis, lanes = lanes), inputs = Seq(a.id, b.id))
+    require(a.shape.length == b.shape.length, s"Concat rank mismatch: ${a.shape} vs ${b.shape}")
+    val effAxis = if (axis < 0) a.shape.length + axis else axis
+    val outShape = if (effAxis == 0) {
+      require(a.shape.tail == b.shape.tail,
+        s"Concat(axis=0) tail shape mismatch: ${a.shape} vs ${b.shape}")
+      a.shape.updated(0, a.shape.head + b.shape.head)
+    } else if (effAxis == a.shape.length - 1) {
+      require(a.shape.dropRight(1) == b.shape.dropRight(1),
+        s"Concat(axis=$effAxis) leading shape mismatch: ${a.shape} vs ${b.shape}")
+      a.shape.dropRight(1) :+ (a.shape.last + b.shape.last)
+    } else {
+      throw new IllegalArgumentException(
+        s"Concat supports axis 0 or last/channel axis (${a.shape.length - 1} / -1), got axis=$axis")
+    }
+    val id = nodesBuf.length + 1
+    nodesBuf += DagNode(id = id, spec = Concat(axis = effAxis, lanes = lanes), inputs = Seq(a.id, b.id))
     new NodeRef(this, id = id, shape = outShape)
   }
 

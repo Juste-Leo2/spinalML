@@ -358,7 +358,6 @@ case class Add() extends LayerSpec {
 }
 
 case class Concat(axis: Int = 0, lanes: Int = 1) extends LayerSpec {
-  require(axis == 0, "Concat supports axis 0 only (sequential juxtaposition)")
   override def getOutShape(inShape: Seq[Int]): Seq[Int] = inShape
   override def getWeightShape(): Seq[Int] = Seq(0)
   override def getBiasShape(): Seq[Int] = Seq(0)

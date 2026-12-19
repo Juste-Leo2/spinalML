@@ -58,7 +58,7 @@ object ModelReplica {
     case rq: Requantize  => TransformHandlers.evalRequantize(rq, curTensor, curShape)
     case rp: Repack      => TransformHandlers.evalRepack(rp, curTensor, curShape)
     case _: Add          => DagHandlers.evalAdd(inputs, curShape, nodeOutputs)
-    case _: Concat       => DagHandlers.evalConcat(inputs, curShape, nodeOutputs)
+    case cc: Concat      => DagHandlers.evalConcat(cc, inputs, curShape, nodeOutputs)
     case a: ClassicalAttention => AttentionHandlers.evalClassicalAttention(a, curTensor, curShape, wInfo)
     case _: Softmax      => ActivationHandlers.evalSoftmax(curTensor, curShape)
     case other           =>

@@ -145,9 +145,12 @@ case class Sequential(
         require(sa == sb,
           s"Add(${inNodes(0)}, ${inNodes(1)}) requires identical shapes: $sa vs $sb")
         sa
-      case _: Concat =>
+      case cc: Concat =>
         require(inNodes.length == 2, s"Concat requires 2 inputs (got ${inNodes.length})")
         val sa = nodeShapes(inNodes(0)); val sb = nodeShapes(inNodes(1))
+        val effAxis = if (cc.axis < 0) sa.length + cc.axis else cc.axis
+        require(effAxis == 0,
+          s"Sequential (Dataflow) currently supports Concat axis=0 only (got axis=${cc.axis}); use EngineMode.GemmFolded for channel-axis Concat")
         require(sa.length == sb.length && sa.tail == sb.tail,
           s"Concat(${inNodes(0)}, ${inNodes(1)}, axis=0) requires identical tail shapes: $sa vs $sb")
         sa.updated(0, sa.head + sb.head)

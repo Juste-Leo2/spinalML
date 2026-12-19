@@ -609,6 +609,8 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
   val tileKy        = Reg(UInt(prof.addrCfg.kHW bits)) init (0)
   val tileNormK     = RegInit(False)
   val tileNormM     = RegInit(False)
+  val catOutPos     = Reg(UInt(log2Up(macK max 2) bits)) init (0)
+  val catInPos      = Reg(UInt(log2Up(((prof.addrCfg.maxCChunks * macK) max prof.vecCfg.maxRowElems max macK) + 1) bits)) init (0)
 
   // AXI 32-bit packing for SRAM_A <-> AXI4
   val a32PerWord    = aWordBits / 32
@@ -786,6 +788,7 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
           is(FoldedOpcode.COMPACT_FLAT) { goto(stateExecCompact) }
           is(FoldedOpcode.DMA_STORE_A)  { goto(stateExecSpillStore) }
           is(FoldedOpcode.DMA_LOAD_A)   { goto(stateExecSpillLoad) }
+          is(FoldedOpcode.CONCAT)       { goto(stateExecConcat) }
         }
       }
     }
@@ -1514,6 +1517,108 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
           when(cntB === expWords) {
             pc := pc + 1
             goto(stateFetchInstr)
+          }
+        }
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // CONCAT: axis=0 (2-cycle word copy) or last/channel axis (exact lane pack)
+    // -------------------------------------------------------------------------
+    val stateExecConcat: State = new State {
+      onEntry { cntA := 0; cntB := 0; poolCC := 0; poolKy := 0; catOutPos := 0; catInPos := 0; phase := 0 }
+      whenIsActive {
+        val isCh = instrReg.vpuSubOp === 1
+        when(!isCh) {
+          // axis=0: copy totalWords from aBaseWord then dstRowStride words from srcBBaseWord
+          val readingB = poolKy =/= 0
+          when(phase === 0) {
+            aRdEn   := True
+            aRdAddr := (Mux(readingB, instrReg.srcBBaseWord, instrReg.aBaseWord) + cntA.resize(sramAddrW)).resize(sramAddrW)
+            phase   := 1
+          } elsewhen(phase === 1) {
+            aWrEn   := True
+            aWrAddr := (instrReg.dstBaseWord + Mux(readingB, instrReg.totalWords.resize(sramAddrW), U(0, sramAddrW bits)) + cntA.resize(sramAddrW)).resize(sramAddrW)
+            aWrData := sramARdRaw
+            val nextCnt = cntA + 1
+            val limit = Mux(readingB, instrReg.dstRowStride.resize(sramAddrW + 2), instrReg.totalWords.resize(sramAddrW + 2))
+            when(nextCnt === limit) {
+              when(!readingB) {
+                cntA   := 0
+                poolKy := 1
+                phase  := 0
+              } otherwise {
+                pc := pc + 1
+                goto(stateFetchInstr)
+              }
+            } otherwise {
+              cntA  := nextCnt
+              phase := 0
+            }
+          }
+        } otherwise {
+          // channel/last axis: for each row cntA, pack chA elems of A then chB elems of B
+          val readingB = poolKy =/= 0
+          when(phase === 0) {
+            val base      = Mux(readingB, instrReg.srcBBaseWord, instrReg.aBaseWord)
+            val rowStride = Mux(readingB, instrReg.dstRowStride, instrReg.cChunks.resize(sramAddrW))
+            aRdEn   := True
+            aRdAddr := (base + (cntA.resize(sramAddrW) * rowStride).resize(sramAddrW) + poolCC.resize(sramAddrW)).resize(sramAddrW)
+            phase   := 1
+          } elsewhen(phase === 1) {
+            wordBuf := sramARdRaw
+            phase   := 2
+          } elsewhen(phase === 2) {
+            val srcLane  = if (macK == 1) U(0, 1 bit) else catInPos(log2Up(macK) - 1 downto 0)
+            val curElem  = wordBuf(srcLane.resized)
+            val sideLen  = Mux(readingB, instrReg.vpuRowElems.resize(catInPos.getWidth), instrReg.curCols.resize(catInPos.getWidth))
+            val nextIn   = catInPos + 1
+            val endSide  = nextIn === sideLen
+            val endRow   = readingB && endSide
+            val wordFull = catOutPos === U(macK - 1, catOutPos.getWidth bits)
+            val doFlush  = wordFull || endRow
+
+            when(doFlush) {
+              aWrEn   := True
+              aWrAddr := (instrReg.dstBaseWord + cntB.resize(sramAddrW)).resize(sramAddrW)
+              for (k <- 0 until macK) {
+                aWrData(k) := Mux(
+                  U(k, catOutPos.getWidth + 1 bits) < catOutPos.resize(catOutPos.getWidth + 1),
+                  auxBuf(k),
+                  Mux(U(k, catOutPos.getWidth + 1 bits) === catOutPos.resize(catOutPos.getWidth + 1), curElem, B(0, elemBits bits))
+                )
+              }
+              cntB      := cntB + 1
+              catOutPos := 0
+            } otherwise {
+              auxBuf(catOutPos.resized) := curElem
+              catOutPos := (catOutPos + 1).resized
+            }
+
+            when(endRow) {
+              val nextRow = cntA + 1
+              when(nextRow === instrReg.totalWords.resized) {
+                pc := pc + 1
+                goto(stateFetchInstr)
+              } otherwise {
+                cntA     := nextRow
+                poolKy   := 0
+                poolCC   := 0
+                catInPos := 0
+                phase    := 0
+              }
+            } elsewhen(endSide) {
+              poolKy   := 1
+              poolCC   := 0
+              catInPos := 0
+              phase    := 0
+            } otherwise {
+              catInPos := nextIn
+              when(srcLane === U(macK - 1, srcLane.getWidth bits)) {
+                poolCC := poolCC + 1
+                phase  := 0
+              }
+            }
           }
         }
       }

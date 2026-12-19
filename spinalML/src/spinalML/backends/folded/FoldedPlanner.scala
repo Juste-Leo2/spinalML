@@ -171,6 +171,23 @@ object FoldedPlanner {
           val sa = nodeShapes(inNodes(0)); val sb = nodeShapes(inNodes(1))
           require(sa == sb, s"Add(${inNodes(0)}, ${inNodes(1)}) requires identical shapes: $sa vs $sb")
           sa
+        case cc: Concat =>
+          require(inNodes.length == 2, s"Concat requires 2 inputs (got ${inNodes.length})")
+          val sa = nodeShapes(inNodes(0)); val sb = nodeShapes(inNodes(1))
+          require(sa.length == sb.length, s"Concat rank mismatch: $sa vs $sb")
+          val effAxis = if (cc.axis < 0) sa.length + cc.axis else cc.axis
+          if (effAxis == 0) {
+            require(sa.tail == sb.tail,
+              s"Concat(${inNodes(0)}, ${inNodes(1)}, axis=0) requires identical tail shapes: $sa vs $sb")
+            sa.updated(0, sa.head + sb.head)
+          } else if (effAxis == sa.length - 1) {
+            require(sa.dropRight(1) == sb.dropRight(1),
+              s"Concat(${inNodes(0)}, ${inNodes(1)}, axis=$effAxis) requires identical leading shapes: $sa vs $sb")
+            sa.dropRight(1) :+ (sa.last + sb.last)
+          } else {
+            throw new IllegalArgumentException(
+              s"FoldedPlanner: Concat supports axis 0 or last/channel axis (${sa.length - 1} / -1), got axis=${cc.axis}")
+          }
         case _ =>
           require(inNodes.length == 1, s"${spec.getClass.getSimpleName} requires 1 input (got ${inNodes.length})")
           spec.getOutShape(nodeShapes(inNodes.head))
@@ -248,6 +265,18 @@ object FoldedPlanner {
       case l: Linear =>
         val w4 = l.customWeightType.exists(_.getBitsWidth == 4) || p.isW4
         recordGemmParams(l.inFeatures, l.outFeatures, w4, l.hasBias)
+      case _ =>
+    }
+
+    def scanConcat(spec: LayerSpec, shA: Seq[Int], shB: Seq[Int]): Unit = spec match {
+      case cc: Concat =>
+        val effAxis = if (cc.axis < 0) shA.length + cc.axis else cc.axis
+        if (effAxis != 0 && effAxis == shA.length - 1) {
+          val chA = shA.last
+          val chB = shB.last
+          maxCChunks  = maxCChunks max ((chA + macK - 1) / macK) max ((chB + macK - 1) / macK)
+          maxRowElems = maxRowElems max alignUp(chB, vecLanes)
+        }
       case _ =>
     }
 
@@ -429,6 +458,46 @@ object FoldedPlanner {
           val dstB = allocDst(shapeToSramWords(outShape, macK), outNodeId, Set(a, b))
           passes += VpuAluPassDesc(VecAluOp.Add, nodeWordAddrs(a), nodeWordAddrs(b), dstB, shapeToSramWords(outShape, macK), outShape.product, 0)
           nodeWordAddrs(outNodeId) = dstB; arena.releaseDead(idx); idx + 1
+        case cc: Concat =>
+          val a = inNodes(0)
+          val b = inNodes(1)
+          val shA = nodeShapes(a)
+          val shB = nodeShapes(b)
+          val effAxis = if (cc.axis < 0) shA.length + cc.axis else cc.axis
+          ensureLoaded(a, Set(b))
+          ensureLoaded(b, Set(a))
+          val dstB = allocDst(shapeToSramWords(outShape, macK), outNodeId, Set(a, b))
+          if (effAxis == 0) {
+            passes += ConcatPassDesc(
+              isChannelAxis = false,
+              srcABaseWord = nodeWordAddrs(a),
+              srcBBaseWord = nodeWordAddrs(b),
+              dstBaseWord = dstB,
+              countA = shapeToSramWords(shA, macK),
+              countB = shapeToSramWords(shB, macK),
+              cChunksA = 1,
+              chA = 1,
+              chB = 1
+            )
+          } else {
+            val numRows = if (shA.length >= 2) shA.dropRight(1).product else 1
+            val chA = shA.last
+            val chB = shB.last
+            val cChunksA = (chA + macK - 1) / macK
+            val cChunksB = (chB + macK - 1) / macK
+            passes += ConcatPassDesc(
+              isChannelAxis = true,
+              srcABaseWord = nodeWordAddrs(a),
+              srcBBaseWord = nodeWordAddrs(b),
+              dstBaseWord = dstB,
+              countA = numRows,
+              countB = cChunksB,
+              cChunksA = cChunksA,
+              chA = chA,
+              chB = chB
+            )
+          }
+          nodeWordAddrs(outNodeId) = dstB; arena.releaseDead(idx); idx + 1
         case lr: LeakyReLU =>
           ensureLoaded(inNode, Set.empty)
           emitUnaryAlu(idx, inNode, outNodeId, outShape, VecAluOp.LeakyRelu, lr.shift); idx + 1
@@ -609,8 +678,8 @@ object FoldedPlanner {
     val minLayerLiveWords = modelSpec.zipWithIndex.map { case (spec, idx) =>
       val inNodes = layerInputs(idx)
       val inW = spec match {
-        case _: Add => shapeToSramWords(nodeShapes(inNodes(0)), macK) + shapeToSramWords(nodeShapes(inNodes(1)), macK)
-        case _      => shapeToSramWords(nodeShapes(inNodes.head), macK)
+        case _: Add | _: Concat => shapeToSramWords(nodeShapes(inNodes(0)), macK) + shapeToSramWords(nodeShapes(inNodes(1)), macK)
+        case _                  => shapeToSramWords(nodeShapes(inNodes.head), macK)
       }
       inW + shapeToSramWords(nodeShapes(idx + 1), macK)
     }.foldLeft(maxSingleTensorWords * 2)(_ max _)
@@ -618,9 +687,11 @@ object FoldedPlanner {
 
     val features = new FeatureAccumulator(inputShape, engineCfg, isFloat, elemBits, accBits, logBase, sramAWords)
     for ((spec, idx) <- modelSpec.zipWithIndex) {
-      val inShape = nodeShapes(layerInputs(idx).head)
+      val inNodes = layerInputs(idx)
+      val inShape = nodeShapes(inNodes.head)
       features.recordShapes(inShape, nodeShapes(idx + 1))
       features.scanGemm(spec, paramsByLayer.getOrElse(idx, FoldedLayerParams()))
+      if (inNodes.length == 2) features.scanConcat(spec, nodeShapes(inNodes(0)), nodeShapes(inNodes(1)))
       features.scanVectorOrPool(spec, inShape, nodeShapes(idx + 1))
     }
 

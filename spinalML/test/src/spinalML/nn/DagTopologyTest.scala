@@ -112,6 +112,36 @@ class DagTopologyTest extends AnyFunSuite {
     }
   }
 
+  test("ModelReplica DagHandlers.evalConcat supports axis=0 and axis=-1 for IntTensor and FloatTensor") {
+    import spinalML.replica.{FloatTensor, IntTensor}
+    import spinalML.replica.HWArithmetic.fromDouble
+    import spinalML.replica.handlers.DagHandlers
+
+    // IntTensor: [2, 2, 2] and [2, 2, 1] -> axis=-1 yields [2, 2, 3]
+    val ia = IntTensor(Seq(2, 2, 2), Seq(1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L), 8)
+    val ib = IntTensor(Seq(2, 2, 1), Seq(9L, 10L, 11L, 12L), 8)
+    val (shChI, outChI) = DagHandlers.evalConcat(Concat(axis = -1), Seq(0, 1), ia.shape, Seq(ia, ib))
+    assert(shChI == Seq(2, 2, 3))
+    assert(outChI.asInts == Seq(1L, 2L, 9L, 3L, 4L, 10L, 5L, 6L, 11L, 7L, 8L, 12L))
+
+    // IntTensor: axis=0 yields [4, 2, 2]
+    val (sh0I, out0I) = DagHandlers.evalConcat(Concat(axis = 0), Seq(0, 1), ia.shape, Seq(ia, ia))
+    assert(sh0I == Seq(4, 2, 2))
+    assert(out0I.asInts == ia.asInts ++ ia.asInts)
+
+    // FloatTensor: [2, 2] and [2, 1] -> axis=-1 yields [2, 3]
+    val fa = FloatTensor(Seq(2, 2), Seq(1.0, 2.0, 3.0, 4.0).map(fromDouble(_, 8, 7)), 8, 7)
+    val fb = FloatTensor(Seq(2, 1), Seq(5.0, 6.0).map(fromDouble(_, 8, 7)), 8, 7)
+    val (shChF, outChF) = DagHandlers.evalConcat(Concat(axis = -1), Seq(0, 1), fa.shape, Seq(fa, fb))
+    assert(shChF == Seq(2, 3))
+    assert(outChF.toDoubles == Seq(1.0, 2.0, 5.0, 3.0, 4.0, 6.0))
+
+    // Unsupported middle axis rejected
+    intercept[IllegalArgumentException] {
+      DagHandlers.evalConcat(Concat(axis = 1), Seq(0, 1), ia.shape, Seq(ia, ia))
+    }
+  }
+
   test("Residual MLP SoC runtime golden (skip connection, BF16 [2,4])") {
     SimConfig.withVerilator.compile(ResidualMLPTemplate(axiConfig)).doSim { dut =>
       dut.clockDomain.forkStimulus(10)

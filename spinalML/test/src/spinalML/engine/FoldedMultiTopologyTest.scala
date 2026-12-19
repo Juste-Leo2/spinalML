@@ -376,4 +376,109 @@ class FoldedMultiTopologyTest extends AnyFunSuite {
       timeoutCycles = 80000
     )
   }
+
+  test("GemmFolded: Concat(axis=0) merges two parallel Linear branches bit-exact (I8)") {
+    val axiCfg = Axi4Config(addressWidth = 32, dataWidth = 128, idWidth = 4)
+    val engCfg = EngineConfig.tang20kCompact
+    val graph = DagGraph(Seq(3, 8)) { x =>
+      val a = x.linear(8)
+      val b = x.linear(8)
+      a.concat(b, axis = 0)
+    }
+    val rng = new Random(0xCA700)
+    val wa = Seq.fill(8 * 8)(rng.nextInt(15) - 7)
+    val ba = Seq.fill(8)(rng.nextInt(11) - 5)
+    val wb = Seq.fill(8 * 8)(rng.nextInt(15) - 7)
+    val bb = Seq.fill(8)(rng.nextInt(11) - 5)
+    val m  = Seq.fill(8)(120)
+    val paramsMap = Map(
+      0 -> FoldedLayerParams(weightsInt = wa, biasesInt = ba, scaleMuls = m, shift = 9),
+      1 -> FoldedLayerParams(weightsInt = wb, biasesInt = bb, scaleMuls = m, shift = 9)
+    )
+    val plan = FoldedPlanner.planGraph(I8(), graph, paramsMap, engCfg, axiCfg.dataWidth)
+    val blob = plan.buildWeightBlob(paramsMap, axiCfg.dataWidth)
+
+    val xMat = Array.fill(3, 8)(rng.nextInt(25) - 12)
+    def runLin(w: Seq[Int], b: Seq[Int]): Seq[Double] = {
+      for (r <- 0 until 3; c <- 0 until 8) yield {
+        var acc = 0L
+        for (k <- 0 until 8) acc += xMat(r)(k).toLong * w(c * 8 + k).toLong
+        clampI8(refRneShift((acc + b(c)) * m(c).toLong, 9)).toDouble
+      }
+    }
+    val golden = runLin(wa, ba) ++ runLin(wb, bb)
+
+    val compiled = SimConfig.compile(
+      new Accelerator(
+        dataType = I8(), inputShape = graph.inputShape, modelGraph = Some(graph),
+        axiConfig = axiCfg, engineConfig = engCfg, foldedParams = paramsMap
+      )
+    )
+    UniversalTestHarness.run(
+      compiled = compiled,
+      weightsWords = bytesToWords(blob, 8),
+      imageWords = bytesToWords(xMat.flatten.map(_.toByte).toArray, 8),
+      expectedLogits = Some(golden),
+      imgBase = 0x10000L,
+      weightBase = 0x20000L,
+      timeoutCycles = 80000
+    )
+  }
+
+  test("GemmFolded: Concat(axis=-1) interleaves unaligned NHWC channels (3 + 5 = 8 on macK=4) bit-exact (I8)") {
+    val axiCfg = Axi4Config(addressWidth = 32, dataWidth = 128, idWidth = 4)
+    val engCfg = EngineConfig.tang20kCompact
+    val graph = DagGraph(Seq(4, 4, 3)) { x =>
+      val a = x.conv2d(outChannels = 3, kernelSize = 3)
+      val b = x.conv2d(outChannels = 5, kernelSize = 3)
+      a.concat(b, axis = -1)
+    }
+    val rng = new Random(0xCA7C4)
+    val wa = Seq.fill(3 * 9 * 3)(rng.nextInt(15) - 7)
+    val ba = Seq.fill(3)(rng.nextInt(11) - 5)
+    val ma = Seq.fill(3)(110)
+    val wb = Seq.fill(5 * 9 * 3)(rng.nextInt(15) - 7)
+    val bb = Seq.fill(5)(rng.nextInt(11) - 5)
+    val mb = Seq.fill(5)(110)
+    val paramsMap = Map(
+      0 -> FoldedLayerParams(weightsInt = wa, biasesInt = ba, scaleMuls = ma, shift = 9),
+      1 -> FoldedLayerParams(weightsInt = wb, biasesInt = bb, scaleMuls = mb, shift = 9)
+    )
+    val plan = FoldedPlanner.planGraph(I8(), graph, paramsMap, engCfg, axiCfg.dataWidth)
+    val blob = plan.buildWeightBlob(paramsMap, axiCfg.dataWidth)
+
+    val img = Array.fill(4, 4, 3)(rng.nextInt(25) - 12)
+    def runConv(outC: Int, w: Seq[Int], b: Seq[Int], m: Seq[Int]): Array[Array[Array[Int]]] = {
+      val out = Array.ofDim[Int](2, 2, outC)
+      for (y <- 0 until 2; x <- 0 until 2; oc <- 0 until outC) {
+        var acc = 0L
+        for (ky <- 0 until 3; kx <- 0 until 3; ic <- 0 until 3) {
+          acc += img(y + ky)(x + kx)(ic).toLong * w(oc * 27 + (ky * 3 + kx) * 3 + ic).toLong
+        }
+        out(y)(x)(oc) = clampI8(refRneShift((acc + b(oc)) * m(oc).toLong, 9))
+      }
+      out
+    }
+    val ca = runConv(3, wa, ba, ma)
+    val cb = runConv(5, wb, bb, mb)
+    val golden = for (y <- 0 until 2; x <- 0 until 2; c <- 0 until 8) yield {
+      if (c < 3) ca(y)(x)(c).toDouble else cb(y)(x)(c - 3).toDouble
+    }
+
+    val compiled = SimConfig.compile(
+      new Accelerator(
+        dataType = I8(), inputShape = graph.inputShape, modelGraph = Some(graph),
+        axiConfig = axiCfg, engineConfig = engCfg, foldedParams = paramsMap
+      )
+    )
+    UniversalTestHarness.run(
+      compiled = compiled,
+      weightsWords = bytesToWords(blob, 8),
+      imageWords = bytesToWords((for (y <- 0 until 4; x <- 0 until 4; c <- 0 until 3) yield img(y)(x)(c).toByte).toArray, 8),
+      expectedLogits = Some(golden),
+      imgBase = 0x10000L,
+      weightBase = 0x20000L,
+      timeoutCycles = 80000
+    )
+  }
 }
