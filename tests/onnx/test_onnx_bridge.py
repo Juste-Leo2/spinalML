@@ -332,10 +332,18 @@ def test_canonicalize_mnist12_and_ort_parity(tmp_path: Path):
         mg = parse_onnx_file(mnist_path)
         mw = extract_onnx_weights(mnist_path)
         mres = canonicalize_graph(mg, weights=mw)
-        assert len(mres.applied) == 5  # 1 const_fold_reshape + 1 reshape_to_flatten + 2 fuse_conv_bias_add + 1 fuse_matmul_bias_add
+        # 1 const_fold_reshape + 1 reshape_to_flatten + 2 fuse_conv_bias_add + 1 fuse_matmul_bias_add + 2 normalize_conv_auto_pad
+        assert len(mres.applied) == 7
         assert [n.op for n in mg.nodes] == ["Conv", "Relu", "MaxPool", "Conv", "Relu", "MaxPool", "Flatten", "Gemm"]
         mrep = check_graph(mg, engine="folded")
         assert mrep.ok, format_report_text(mrep)
-        assert sum("SAME_UPPER" in w for w in mrep.warnings) == 2
+        assert not mrep.warnings, mrep.warnings
+        # Dataflow must explicitly reject padded Conv2D
+        assert not check_graph(mg, engine="dataflow").ok
+        mcg = generate_model_scala(mg, weights=mw)
+        assert "padding = 2" in mcg.scala_code
+        assert mcg.input_shape == [28, 28, 1]
+        assert mcg.output_shape == [10]
+        assert mcg.layer_count == 8
 
 

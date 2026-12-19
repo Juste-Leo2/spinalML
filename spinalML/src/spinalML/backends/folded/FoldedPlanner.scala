@@ -234,6 +234,8 @@ object FoldedPlanner {
     var maxCChunks  = 4
     var maxKH       = 1
     var maxKW       = 1
+    var maxPadTop   = 2
+    var maxPadLeft  = 2
     var maxRowElems = engineCfg.vecLanes
     var maxRows     = 1
 
@@ -255,6 +257,7 @@ object FoldedPlanner {
     def scanGemm(spec: LayerSpec, p: FoldedLayerParams): Unit = spec match {
       case c: Conv2D =>
         maxKH = maxKH max c.kernelSize; maxKW = maxKW max c.kernelSize
+        maxPadTop = maxPadTop max c.padTop; maxPadLeft = maxPadLeft max c.padLeft
         val w4 = c.customWeightType.exists(_.getBitsWidth == 4) || p.isW4
         recordGemmParams(c.inChannels, c.outChannels, w4, c.hasBias)
         maxBias = maxBias max (c.outChannels min engineCfg.maxTileN)
@@ -338,7 +341,7 @@ object FoldedPlanner {
         maxHIn = maxHIn max 2, maxWIn = maxWIn max 2,
         maxHOut = maxHOut max 2, maxWOut = maxWOut max 2,
         maxCChunks = maxCChunks max 2, maxKernelH = maxKH max 2, maxKernelW = maxKW max 2,
-        maxStrideH = 4, maxStrideW = 4, maxPadTop = 2, maxPadLeft = 2, maxMemDepth = sramAWords
+        maxStrideH = 4, maxStrideW = 4, maxPadTop = maxPadTop, maxPadLeft = maxPadLeft, maxMemDepth = sramAWords
       )
       val pqCfg = PostQuantConfig(
         vecLanes = vecLanes, macK = macK, accBits = accBits, outElemBits = elemBits,
@@ -627,13 +630,17 @@ object FoldedPlanner {
         wBankCursor += 1
       }
 
+      val (padTop, padLeft) = spec match {
+        case c: Conv2D => (c.padTop, c.padLeft)
+        case _         => (0, 0)
+      }
       passes += GemmPassDesc(
         bank = layerBank, needLoadW = true, wIs4Bit = wIs4Bit, wDdrOffsetBytes = layerDdrOff,
         mTot = mTot, nTot = nTot, totalChunks = totalChunks, kTiles = kTiles,
         tailMask = tailMask, isLinear = isLinear,
         aBaseWord = inBase,
         hIn = hIn, wIn = wIn, wOut = wOut, cChunks = cChunks, wordsPerRow = wIn * cChunks,
-        kH = kH, kW = kW, strideH = 1, strideW = 1, padTop = 0, padLeft = 0,
+        kH = kH, kW = kW, strideH = 1, strideW = 1, padTop = padTop, padLeft = padLeft,
         dstBaseWord = dstBase, dstRowStrideWords = dstRowWords,
         biasEn = biasEn, requantEn = !isFloat, reluEn = fuseRelu, zpOut = p.zpOut,
         srcLayerIdx = idx, inKReal = inC

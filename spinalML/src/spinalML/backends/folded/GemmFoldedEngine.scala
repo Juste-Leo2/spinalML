@@ -42,6 +42,8 @@ case class FoldedHwInstr(plan: FoldedPlan, axiAddrW: Int) extends Bundle {
   val kW               = UInt(addrCfg.kWW bits)
   val strideH          = UInt(addrCfg.strideHW bits)
   val strideW          = UInt(addrCfg.strideWW bits)
+  val padTop           = UInt(addrCfg.padTW bits)
+  val padLeft          = UInt(addrCfg.padLW bits)
 
   // Output / writeback geometry
   val dstBaseWord      = UInt(sramAddrW bits)
@@ -903,8 +905,8 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
           addrGen.io.cmd.kW          := instrReg.kW
           addrGen.io.cmd.strideH     := instrReg.strideH
           addrGen.io.cmd.strideW     := instrReg.strideW
-          addrGen.io.cmd.padTop      := 0
-          addrGen.io.cmd.padLeft     := 0
+          addrGen.io.cmd.padTop      := instrReg.padTop
+          addrGen.io.cmd.padLeft     := instrReg.padLeft
           addrGen.io.cmd.yOutStart   := tileYOut
           addrGen.io.cmd.xOutStart   := tileXOut.resize(prof.addrCfg.wOutW)
           addrGen.io.cmd.cStart      := tileC.resize(prof.addrCfg.cChunkW)
@@ -936,8 +938,8 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
           addrGen.io.cmd.kW          := instrReg.kW
           addrGen.io.cmd.strideH     := instrReg.strideH
           addrGen.io.cmd.strideW     := instrReg.strideW
-          addrGen.io.cmd.padTop      := 0
-          addrGen.io.cmd.padLeft     := 0
+          addrGen.io.cmd.padTop      := instrReg.padTop
+          addrGen.io.cmd.padLeft     := instrReg.padLeft
           addrGen.io.cmd.yOutStart   := tileYOut
           addrGen.io.cmd.xOutStart   := tileXOut.resize(prof.addrCfg.wOutW)
           addrGen.io.cmd.cStart      := tileC.resize(prof.addrCfg.cChunkW)

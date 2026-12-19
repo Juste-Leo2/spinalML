@@ -310,6 +310,60 @@ def _rule_fuse_matmul_bias_add(
 
 
 # ---------------------------------------------------------------------------
+# Family 5: Attribute normalization
+# ---------------------------------------------------------------------------
+
+def _rule_normalize_conv_auto_pad(
+    graph: SpinalIrGraph,
+    weights: Dict[str, np.ndarray],
+) -> Tuple[bool, List[str]]:
+    """Convert ONNX `auto_pad` (VALID / SAME_UPPER / SAME_LOWER) into explicit `pads`."""
+    for node in graph.nodes:
+        if node.op != "Conv":
+            continue
+        auto_pad = node.attrs.get("auto_pad", "NOTSET")
+        if auto_pad in (None, "NOTSET"):
+            continue
+        if auto_pad == "VALID":
+            w_sh = graph.value_shapes.get(node.inputs[1], []) if len(node.inputs) >= 2 else []
+            spatial_rank = max(len(w_sh) - 2, 1)
+            node.attrs["pads"] = [0] * (2 * spatial_rank)
+            node.attrs["auto_pad"] = "NOTSET"
+            return True, [f"normalize_conv_auto_pad: {node.name or node.id} VALID -> pads={node.attrs['pads']}"]
+        if auto_pad in ("SAME_UPPER", "SAME_LOWER"):
+            if len(node.inputs) < 2:
+                continue
+            in_sh = graph.value_shapes.get(node.inputs[0], [])
+            w_sh = graph.value_shapes.get(node.inputs[1], [])
+            if len(in_sh) < 3 or len(w_sh) != len(in_sh):
+                continue
+            spatial_rank = len(in_sh) - 2
+            ks = node.attrs.get("kernel_shape") or w_sh[2:]
+            strides = node.attrs.get("strides") or [1] * spatial_rank
+            dilations = node.attrs.get("dilations") or [1] * spatial_rank
+            starts: List[int] = []
+            ends: List[int] = []
+            for d in range(spatial_rank):
+                in_d = int(in_sh[2 + d])
+                eff_k = (int(ks[d]) - 1) * int(dilations[d]) + 1
+                st_d = int(strides[d])
+                out_d = (in_d + st_d - 1) // st_d
+                pad_total = max((out_d - 1) * st_d + eff_k - in_d, 0)
+                if auto_pad == "SAME_UPPER":
+                    p0 = pad_total // 2
+                    p1 = pad_total - p0
+                else:
+                    p1 = pad_total // 2
+                    p0 = pad_total - p1
+                starts.append(p0)
+                ends.append(p1)
+            node.attrs["pads"] = starts + ends
+            node.attrs["auto_pad"] = "NOTSET"
+            return True, [f"normalize_conv_auto_pad: {node.name or node.id} {auto_pad} -> pads={node.attrs['pads']}"]
+    return False, []
+
+
+# ---------------------------------------------------------------------------
 # Extensible registry (add new generic rules here as new model families arrive)
 # ---------------------------------------------------------------------------
 
@@ -345,6 +399,14 @@ CANONICALIZE_RULES: List[CanonicalizeRule] = [
         target="Gemm(bias)",
         preconditions="MatMul with static 2D RHS, single consumer, Add with [N] or [1, N] initializer",
         apply=_rule_fuse_matmul_bias_add,
+    ),
+    CanonicalizeRule(
+        name="normalize_conv_auto_pad",
+        family="attribute_normalization",
+        source_ops=("Conv",),
+        target="Conv(explicit pads)",
+        preconditions="auto_pad in (VALID, SAME_UPPER, SAME_LOWER) with known input and weight shapes",
+        apply=_rule_normalize_conv_auto_pad,
     ),
 ]
 

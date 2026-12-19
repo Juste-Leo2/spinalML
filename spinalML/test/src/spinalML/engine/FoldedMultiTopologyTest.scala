@@ -481,4 +481,64 @@ class FoldedMultiTopologyTest extends AnyFunSuite {
       timeoutCycles = 80000
     )
   }
+
+  test("GemmFolded: Conv2D symmetric padding=2 (5x5 SAME) and asymmetric pads=(1,1,2,2) bit-exact (I8)") {
+    val axiCfg = Axi4Config(addressWidth = 32, dataWidth = 128, idWidth = 4)
+    val engCfg = EngineConfig.tang20kCompact
+
+    def runPaddedCase(kSize: Int, outC: Int, pTop: Int, pLeft: Int, pBot: Int, pRight: Int, seed: Long): Unit = {
+      val hIn = 4; val wIn = 4; val inC = 2
+      val hOut = hIn + pTop + pBot - kSize + 1
+      val wOut = wIn + pLeft + pRight - kSize + 1
+      val graph = DagGraph(Seq(hIn, wIn, inC)) { x =>
+        if (pTop == pLeft && pLeft == pBot && pBot == pRight)
+          x.conv2d(outChannels = outC, kernelSize = kSize, padding = pTop)
+        else
+          x.conv2d(outChannels = outC, kernelSize = kSize, pads = Some((pTop, pLeft, pBot, pRight)))
+      }
+      val rng = new Random(seed)
+      val w = Seq.fill(outC * kSize * kSize * inC)(rng.nextInt(11) - 5)
+      val b = Seq.fill(outC)(rng.nextInt(9) - 4)
+      val m = Seq.fill(outC)(110)
+      val paramsMap = Map(0 -> FoldedLayerParams(weightsInt = w, biasesInt = b, scaleMuls = m, shift = 9))
+      val plan = FoldedPlanner.planGraph(I8(), graph, paramsMap, engCfg, axiCfg.dataWidth)
+      val blob = plan.buildWeightBlob(paramsMap, axiCfg.dataWidth)
+
+      val img = Array.fill(hIn, wIn, inC)(rng.nextInt(21) - 10)
+      val outLanesAligned = ((outC + engCfg.macK - 1) / engCfg.macK) * engCfg.macK
+      val golden = for (yo <- 0 until hOut; xo <- 0 until wOut; oc <- 0 until outLanesAligned) yield {
+        if (oc < outC) {
+          var acc = 0L
+          for (ky <- 0 until kSize; kx <- 0 until kSize; ic <- 0 until inC) {
+            val iy = yo + ky - pTop
+            val ix = xo + kx - pLeft
+            if (iy >= 0 && iy < hIn && ix >= 0 && ix < wIn) {
+              acc += img(iy)(ix)(ic).toLong * w(oc * kSize * kSize * inC + (ky * kSize + kx) * inC + ic).toLong
+            }
+          }
+          clampI8(refRneShift((acc + b(oc)) * m(oc).toLong, 9)).toDouble
+        } else {
+          0.0
+        }
+      }
+      val compiled = SimConfig.compile(
+        new Accelerator(
+          dataType = I8(), inputShape = graph.inputShape, modelGraph = Some(graph),
+          axiConfig = axiCfg, engineConfig = engCfg, foldedParams = paramsMap
+        )
+      )
+      UniversalTestHarness.run(
+        compiled = compiled,
+        weightsWords = bytesToWords(blob, 8),
+        imageWords = bytesToWords((for (y <- 0 until hIn; x <- 0 until wIn; c <- 0 until inC) yield img(y)(x)(c).toByte).toArray, 8),
+        expectedLogits = Some(golden),
+        imgBase = 0x10000L,
+        weightBase = 0x20000L,
+        timeoutCycles = 80000
+      )
+    }
+
+    runPaddedCase(kSize = 5, outC = 3, pTop = 2, pLeft = 2, pBot = 2, pRight = 2, seed = 0x5A3E5)
+    runPaddedCase(kSize = 4, outC = 2, pTop = 1, pLeft = 1, pBot = 2, pRight = 2, seed = 0xA51F4)
+  }
 }

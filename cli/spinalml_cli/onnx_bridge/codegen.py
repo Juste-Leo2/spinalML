@@ -164,14 +164,20 @@ def generate_model_scala(
                 if kh != kw:
                     raise ValueError(f"Conv2D ({node.name}) requires square kernel, got ({kh}, {kw})")
                 pads = node.attrs.get("pads", [0, 0, 0, 0])
-                if any(p != 0 for p in pads):
-                    warnings.append(f"Conv2D ({node.name}) pads={pads} ignored (LayerSpec Conv2D is valid-padded)")
+                if len(pads) == 4:
+                    p_top, p_left, p_bot, p_right = [int(v) for v in pads]
+                else:
+                    p_top = p_left = p_bot = p_right = 0
+                if p_top == p_left == p_bot == p_right:
+                    pad_arg = f", padding = {p_top}" if p_top != 0 else ""
+                else:
+                    pad_arg = f", pads = Some(({p_top}, {p_left}, {p_bot}, {p_right}))"
                 strides = node.attrs.get("strides", [1, 1])
                 if any(s != 1 for s in strides):
                     warnings.append(f"Conv2D ({node.name}) strides={strides} ignored (LayerSpec Conv2D uses stride=1)")
                 bias_arg = "" if has_bias else ", hasBias = false"
-                _emit_line(v, f"{in_var}.conv2d(outChannels = {out_c}, kernelSize = {kh}{bias_arg})")
-                out_sh = [in_sh[0] - kh + 1, in_sh[1] - kw + 1, out_c]
+                _emit_line(v, f"{in_var}.conv2d(outChannels = {out_c}, kernelSize = {kh}{bias_arg}{pad_arg})")
+                out_sh = [in_sh[0] + p_top + p_bot - kh + 1, in_sh[1] + p_left + p_right - kw + 1, out_c]
                 if weights is not None and np_mod is not None and w_name in weights:
                     w_hwc = np_mod.transpose(weights[w_name], (0, 2, 3, 1)).copy()
                     entry: Dict[str, Any] = {"w": w_hwc, "layout": "O_kH_kW_I"}
