@@ -653,6 +653,33 @@ def test_all_oracle(
     if code != 0:
         raise typer.Exit(code=code)
 
+@app.command(name="import")
+def import_onnx(
+    model: Optional[Path] = typer.Argument(None, help="Path to input .onnx model file"),
+    check: bool = typer.Option(False, "--check", help="Validate operator compatibility only (no codegen)"),
+    out: Optional[Path] = typer.Option(None, "-o", "--out", help="Output directory to write extracted SpinalML IR (<model>.ir.json)"),
+    engine: str = typer.Option("folded", "--engine", help="Target engine for compatibility checks: 'folded' or 'dataflow'"),
+    as_json: bool = typer.Option(False, "--json", help="Print report or catalog as JSON"),
+    catalog: bool = typer.Option(False, "--catalog", help="Show SpinalML coverage against all ONNX schemas installed in the managed env"),
+    no_shape_inference: bool = typer.Option(False, "--no-shape-inference", help="Skip onnx.shape_inference pass"),
+):
+    """
+    Parse an ONNX model into the SpinalML IR and verify operator compatibility.
+    Delegates ONNX loading to the managed Python venv (requirements/onnx.txt).
+    """
+    from .runners.onnx_import import run_onnx_import
+    code = run_onnx_import(
+        model_path=model,
+        check_only=check or (out is None),
+        out_dir=out,
+        engine=engine,
+        as_json=as_json,
+        catalog=catalog,
+        no_shape_inference=no_shape_inference,
+    )
+    if code != 0:
+        raise typer.Exit(code=code)
+
 @app.command()
 def build(
     src: Optional[Path] = typer.Argument(None, help="Source Verilog directory, single .v file, or .scala model [default: rtl/]"),
