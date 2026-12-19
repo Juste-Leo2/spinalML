@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Léonard Adamo (Juste-Leo2) - SPDX-License-Identifier: MIT
 
-"""Tests for the ONNX -> SpinalML IR bridge and compatibility checker."""
+"""Tests for the ONNX -> SpinalML IR bridge, checker, DagGraph codegen, and ORT parity."""
 
 from pathlib import Path
 import sys
@@ -18,10 +18,16 @@ from spinalml_cli.onnx_bridge import (  # noqa: E402
     check_graph,
     compute_catalog_coverage,
     format_report_text,
+    generate_model_scala,
 )
-from spinalml_cli.onnx_bridge.parser import get_onnx_catalog, parse_onnx_file  # noqa: E402
+from spinalml_cli.onnx_bridge.parser import (  # noqa: E402
+    extract_onnx_weights,
+    get_onnx_catalog,
+    parse_onnx_file,
+)
 
 onnx = pytest.importorskip("onnx")
+ort = pytest.importorskip("onnxruntime")
 from onnx import TensorProto, helper, numpy_helper  # noqa: E402
 
 
@@ -32,6 +38,11 @@ def _save_model(tmp_path: Path, name: str, nodes, inputs, outputs, inits=()):
     path = tmp_path / f"{name}.onnx"
     onnx.save(model, str(path))
     return path
+
+
+def _ort_run(path: Path, inputs: dict) -> np.ndarray:
+    sess = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+    return sess.run(None, inputs)[0]
 
 
 def test_catalog_coverage_reports_real_onnx_schemas():
@@ -49,13 +60,13 @@ def test_compatible_cnn_concat_graph_and_engine_rules(tmp_path: Path):
     w2 = numpy_helper.from_array(np.zeros((5, 3, 1, 1), dtype=np.float32), name="w2")
     x = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 3, 4, 4])
     y = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 8, 4, 4])
-    # Channel-axis Concat (axis=-1 on rank-4)
+    # True ONNX NCHW channel concatenation uses axis=1 (maps to SpinalML NHWC axis=-1)
     nodes = [
         helper.make_node("Conv", ["x", "w1"], ["c1"], name="conv_a", kernel_shape=[1, 1]),
         helper.make_node("Relu", ["c1"], ["r1"], name="relu_a"),
         helper.make_node("Conv", ["x", "w2"], ["c2"], name="conv_b", kernel_shape=[1, 1]),
         helper.make_node("Dropout", ["c2"], ["d2"], name="drop_b"),
-        helper.make_node("Concat", ["r1", "d2"], ["y"], name="cat_ch", axis=-1),
+        helper.make_node("Concat", ["r1", "d2"], ["y"], name="cat_ch", axis=1),
     ]
     path = _save_model(tmp_path, "cnn_concat", nodes, [x], [y], inits=[w1, w2])
     ir = parse_onnx_file(path)
@@ -74,6 +85,15 @@ def test_compatible_cnn_concat_graph_and_engine_rules(tmp_path: Path):
     rep_dataflow = check_graph(loaded, engine="dataflow")
     assert not rep_dataflow.ok
     assert any("folded" in e for e in rep_dataflow.errors)
+
+    cg = generate_model_scala(loaded, weights=extract_onnx_weights(path))
+    assert "DagGraph(inputShape)" in cg.scala_code
+    assert ".concat(" in cg.scala_code
+    assert "axis = -1" in cg.scala_code
+    assert cg.input_shape == [4, 4, 3]
+    assert cg.output_shape == [4, 4, 8]
+    # Dropout was folded away -> 4 real layers (conv, relu, conv, concat)
+    assert cg.layer_count == 4
 
 
 def test_incompatible_graph_reports_all_missing_ops_and_constraints(tmp_path: Path):
@@ -97,3 +117,109 @@ def test_incompatible_graph_reports_all_missing_ops_and_constraints(tmp_path: Pa
     assert by_op["Gelu"] == OpStatus.UNSUPPORTED
     assert by_op["Gather"] == OpStatus.UNSUPPORTED
     assert any("group=4" in e for e in rep.errors)
+
+
+def test_mlp_residual_codegen_matches_ort_numeric(tmp_path: Path):
+    rng = np.random.default_rng(7)
+    w1 = rng.normal(size=(8, 4)).astype(np.float32)
+    b1 = rng.normal(size=(8,)).astype(np.float32)
+    w2 = rng.normal(size=(8, 8)).astype(np.float32)
+    b2 = rng.normal(size=(8,)).astype(np.float32)
+
+    x_val = rng.normal(size=(1, 4)).astype(np.float32)
+    x = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])
+    y = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 8])
+    nodes = [
+        helper.make_node("Gemm", ["x", "w1", "b1"], ["h1"], transB=1),
+        helper.make_node("Relu", ["h1"], ["r1"]),
+        helper.make_node("Gemm", ["r1", "w2", "b2"], ["h2"], transB=1),
+        helper.make_node("Add", ["r1", "h2"], ["y"]),
+    ]
+    path = _save_model(
+        tmp_path,
+        "mlp_res",
+        nodes,
+        [x],
+        [y],
+        inits=[
+            numpy_helper.from_array(w1, "w1"),
+            numpy_helper.from_array(b1, "b1"),
+            numpy_helper.from_array(w2, "w2"),
+            numpy_helper.from_array(b2, "b2"),
+        ],
+    )
+    ort_out = _ort_run(path, {"x": x_val})
+
+    ir = parse_onnx_file(path)
+    assert check_graph(ir, engine="folded").ok
+    cg = generate_model_scala(ir, weights=extract_onnx_weights(path))
+    assert " + " in cg.scala_code
+    assert cg.layer_count == 4
+
+    # Replay using SpinalML-layout weights exported by codegen
+    r1 = np.maximum(x_val @ cg.layer_weights[0]["w"].T + cg.layer_weights[0]["b"], 0.0)
+    h2 = r1 @ cg.layer_weights[2]["w"].T + cg.layer_weights[2]["b"]
+    spinal_out = r1 + h2
+    assert np.max(np.abs(ort_out - spinal_out)) < 1e-5
+
+
+def test_cnn_pool_flatten_linear_weight_layout_matches_ort(tmp_path: Path):
+    """Verifies NCHW->HWC Conv2D + CHW->HWC Flatten permutation folded into Linear matches ORT."""
+    rng = np.random.default_rng(19)
+    wc = rng.normal(size=(3, 2, 3, 3)).astype(np.float32)  # [O, I, kH, kW]
+    bc = rng.normal(size=(3,)).astype(np.float32)
+    # Input [1, 2, 6, 6] -> Conv(3x3) [1, 3, 4, 4] -> MaxPool(2x2, s=2) [1, 3, 2, 2] -> Flatten [1, 12]
+    wf = rng.normal(size=(5, 12)).astype(np.float32)
+    bf = rng.normal(size=(5,)).astype(np.float32)
+    x_nchw = rng.normal(size=(1, 2, 6, 6)).astype(np.float32)
+
+    x = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 2, 6, 6])
+    y = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 5])
+    nodes = [
+        helper.make_node("Conv", ["x", "wc", "bc"], ["c1"], kernel_shape=[3, 3]),
+        helper.make_node("Relu", ["c1"], ["r1"]),
+        helper.make_node("MaxPool", ["r1"], ["p1"], kernel_shape=[2, 2], strides=[2, 2]),
+        helper.make_node("Flatten", ["p1"], ["f1"], axis=1),
+        helper.make_node("Gemm", ["f1", "wf", "bf"], ["y"], transB=1),
+    ]
+    path = _save_model(
+        tmp_path,
+        "cnn_flat",
+        nodes,
+        [x],
+        [y],
+        inits=[
+            numpy_helper.from_array(wc, "wc"),
+            numpy_helper.from_array(bc, "bc"),
+            numpy_helper.from_array(wf, "wf"),
+            numpy_helper.from_array(bf, "bf"),
+        ],
+    )
+    ort_out = _ort_run(path, {"x": x_nchw})
+
+    ir = parse_onnx_file(path)
+    assert check_graph(ir, engine="folded").ok
+    cg = generate_model_scala(ir, weights=extract_onnx_weights(path))
+    assert ".conv2d(outChannels = 3, kernelSize = 3)" in cg.scala_code
+    assert ".maxPool2d(poolSize = 2, stride = 2)" in cg.scala_code
+    assert ".flatten()" in cg.scala_code
+    assert ".linear(outFeatures = 5)" in cg.scala_code
+
+    # Replay in SpinalML HWC layout using codegen's exported weights
+    x_hwc = np.transpose(x_nchw[0], (1, 2, 0))  # [6, 6, 2]
+    w_hwc = cg.layer_weights[0]["w"]             # [3, 3, 3, 2]
+    b_c = cg.layer_weights[0]["b"]
+    c_out = np.zeros((4, 4, 3), dtype=np.float32)
+    for hy in range(4):
+        for hx in range(4):
+            patch = x_hwc[hy:hy + 3, hx:hx + 3, :]
+            for oc in range(3):
+                c_out[hy, hx, oc] = np.sum(patch * w_hwc[oc]) + b_c[oc]
+    r_out = np.maximum(c_out, 0.0)
+    p_out = np.zeros((2, 2, 3), dtype=np.float32)
+    for py in range(2):
+        for px in range(2):
+            p_out[py, px] = r_out[py * 2:py * 2 + 2, px * 2:px * 2 + 2].max(axis=(0, 1))
+    flat_hwc = p_out.reshape(1, -1)
+    spinal_out = flat_hwc @ cg.layer_weights[4]["w"].T + cg.layer_weights[4]["b"]
+    assert np.max(np.abs(ort_out - spinal_out)) < 1e-5

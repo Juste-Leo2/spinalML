@@ -92,13 +92,19 @@ def _check_node_constraints(
         if in_shape:
             rank = len(in_shape)
             eff_axis = rank + axis if axis < 0 else axis
-            if eff_axis not in (0, rank - 1):
-                errors.append(f"{label}: Concat axis={axis} unsupported for rank {rank} (only 0 or -1/{rank - 1})")
+            # ONNX NCHW (rank=4) / NCL (rank=3): axis=1 is channel (maps to SpinalML axis=-1).
+            # ONNX rank <= 2: axis=0 or last axis (rank - 1).
+            is_ch_axis = (rank in (3, 4) and eff_axis == 1) or (rank == 2 and eff_axis == 1)
+            is_axis0 = (eff_axis == 0)
+            if is_ch_axis or is_axis0:
+                if is_ch_axis and engine == "dataflow":
+                    errors.append(f"{label}: Concat on channel/last axis ({axis}) requires engine 'folded' (not 'dataflow')")
+                    ok = False
+            else:
+                expected = "0 or channel (1)" if rank in (3, 4) else f"0 or -1/{rank - 1}"
+                errors.append(f"{label}: Concat axis={axis} unsupported for rank {rank} (expected {expected})")
                 ok = False
-            elif eff_axis == rank - 1 and rank > 1 and engine == "dataflow":
-                errors.append(f"{label}: Concat on channel/last axis ({axis}) requires engine 'folded' (not 'dataflow')")
-                ok = False
-        elif axis not in (0, -1):
+        elif axis not in (0, 1, -1):
             warnings.append(f"{label}: shape unknown, cannot verify Concat axis={axis}")
     elif node.op == "Conv":
         group = node.attrs.get("group", 1)

@@ -206,3 +206,12 @@ def parse_onnx_file(path: Path, run_shape_inference: bool = True) -> SpinalIrGra
 
     opsets = {(imp.domain or "ai.onnx"): int(imp.version) for imp in model.opset_import}
     return _parse_graph(onnx, model.graph, opset_imports=opsets, warnings=warnings)
+
+
+def extract_onnx_weights(path: Path) -> Dict[str, Any]:
+    """Load all initializer tensors from an ONNX file as a {name: numpy.ndarray} dict."""
+    onnx = _require_onnx()
+    from onnx import numpy_helper  # type: ignore
+
+    model = onnx.load(str(path), load_external_data=True)
+    return {init.name: numpy_helper.to_array(init) for init in model.graph.initializer}

@@ -656,23 +656,27 @@ def test_all_oracle(
 @app.command(name="import")
 def import_onnx(
     model: Optional[Path] = typer.Argument(None, help="Path to input .onnx model file"),
-    check: bool = typer.Option(False, "--check", help="Validate operator compatibility only (no codegen)"),
-    out: Optional[Path] = typer.Option(None, "-o", "--out", help="Output directory to write extracted SpinalML IR (<model>.ir.json)"),
+    check: bool = typer.Option(False, "--check", help="Validate operator compatibility only (skip Model.scala/weight export)"),
+    out: Optional[Path] = typer.Option(None, "-o", "--out", help="Output directory for IR, Model.scala, and extracted weights"),
     engine: str = typer.Option("folded", "--engine", help="Target engine for compatibility checks: 'folded' or 'dataflow'"),
+    dtype: str = typer.Option("I8", "--dtype", help="Target SpinalML dtype for generated Model.scala ('I8', 'I16', 'BF16', 'I4')"),
+    package: str = typer.Option("imported", "--package", help="Scala package name for generated Model.scala"),
     as_json: bool = typer.Option(False, "--json", help="Print report or catalog as JSON"),
     catalog: bool = typer.Option(False, "--catalog", help="Show SpinalML coverage against all ONNX schemas installed in the managed env"),
     no_shape_inference: bool = typer.Option(False, "--no-shape-inference", help="Skip onnx.shape_inference pass"),
 ):
     """
-    Parse an ONNX model into the SpinalML IR and verify operator compatibility.
+    Parse an ONNX model into the SpinalML IR, check compatibility, and emit Model.scala (DagGraph) + weights.
     Delegates ONNX loading to the managed Python venv (requirements/onnx.txt).
     """
     from .runners.onnx_import import run_onnx_import
     code = run_onnx_import(
         model_path=model,
-        check_only=check or (out is None),
+        check_only=check,
         out_dir=out,
         engine=engine,
+        dtype=dtype,
+        package_name=package,
         as_json=as_json,
         catalog=catalog,
         no_shape_inference=no_shape_inference,

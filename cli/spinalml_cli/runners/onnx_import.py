@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Léonard Adamo (Juste-Leo2) - SPDX-License-Identifier: MIT
 
-"""Runner for `spinalML import <model.onnx>` delegating ONNX parsing to the managed venv."""
+"""Runner for `spinalML import <model.onnx>` delegating ONNX parsing/codegen to the managed venv."""
 
 from __future__ import annotations
 
@@ -51,11 +51,13 @@ def run_onnx_import(
     check_only: bool = True,
     out_dir: Optional[Path] = None,
     engine: str = "folded",
+    dtype: str = "I8",
+    package_name: str = "imported",
     as_json: bool = False,
     catalog: bool = False,
     no_shape_inference: bool = False,
 ) -> int:
-    """Validate an ONNX model (or dump the ONNX catalog) using the managed Python env."""
+    """Validate an ONNX model, generate IR/Model.scala/weights, or dump the ONNX catalog."""
     py_bin = find_python_interpreter()
     if not py_bin:
         console.print("[bold red]Error:[/] Managed Python venv not found. Run 'spinalml setup' first.")
@@ -107,27 +109,80 @@ def run_onnx_import(
         console.print(f"[bold red]Error:[/] ONNX file not found: {resolved_model}")
         return 1
 
-    ir_out: Optional[Path] = None
+    resolved_out: Optional[Path] = None
     if out_dir is not None:
         resolved_out = out_dir if out_dir.is_absolute() else (Path.cwd() / out_dir).resolve()
-        ir_out = resolved_out / f"{resolved_model.stem}.ir.json"
 
     req = {
         "model": str(resolved_model),
         "engine": engine,
-        "ir_out": str(ir_out) if ir_out else "",
+        "dtype": dtype,
+        "package_name": package_name,
+        "out_dir": str(resolved_out) if resolved_out else "",
+        "codegen": (resolved_out is not None) and (not check_only),
         "shape_inference": not no_shape_inference,
+        "stem": resolved_model.stem,
     }
-    script = (
-        "import json, sys; from pathlib import Path; "
-        "from spinalml_cli.onnx_bridge.parser import parse_onnx_file; "
-        "from spinalml_cli.onnx_bridge.checker import check_graph, format_report_text; "
-        "req = json.loads(sys.argv[1]); "
-        "g = parse_onnx_file(Path(req['model']), run_shape_inference=req['shape_inference']); "
-        "if req['ir_out']: g.save_json(Path(req['ir_out'])); "
-        "rep = check_graph(g, engine=req['engine']); "
-        "print(json.dumps({'ok': rep.ok, 'report': rep.to_dict(), 'text': format_report_text(rep)}))"
-    )
+    script = r"""
+import json, sys
+from pathlib import Path
+import numpy as np
+from spinalml_cli.onnx_bridge.parser import parse_onnx_file, extract_onnx_weights
+from spinalml_cli.onnx_bridge.checker import check_graph, format_report_text
+from spinalml_cli.onnx_bridge.codegen import generate_model_scala
+
+req = json.loads(sys.argv[1])
+g = parse_onnx_file(Path(req["model"]), run_shape_inference=req["shape_inference"])
+rep = check_graph(g, engine=req["engine"])
+artifacts = {}
+codegen_warnings = []
+
+if req["out_dir"]:
+    out_d = Path(req["out_dir"])
+    out_d.mkdir(parents=True, exist_ok=True)
+    ir_path = out_d / f"{req['stem']}.ir.json"
+    g.save_json(ir_path)
+    artifacts["ir"] = str(ir_path)
+
+    if req["codegen"] and rep.ok:
+        weights = extract_onnx_weights(Path(req["model"]))
+        eng_arg = "dataflow" if req["engine"].lower().startswith("dataflow") else "folded-compact"
+        cg = generate_model_scala(
+            g,
+            weights=weights,
+            package_name=req["package_name"],
+            class_name="Model",
+            dtype=req["dtype"],
+            engine=eng_arg,
+        )
+        scala_path = out_d / "Model.scala"
+        scala_path.write_text(cg.scala_code, encoding="utf-8")
+        artifacts["scala"] = str(scala_path)
+        codegen_warnings = cg.warnings
+
+        if cg.layer_weights:
+            npz_dict = {}
+            manifest = {}
+            for lidx, entry in cg.layer_weights.items():
+                manifest[str(lidx)] = {"layout": entry["layout"], "has_bias": "b" in entry}
+                npz_dict[f"layer_{lidx}_w"] = entry["w"]
+                if "b" in entry:
+                    npz_dict[f"layer_{lidx}_b"] = entry["b"]
+            w_path = out_d / f"{req['stem']}.weights.npz"
+            np.savez(w_path, **npz_dict)
+            m_path = out_d / f"{req['stem']}.weights.json"
+            m_path.write_text(json.dumps({"input_shape": cg.input_shape, "output_shape": cg.output_shape, "layers": manifest}, indent=2), encoding="utf-8")
+            artifacts["weights"] = str(w_path)
+            artifacts["manifest"] = str(m_path)
+
+print(json.dumps({
+    "ok": rep.ok,
+    "report": rep.to_dict(),
+    "text": format_report_text(rep),
+    "artifacts": artifacts,
+    "codegen_warnings": codegen_warnings,
+}))
+"""
     res = subprocess.run(
         [py_bin, "-c", script, json.dumps(req)],
         cwd=str(get_active_framework_root()),
@@ -141,11 +196,11 @@ def run_onnx_import(
 
     payload = json.loads(res.stdout)
     if as_json:
-        print(json.dumps(payload["report"], indent=2))
+        print(json.dumps(payload, indent=2))
     else:
         print(payload["text"])
-        if ir_out:
-            print(f"IR written : {ir_out}")
-        if not check_only:
-            print("Note       : Scala/DagGraph codegen is step 2; run with --check or -o <dir> for IR export.")
+        for w in payload.get("codegen_warnings", []):
+            print(f"  [WARN] {w}")
+        for k, v in payload.get("artifacts", {}).items():
+            print(f"{k.upper():<10} : {v}")
     return 0 if payload["ok"] else 1
