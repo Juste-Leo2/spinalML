@@ -616,7 +616,6 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
   val subCnt   = Reg(UInt(aSubW bits)) init (0)
   val wordBuf  = Vec(Reg(Bits(elemBits bits)) init (0), macK)
   val auxBuf   = Vec(Reg(Bits(elemBits bits)) init (0), macK)
-  val phase    = Reg(UInt(3 bits)) init (0)
   val wbAddr   = Reg(UInt(sramAddrW bits)) init (0)
   val wbRow    = Reg(UInt(sramAddrW bits)) init (0)
   val wordsLeft = Reg(UInt(sramAddrW + 2 bits)) init (0)
@@ -653,6 +652,17 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
   val tileNormK     = RegInit(False)
   val tileNormM     = RegInit(False)
   val gemmPhase     = Reg(UInt(3 bits)) init (5)
+  val loadPhase     = Reg(UInt(2 bits)) init (0)
+  val vpuAluPhase   = Reg(UInt(3 bits)) init (0)
+  val vpuSfuPhase   = Reg(UInt(3 bits)) init (0)
+  val poolPhase     = Reg(UInt(3 bits)) init (0)
+  val lnLoadPhase   = Reg(UInt(2 bits)) init (0)
+  val rowNormPhase  = Reg(UInt(3 bits)) init (0)
+  val compactPhase  = Reg(UInt(2 bits)) init (0)
+  val concatPhase   = Reg(UInt(2 bits)) init (0)
+  val spillStorePhase = Reg(UInt(3 bits)) init (0)
+  val spillLoadPhase  = Reg(UInt(2 bits)) init (0)
+  val emitPhase     = Reg(UInt(3 bits)) init (0)
   val tileHasNextK  = RegInit(False)
   val tileHasNextM  = RegInit(False)
   val tileHasNextN  = RegInit(False)
@@ -691,7 +701,7 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
 
     val stateLoadInput: State = new State {
       onEntry {
-        cntA := 0; a32Cnt := 0; phase := 0
+        cntA := 0; a32Cnt := 0; loadPhase := 0
         if (inDenseUnpack) {
           inElemSub := 0; inChanCnt := 0; inSubK := 0; inElemDone := 0
           inWordBuf.foreach(_ := 0)
@@ -716,13 +726,13 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
           if (!inDenseUnpack) {
             val total32    = U(plan.inputWords * a32PerWord, 20 bits)
             val totalBeats = ((total32 +^ U(axiChunksPerBeat - 1)) / U(axiChunksPerBeat)).resize(17 bits)
-            when(phase === 0) {
+            when(loadPhase === 0) {
               axiReader.io.cmd.valid         := !rBufValid
               axiReader.io.cmd.payload.addr  := io.inputDdrAddr
               axiReader.io.cmd.payload.beats := totalBeats
-              when(axiReader.io.cmd.fire) { phase := 1 }
+              when(axiReader.io.cmd.fire) { loadPhase := 1 }
             } otherwise {
-              when(phase === 1) {
+              when(loadPhase === 1) {
                 read32Stream.ready := True
                 when(read32Stream.fire) {
                   if (a32PerWord == 1) {
@@ -731,7 +741,7 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
                     aWrAddr := (U(plan.inputBaseWord, sramAddrW bits) + cntA.resize(sramAddrW)).resize(sramAddrW)
                     val nc = cntA + 1
                     cntA := nc
-                    when(nc === targetWords.resized) { phase := 2 }
+                    when(nc === targetWords.resized) { loadPhase := 2 }
                   } else {
                     a32Buf(a32Cnt.resized) := read32Stream.payload
                     when(a32Cnt === U(a32PerWord - 1)) {
@@ -744,14 +754,14 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
                       aWrAddr := (U(plan.inputBaseWord, sramAddrW bits) + cntA.resize(sramAddrW)).resize(sramAddrW)
                       val nc = cntA + 1
                       cntA := nc
-                      when(nc === targetWords.resized) { phase := 2 }
+                      when(nc === targetWords.resized) { loadPhase := 2 }
                     } otherwise {
                       a32Cnt := a32Cnt + 1
                     }
                   }
                 }
               }
-              when(phase === 2 && !axiReader.io.axi.ar.valid && axiReader.io.cmd.ready) {
+              when(loadPhase === 2 && !axiReader.io.axi.ar.valid && axiReader.io.cmd.ready) {
                 rBufValid := False
                 rChunkIdx := 0
                 goto(stateFetchInstr)
@@ -760,12 +770,12 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
           } else {
             val total32Val = (inDenseElems * elemBits + 31) / 32
             val totalBeats = U((total32Val + axiChunksPerBeat - 1) / axiChunksPerBeat, 17 bits)
-            when(phase === 0) {
+            when(loadPhase === 0) {
               axiReader.io.cmd.valid         := !rBufValid
               axiReader.io.cmd.payload.addr  := io.inputDdrAddr
               axiReader.io.cmd.payload.beats := totalBeats
-              when(axiReader.io.cmd.fire) { phase := 1 }
-            } elsewhen(phase === 1) {
+              when(axiReader.io.cmd.fire) { loadPhase := 1 }
+            } elsewhen(loadPhase === 1) {
               when(read32Stream.valid) {
                 val elBits = if (elemsPer32 == 1) read32Stream.payload(0, elemBits bits)
                              else read32Stream.payload.subdivideIn(elemBits bits)(inElemSub.resized)
@@ -796,7 +806,7 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
                 if (elemsPer32 > 1) {
                   inElemSub := Mux(inElemSub === U(elemsPer32 - 1), U(0, inElemSub.getWidth bits), inElemSub + 1)
                 }
-                when(allDone) { phase := 2 }
+                when(allDone) { loadPhase := 2 }
               }
             } otherwise {
               when(!axiReader.io.axi.ar.valid && axiReader.io.cmd.ready) {
@@ -1127,7 +1137,7 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
     // VPU ALU (Add / Relu / LeakyReLU / Abs / Mul / Sub) across SRAM_A words
     // -------------------------------------------------------------------------
     val stateExecVpuAlu: State = new State {
-      onEntry { cntA := 0; subCnt := 0; phase := 0 }
+      onEntry { cntA := 0; subCnt := 0; vpuAluPhase := 0 }
       whenIsActive {
         vpuOpt.foreach { vpu =>
           val isBinary = (if (prof.vecCfg.aluCfg.has(VecAluOp.Add)) instrReg.vpuSubOp === prof.vecCfg.aluCfg.opIndex(VecAluOp.Add) else False) ||
@@ -1135,7 +1145,7 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
                          (if (prof.vecCfg.aluCfg.has(VecAluOp.Mul)) instrReg.vpuSubOp === prof.vecCfg.aluCfg.opIndex(VecAluOp.Mul) else False)
           val subsPerWord = macK / vecLanes
 
-          when(phase === 0) {
+          when(vpuAluPhase === 0) {
             vpu.io.cmd.valid               := True
             vpu.io.cmd.payload.mode        := VectorCoreModeCode.ALU
             vpu.io.cmd.payload.aluOpId     := instrReg.vpuSubOp.resized
@@ -1143,27 +1153,27 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
             vpu.io.cmd.payload.rowElems    := U(macK).resized
             vpu.io.cmd.payload.shift       := instrReg.shift.resized
             vpu.io.cmd.payload.acrossLanes := False
-            when(vpu.io.cmd.fire) { phase := 1 }
-          } elsewhen(phase === 1) {
+            when(vpu.io.cmd.fire) { vpuAluPhase := 1 }
+          } elsewhen(vpuAluPhase === 1) {
             // Read A word
             aRdEn   := True
             aRdAddr := (instrReg.aBaseWord + cntA.resize(sramAddrW)).resize(sramAddrW)
-            phase   := Mux(isBinary, U(2, 3 bits), U(3, 3 bits))
-          } elsewhen(phase === 2) {
+            vpuAluPhase := Mux(isBinary, U(2, 3 bits), U(3, 3 bits))
+          } elsewhen(vpuAluPhase === 2) {
             // Latch A word, read B word
             wordBuf := sramARdRaw
             aRdEn   := True
             aRdAddr := (instrReg.srcBBaseWord + cntA.resize(sramAddrW)).resize(sramAddrW)
-            phase   := 4
-          } elsewhen(phase === 3) {
-            wordBuf := sramARdRaw
-            subCnt  := 0
-            phase   := 5
-          } elsewhen(phase === 4) {
-            auxBuf  := sramARdRaw
-            subCnt  := 0
-            phase   := 5
-          } elsewhen(phase === 5) {
+            vpuAluPhase := 4
+          } elsewhen(vpuAluPhase === 3) {
+            wordBuf     := sramARdRaw
+            subCnt      := 0
+            vpuAluPhase := 5
+          } elsewhen(vpuAluPhase === 4) {
+            auxBuf      := sramARdRaw
+            subCnt      := 0
+            vpuAluPhase := 5
+          } elsewhen(vpuAluPhase === 5) {
             // Feed `subsPerWord` slices to VPU, capture output slices
             vpu.io.inX.valid    := True
             vpu.io.inAuxA.valid := isBinary
@@ -1172,8 +1182,8 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
               vpu.io.inX.payload(l).assignFromBits(wordBuf(idx))
               vpu.io.inAuxA.payload(l).assignFromBits(auxBuf(idx))
             }
-            when(vpu.io.inX.fire && (!isBinary || vpu.io.inAuxA.fire)) { phase := 6 }
-          } elsewhen(phase === 6) {
+            when(vpu.io.inX.fire && (!isBinary || vpu.io.inAuxA.fire)) { vpuAluPhase := 6 }
+          } elsewhen(vpuAluPhase === 6) {
             vpu.io.out.ready := True
             when(vpu.io.out.fire) {
               val nextW = Vec(Bits(elemBits bits), macK)
@@ -1190,16 +1200,16 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
                 val nw = cntA + 1
                 cntA := nw
                 when(nw === instrReg.totalWords.resized) {
-                  phase := 7
+                  vpuAluPhase := 7
                 } otherwise {
-                  phase := 1
+                  vpuAluPhase := 1
                 }
               } otherwise {
-                subCnt := subCnt + 1
-                phase  := 5
+                subCnt      := subCnt + 1
+                vpuAluPhase := 5
               }
             }
-          } elsewhen(phase === 7) {
+          } elsewhen(vpuAluPhase === 7) {
             when(!vpu.io.busy) {
               pc := pc + 1
               goto(stateFetchInstr)
@@ -1213,33 +1223,33 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
     // VPU SFU (Sigmoid / Tanh / Exp / Log / Sqrt) across SRAM_A words
     // -------------------------------------------------------------------------
     val stateExecVpuSfu: State = new State {
-      onEntry { cntA := 0; subCnt := 0; phase := 0 }
+      onEntry { cntA := 0; subCnt := 0; vpuSfuPhase := 0 }
       whenIsActive {
         vpuOpt.foreach { vpu =>
           val subsPerWord = macK / vecLanes
-          when(phase === 0) {
+          when(vpuSfuPhase === 0) {
             vpu.io.cmd.valid             := True
             vpu.io.cmd.payload.mode      := VectorCoreModeCode.SFU
             vpu.io.cmd.payload.sfuFuncId := instrReg.vpuSubOp.resized
             vpu.io.cmd.payload.numRows   := instrReg.totalWords.resized
             vpu.io.cmd.payload.rowElems  := U(macK).resized
-            when(vpu.io.cmd.fire) { phase := 1 }
-          } elsewhen(phase === 1) {
-            aRdEn   := True
-            aRdAddr := (instrReg.aBaseWord + cntA.resize(sramAddrW)).resize(sramAddrW)
-            phase   := 2
-          } elsewhen(phase === 2) {
-            wordBuf := sramARdRaw
-            subCnt  := 0
-            phase   := 3
-          } elsewhen(phase === 3) {
+            when(vpu.io.cmd.fire) { vpuSfuPhase := 1 }
+          } elsewhen(vpuSfuPhase === 1) {
+            aRdEn       := True
+            aRdAddr     := (instrReg.aBaseWord + cntA.resize(sramAddrW)).resize(sramAddrW)
+            vpuSfuPhase := 2
+          } elsewhen(vpuSfuPhase === 2) {
+            wordBuf     := sramARdRaw
+            subCnt      := 0
+            vpuSfuPhase := 3
+          } elsewhen(vpuSfuPhase === 3) {
             vpu.io.inX.valid := True
             for (l <- 0 until vecLanes) {
               val idx = (subCnt.resize(log2Up(macK + 1)) * U(vecLanes) + U(l)).resize(log2Up(macK max 2))
               vpu.io.inX.payload(l).assignFromBits(wordBuf(idx))
             }
-            when(vpu.io.inX.fire) { phase := 4 }
-          } elsewhen(phase === 4) {
+            when(vpu.io.inX.fire) { vpuSfuPhase := 4 }
+          } elsewhen(vpuSfuPhase === 4) {
             vpu.io.out.ready := True
             when(vpu.io.out.fire) {
               val nextW = Vec(Bits(elemBits bits), macK)
@@ -1256,16 +1266,16 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
                 val nw = cntA + 1
                 cntA := nw
                 when(nw === instrReg.totalWords.resized) {
-                  phase := 5
+                  vpuSfuPhase := 5
                 } otherwise {
-                  phase := 1
+                  vpuSfuPhase := 1
                 }
               } otherwise {
-                subCnt := subCnt + 1
-                phase  := 3
+                subCnt      := subCnt + 1
+                vpuSfuPhase := 3
               }
             }
-          } elsewhen(phase === 5) {
+          } elsewhen(vpuSfuPhase === 5) {
             when(!vpu.io.busy) {
               pc := pc + 1
               goto(stateFetchInstr)
@@ -1279,7 +1289,7 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
     // POOL2D / POOL1D directly over SRAM_A via ReducePool (zero LineBuffer2D)
     // -------------------------------------------------------------------------
     val stateExecPool2d: State = new State {
-      onEntry { poolY := 0; poolX := 0; poolCC := 0; subCnt := 0; poolKy := 0; poolKx := 0; phase := 0 }
+      onEntry { poolY := 0; poolX := 0; poolCC := 0; subCnt := 0; poolKy := 0; poolKx := 0; poolPhase := 0 }
       whenIsActive {
         vpuOpt.foreach { vpu =>
           val subsPerWord = macK / vecLanes
@@ -1288,7 +1298,7 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
           val redKindMax  = if (prof.vecCfg.reduceCfg.kinds.contains(ReduceOpKind.Max)) prof.vecCfg.reduceCfg.kindIndex(ReduceOpKind.Max) else 0
           val redKindSum  = if (prof.vecCfg.reduceCfg.kinds.contains(ReduceOpKind.Sum)) prof.vecCfg.reduceCfg.kindIndex(ReduceOpKind.Sum) else 0
 
-          when(phase === 0) {
+          when(poolPhase === 0) {
             vpu.io.cmd.valid               := True
             vpu.io.cmd.payload.mode        := VectorCoreModeCode.REDUCE
             vpu.io.cmd.payload.redKindId   := Mux(isAvgOp, U(redKindSum, prof.vecCfg.reduceCfg.kindIdW bits), U(redKindMax, prof.vecCfg.reduceCfg.kindIdW bits))
@@ -1296,15 +1306,15 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
             vpu.io.cmd.payload.rowElems    := kTotalElems
             vpu.io.cmd.payload.shift       := instrReg.shift.resized
             vpu.io.cmd.payload.acrossLanes := False
-            when(vpu.io.cmd.fire) { poolKy := 0; poolKx := 0; phase := 1 }
-          } elsewhen(phase === 1) {
+            when(vpu.io.cmd.fire) { poolKy := 0; poolKx := 0; poolPhase := 1 }
+          } elsewhen(poolPhase === 1) {
             val iy = (poolY * instrReg.poolStride + poolKy).resize(prof.addrCfg.hInW)
             val ix = (poolX * instrReg.poolStride + poolKx).resize(prof.addrCfg.wInW)
-            aRdEn   := True
-            aRdAddr := (instrReg.aBaseWord + (iy * instrReg.wordsPerRow).resize(sramAddrW) +
-                       (ix * instrReg.cChunks).resize(sramAddrW) + poolCC.resize(sramAddrW)).resize(sramAddrW)
-            phase := 2
-          } elsewhen(phase === 2) {
+            aRdEn     := True
+            aRdAddr   := (instrReg.aBaseWord + (iy * instrReg.wordsPerRow).resize(sramAddrW) +
+                         (ix * instrReg.cChunks).resize(sramAddrW) + poolCC.resize(sramAddrW)).resize(sramAddrW)
+            poolPhase := 2
+          } elsewhen(poolPhase === 2) {
             vpu.io.inX.valid := True
             for (l <- 0 until vecLanes) {
               val idx = (subCnt.resize(log2Up(macK + 1)) * U(vecLanes) + U(l)).resize(log2Up(macK max 2))
@@ -1314,18 +1324,18 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
               when(poolKx === (instrReg.kW - 1).resized) {
                 poolKx := 0
                 when(poolKy === (instrReg.kH - 1).resized) {
-                  poolKy := 0
-                  phase  := 3
+                  poolKy    := 0
+                  poolPhase := 3
                 } otherwise {
-                  poolKy := poolKy + 1
-                  phase  := 1
+                  poolKy    := poolKy + 1
+                  poolPhase := 1
                 }
               } otherwise {
-                poolKx := poolKx + 1
-                phase  := 1
+                poolKx    := poolKx + 1
+                poolPhase := 1
               }
             }
-          } elsewhen(phase === 3) {
+          } elsewhen(poolPhase === 3) {
             vpu.io.out.ready := True
             when(vpu.io.out.fire) {
               val nextW = Vec(Bits(elemBits bits), macK)
@@ -1347,25 +1357,25 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
                   when(poolX === (instrReg.wOut - 1).resized) {
                     poolX := 0
                     when(poolY === (instrReg.hOut - 1).resized) {
-                      phase := 4
+                      poolPhase := 4
                     } otherwise {
-                      poolY := poolY + 1
-                      phase := 0
+                      poolY     := poolY + 1
+                      poolPhase := 0
                     }
                   } otherwise {
-                    poolX := poolX + 1
-                    phase := 0
+                    poolX     := poolX + 1
+                    poolPhase := 0
                   }
                 } otherwise {
-                  poolCC := poolCC + 1
-                  phase  := 0
+                  poolCC    := poolCC + 1
+                  poolPhase := 0
                 }
               } otherwise {
-                subCnt := subCnt + 1
-                phase  := 0
+                subCnt    := subCnt + 1
+                poolPhase := 0
               }
             }
-          } elsewhen(phase === 4) {
+          } elsewhen(poolPhase === 4) {
             when(!vpu.io.busy) {
               pc := pc + 1
               goto(stateFetchInstr)
@@ -1379,7 +1389,7 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
     // LayerNorm parameter loader (gamma, beta from DDR -> VectorSfuCore)
     // -------------------------------------------------------------------------
     val stateExecLnLoadParam: State = new State {
-      onEntry { cntA := 0; a32Cnt := 0; phase := 0 }
+      onEntry { cntA := 0; a32Cnt := 0; lnLoadPhase := 0 }
       whenIsActive {
         vpuOpt.foreach { vpu =>
           val halfBytes  = vecLanes * (elemBits / 8)
@@ -1387,11 +1397,11 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
           val beat32s    = beatBytesA / 4
           val totalBeats = (instrReg.paramBeats * U(beatBytesA / axiBytes)).resize(17 bits)
 
-          when(phase === 0) {
+          when(lnLoadPhase === 0) {
             axiReader.io.cmd.valid         := !rBufValid
             axiReader.io.cmd.payload.addr  := (io.weightDdrAddr + instrReg.wDdrOffset.resize(axiConfig.addressWidth))
             axiReader.io.cmd.payload.beats := totalBeats
-            when(axiReader.io.cmd.fire) { phase := 1 }
+            when(axiReader.io.cmd.fire) { lnLoadPhase := 1 }
           } otherwise {
             read32Stream.ready := True
             when(read32Stream.fire) {
@@ -1407,7 +1417,7 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
                 }
                 val nc = cntA + 1
                 cntA := nc
-                when(nc === instrReg.paramBeats.resized) { phase := 2 }
+                when(nc === instrReg.paramBeats.resized) { lnLoadPhase := 2 }
               } else {
                 // Assemble full beatBytesA
                 when(a32Cnt.resize(log2Up(beat32s + 1)) === U(beat32s - 1)) {
@@ -1423,14 +1433,14 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
                   }
                   val nc = cntA + 1
                   cntA := nc
-                  when(nc === instrReg.paramBeats.resized) { phase := 2 }
+                  when(nc === instrReg.paramBeats.resized) { lnLoadPhase := 2 }
                 } otherwise {
                   a32Buf(a32Cnt.resized) := read32Stream.payload
                   a32Cnt := a32Cnt + 1
                 }
               }
             }
-            when(phase === 2 && axiReader.io.cmd.ready) {
+            when(lnLoadPhase === 2 && axiReader.io.cmd.ready) {
               rBufValid := False
               rChunkIdx := 0
               goto(stateExecRowNorm)
@@ -1444,7 +1454,7 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
     // Softmax / LayerNorm execution over rows in SRAM_A
     // -------------------------------------------------------------------------
     val stateExecRowNorm: State = new State {
-      onEntry { vpuRowIdx := 0; cntA := 0; subCnt := 0; cntB := 0; phase := 0 }
+      onEntry { vpuRowIdx := 0; cntA := 0; subCnt := 0; cntB := 0; rowNormPhase := 0 }
       whenIsActive {
         vpuOpt.foreach { vpu =>
           val subsPerWord = macK / vecLanes
@@ -1452,23 +1462,23 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
           val vpuBeats    = ((instrReg.vpuRowElems +^ U(vecLanes - 1)) / U(vecLanes)).resize(sramAddrW + 2)
           val vMode       = Mux(instrReg.opcode === FoldedOpcode.LAYERNORM, U(VectorCoreModeCode.LAYERNORM, 3 bits), U(VectorCoreModeCode.SOFTMAX, 3 bits))
 
-          when(phase === 0) {
+          when(rowNormPhase === 0) {
             vpu.io.cmd.valid               := True
             vpu.io.cmd.payload.mode        := vMode
             vpu.io.cmd.payload.numRows     := 1
             vpu.io.cmd.payload.rowElems    := instrReg.vpuRowElems
             vpu.io.cmd.payload.shift       := instrReg.shift.resized
             vpu.io.cmd.payload.acrossLanes := False
-            when(vpu.io.cmd.fire) { cntA := 0; cntB := 0; subCnt := 0; phase := 1 }
-          } elsewhen(phase === 1) {
-            aRdEn   := True
-            aRdAddr := (instrReg.aBaseWord + (vpuRowIdx * rowWords).resize(sramAddrW) + cntA.resize(sramAddrW)).resize(sramAddrW)
-            phase   := 2
-          } elsewhen(phase === 2) {
-            wordBuf := sramARdRaw
-            subCnt  := 0
-            phase   := 3
-          } elsewhen(phase === 3) {
+            when(vpu.io.cmd.fire) { cntA := 0; cntB := 0; subCnt := 0; rowNormPhase := 1 }
+          } elsewhen(rowNormPhase === 1) {
+            aRdEn        := True
+            aRdAddr      := (instrReg.aBaseWord + (vpuRowIdx * rowWords).resize(sramAddrW) + cntA.resize(sramAddrW)).resize(sramAddrW)
+            rowNormPhase := 2
+          } elsewhen(rowNormPhase === 2) {
+            wordBuf      := sramARdRaw
+            subCnt       := 0
+            rowNormPhase := 3
+          } elsewhen(rowNormPhase === 3) {
             vpu.io.inX.valid := True
             for (l <- 0 until vecLanes) {
               val idx = (subCnt.resize(log2Up(macK + 1)) * U(vecLanes) + U(l)).resize(log2Up(macK max 2))
@@ -1478,19 +1488,19 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
               val nb = cntB + 1
               cntB := nb
               when(nb === vpuBeats) {
-                cntA   := 0
-                cntB   := 0
-                subCnt := 0
-                phase  := 4
+                cntA         := 0
+                cntB         := 0
+                subCnt       := 0
+                rowNormPhase := 4
               } elsewhen(subCnt === U(subsPerWord - 1)) {
-                cntA   := cntA + 1
-                subCnt := 0
-                phase  := 1
+                cntA         := cntA + 1
+                subCnt       := 0
+                rowNormPhase := 1
               } otherwise {
                 subCnt := subCnt + 1
               }
             }
-          } elsewhen(phase === 4) {
+          } elsewhen(rowNormPhase === 4) {
             vpu.io.out.ready := True
             when(vpu.io.out.fire) {
               val nextW = Vec(Bits(elemBits bits), macK)
@@ -1509,12 +1519,12 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
                 aWrData := nextW
                 cntA    := cntA + 1
                 subCnt  := 0
-                when(isRowDone) { phase := 5 }
+                when(isRowDone) { rowNormPhase := 5 }
               } otherwise {
                 subCnt := subCnt + 1
               }
             }
-          } elsewhen(phase === 5) {
+          } elsewhen(rowNormPhase === 5) {
             when(!vpu.io.busy) {
               val nr = vpuRowIdx + 1
               vpuRowIdx := nr
@@ -1522,7 +1532,7 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
                 pc := pc + 1
                 goto(stateFetchInstr)
               } otherwise {
-                phase := 0
+                rowNormPhase := 0
               }
             }
           }
@@ -1534,7 +1544,7 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
     // COMPACT_FLAT: Repacks (H*W, C) sparse words into dense flat (1, H*W*C) words
     // -------------------------------------------------------------------------
     val stateExecCompact: State = new State {
-      onEntry { cntA := 0; cntB := 0; poolCC := 0; subCnt := 0; phase := 0 }
+      onEntry { cntA := 0; cntB := 0; poolCC := 0; subCnt := 0; compactPhase := 0 }
       whenIsActive {
         val subsPerWord = macK / vecLanes
         val totalElems  = (instrReg.totalWords.resize(16) * instrReg.curCols.resize(16)).resize(16)
@@ -1547,15 +1557,15 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
           cntB    := cntB + 1
         }
 
-        when(phase === 0) {
-          aRdEn   := True
-          aRdAddr := (instrReg.aBaseWord + (cntA * instrReg.cChunks).resize(sramAddrW) + poolCC.resize(sramAddrW)).resize(sramAddrW)
-          phase   := 1
-        } elsewhen(phase === 1) {
-          wordBuf := sramARdRaw
-          subCnt  := 0
-          phase   := 2
-        } elsewhen(phase === 2) {
+        when(compactPhase === 0) {
+          aRdEn        := True
+          aRdAddr      := (instrReg.aBaseWord + (cntA * instrReg.cChunks).resize(sramAddrW) + poolCC.resize(sramAddrW)).resize(sramAddrW)
+          compactPhase := 1
+        } elsewhen(compactPhase === 1) {
+          wordBuf      := sramARdRaw
+          subCnt       := 0
+          compactPhase := 2
+        } elsewhen(compactPhase === 2) {
           packerInMux.valid := True
           for (l <- 0 until vecLanes) {
             val idx = (subCnt.resize(log2Up(macK + 1)) * U(vecLanes) + U(l)).resize(log2Up(macK max 2))
@@ -1567,15 +1577,15 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
               poolCC := 0
               val np = cntA + 1
               cntA := np
-              when(np === instrReg.totalWords.resized) { phase := 3 } otherwise { phase := 0 }
+              when(np === instrReg.totalWords.resized) { compactPhase := 3 } otherwise { compactPhase := 0 }
             } elsewhen(subCnt === U(subsPerWord - 1)) {
-              poolCC := poolCC + 1
-              phase  := 0
+              poolCC       := poolCC + 1
+              compactPhase := 0
             } otherwise {
               subCnt := subCnt + 1
             }
           }
-        } elsewhen(phase === 3) {
+        } elsewhen(compactPhase === 3) {
           // Wait for packer tail word to flush
           val expWords = ((totalElems +^ U(macK - 1)) / U(macK)).resize(sramAddrW + 2)
           when(cntB === expWords) {
@@ -1590,17 +1600,17 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
     // CONCAT: axis=0 (2-cycle word copy) or last/channel axis (exact lane pack)
     // -------------------------------------------------------------------------
     val stateExecConcat: State = new State {
-      onEntry { cntA := 0; cntB := 0; poolCC := 0; poolKy := 0; catOutPos := 0; catInPos := 0; phase := 0 }
+      onEntry { cntA := 0; cntB := 0; poolCC := 0; poolKy := 0; catOutPos := 0; catInPos := 0; concatPhase := 0 }
       whenIsActive {
         val isCh = instrReg.vpuSubOp === 1
         when(!isCh) {
           // axis=0: copy totalWords from aBaseWord then dstRowStride words from srcBBaseWord
           val readingB = poolKy =/= 0
-          when(phase === 0) {
-            aRdEn   := True
-            aRdAddr := (Mux(readingB, instrReg.srcBBaseWord, instrReg.aBaseWord) + cntA.resize(sramAddrW)).resize(sramAddrW)
-            phase   := 1
-          } elsewhen(phase === 1) {
+          when(concatPhase === 0) {
+            aRdEn       := True
+            aRdAddr     := (Mux(readingB, instrReg.srcBBaseWord, instrReg.aBaseWord) + cntA.resize(sramAddrW)).resize(sramAddrW)
+            concatPhase := 1
+          } elsewhen(concatPhase === 1) {
             aWrEn   := True
             aWrAddr := (instrReg.dstBaseWord + Mux(readingB, instrReg.totalWords.resize(sramAddrW), U(0, sramAddrW bits)) + cntA.resize(sramAddrW)).resize(sramAddrW)
             aWrData := sramARdRaw
@@ -1608,31 +1618,31 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
             val limit = Mux(readingB, instrReg.dstRowStride.resize(sramAddrW + 2), instrReg.totalWords.resize(sramAddrW + 2))
             when(nextCnt === limit) {
               when(!readingB) {
-                cntA   := 0
-                poolKy := 1
-                phase  := 0
+                cntA        := 0
+                poolKy      := 1
+                concatPhase := 0
               } otherwise {
                 pc := pc + 1
                 goto(stateFetchInstr)
               }
             } otherwise {
-              cntA  := nextCnt
-              phase := 0
+              cntA        := nextCnt
+              concatPhase := 0
             }
           }
         } otherwise {
           // channel/last axis: for each row cntA, pack chA elems of A then chB elems of B
           val readingB = poolKy =/= 0
-          when(phase === 0) {
+          when(concatPhase === 0) {
             val base      = Mux(readingB, instrReg.srcBBaseWord, instrReg.aBaseWord)
             val rowStride = Mux(readingB, instrReg.dstRowStride, instrReg.cChunks.resize(sramAddrW))
-            aRdEn   := True
-            aRdAddr := (base + (cntA.resize(sramAddrW) * rowStride).resize(sramAddrW) + poolCC.resize(sramAddrW)).resize(sramAddrW)
-            phase   := 1
-          } elsewhen(phase === 1) {
-            wordBuf := sramARdRaw
-            phase   := 2
-          } elsewhen(phase === 2) {
+            aRdEn       := True
+            aRdAddr     := (base + (cntA.resize(sramAddrW) * rowStride).resize(sramAddrW) + poolCC.resize(sramAddrW)).resize(sramAddrW)
+            concatPhase := 1
+          } elsewhen(concatPhase === 1) {
+            wordBuf     := sramARdRaw
+            concatPhase := 2
+          } elsewhen(concatPhase === 2) {
             val srcLane  = if (macK == 1) U(0, 1 bit) else catInPos(log2Up(macK) - 1 downto 0)
             val curElem  = wordBuf(srcLane.resized)
             val sideLen  = Mux(readingB, instrReg.vpuRowElems.resize(catInPos.getWidth), instrReg.curCols.resize(catInPos.getWidth))
@@ -1665,22 +1675,22 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
                 pc := pc + 1
                 goto(stateFetchInstr)
               } otherwise {
-                cntA     := nextRow
-                poolKy   := 0
-                poolCC   := 0
-                catInPos := 0
-                phase    := 0
+                cntA        := nextRow
+                poolKy      := 0
+                poolCC      := 0
+                catInPos    := 0
+                concatPhase := 0
               }
             } elsewhen(endSide) {
-              poolKy   := 1
-              poolCC   := 0
-              catInPos := 0
-              phase    := 0
+              poolKy      := 1
+              poolCC      := 0
+              catInPos    := 0
+              concatPhase := 0
             } otherwise {
               catInPos := nextIn
               when(srcLane === U(macK - 1, srcLane.getWidth bits)) {
-                poolCC := poolCC + 1
-                phase  := 0
+                poolCC      := poolCC + 1
+                concatPhase := 0
               }
             }
           }
@@ -1692,37 +1702,37 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
     // Spill DMA (SRAM_A <-> DDR scratch)
     // -------------------------------------------------------------------------
     val stateExecSpillStore: State = new State {
-      onEntry { cntA := 0; a32Cnt := 0; wChunkCnt := 0; wBufValid := False; wAxiBuf := 0; phase := 0 }
+      onEntry { cntA := 0; a32Cnt := 0; wChunkCnt := 0; wBufValid := False; wAxiBuf := 0; spillStorePhase := 0 }
       whenIsActive {
         val targetWords = instrReg.totalWords
         val total32     = (targetWords * U(a32PerWord)).resize(20 bits)
         val totalBeats  = ((total32 +^ U(axiChunksPerBeat - 1)) / U(axiChunksPerBeat)).resize(17 bits)
-        when(phase === 0) {
+        when(spillStorePhase === 0) {
           axiWriter.io.cmd.valid         := True
           axiWriter.io.cmd.payload.addr  := (io.spillDdrAddr + instrReg.wDdrOffset.resize(axiConfig.addressWidth))
           axiWriter.io.cmd.payload.beats := totalBeats
-          when(axiWriter.io.cmd.fire) { phase := 1 }
-        } elsewhen(phase === 1) {
+          when(axiWriter.io.cmd.fire) { spillStorePhase := 1 }
+        } elsewhen(spillStorePhase === 1) {
           when(wBufValid) {
             axiWriter.io.data.valid   := True
             axiWriter.io.data.payload := wAxiBuf
             when(axiWriter.io.data.fire) {
               wBufValid := False
               wAxiBuf   := 0
-              when(cntA === targetWords.resized) { phase := 4 }
+              when(cntA === targetWords.resized) { spillStorePhase := 4 }
             }
           } elsewhen(cntA < targetWords.resized) {
-            aRdEn   := True
-            aRdAddr := (instrReg.aBaseWord + cntA.resize(sramAddrW)).resize(sramAddrW)
-            phase   := 2
+            aRdEn           := True
+            aRdAddr         := (instrReg.aBaseWord + cntA.resize(sramAddrW)).resize(sramAddrW)
+            spillStorePhase := 2
           } otherwise {
-            phase := 4
+            spillStorePhase := 4
           }
-        } elsewhen(phase === 2) {
-          wordBuf := sramARdRaw
-          a32Cnt  := 0
-          phase   := 3
-        } elsewhen(phase === 3) {
+        } elsewhen(spillStorePhase === 2) {
+          wordBuf         := sramARdRaw
+          a32Cnt          := 0
+          spillStorePhase := 3
+        } elsewhen(spillStorePhase === 3) {
           val word32 = Bits(32 bits)
           val baseK  = (a32Cnt.resize(log2Up(macK + 1)) * U(32 / elemBits)).resize(log2Up(macK max 2))
           for (i <- 0 until (32 / elemBits)) word32(i * elemBits, elemBits bits) := wordBuf((baseK + U(i)).resized)
@@ -1733,7 +1743,7 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
               when(a32Cnt === U(a32PerWord - 1)) {
                 val nc = cntA + 1
                 cntA := nc
-                when(nc === targetWords.resized) { phase := 4 } otherwise { phase := 1 }
+                when(nc === targetWords.resized) { spillStorePhase := 4 } otherwise { spillStorePhase := 1 }
               } otherwise {
                 a32Cnt := a32Cnt + 1
               }
@@ -1749,13 +1759,13 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
               wChunkCnt := wChunkCnt + 1
             }
             when(a32Cnt === U(a32PerWord - 1)) {
-              cntA  := cntA + 1
-              phase := 1
+              cntA            := cntA + 1
+              spillStorePhase := 1
             } otherwise {
               a32Cnt := a32Cnt + 1
             }
           }
-        } elsewhen(phase === 4) {
+        } elsewhen(spillStorePhase === 4) {
           when(!axiWriter.io.busy) {
             pc := pc + 1
             goto(stateFetchInstr)
@@ -1765,15 +1775,15 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
     }
 
     val stateExecSpillLoad: State = new State {
-      onEntry { cntA := 0; a32Cnt := 0; phase := 0 }
+      onEntry { cntA := 0; a32Cnt := 0; spillLoadPhase := 0 }
       whenIsActive {
         val total32    = (instrReg.totalWords * U(a32PerWord)).resize(20 bits)
         val totalBeats = ((total32 +^ U(axiChunksPerBeat - 1)) / U(axiChunksPerBeat)).resize(17 bits)
-        when(phase === 0) {
+        when(spillLoadPhase === 0) {
           axiReader.io.cmd.valid         := !rBufValid
           axiReader.io.cmd.payload.addr  := (io.spillDdrAddr + instrReg.wDdrOffset.resize(axiConfig.addressWidth))
           axiReader.io.cmd.payload.beats := totalBeats
-          when(axiReader.io.cmd.fire) { phase := 1 }
+          when(axiReader.io.cmd.fire) { spillLoadPhase := 1 }
         } otherwise {
           read32Stream.ready := True
           when(read32Stream.fire) {
@@ -1783,7 +1793,7 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
               aWrAddr := (instrReg.aBaseWord + cntA.resize(sramAddrW)).resize(sramAddrW)
               val nc = cntA + 1
               cntA := nc
-              when(nc === instrReg.totalWords.resized) { phase := 2 }
+              when(nc === instrReg.totalWords.resized) { spillLoadPhase := 2 }
             } else {
               a32Buf(a32Cnt.resized) := read32Stream.payload
               when(a32Cnt === U(a32PerWord - 1)) {
@@ -1796,13 +1806,13 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
                 aWrAddr := (instrReg.aBaseWord + cntA.resize(sramAddrW)).resize(sramAddrW)
                 val nc = cntA + 1
                 cntA := nc
-                when(nc === instrReg.totalWords.resized) { phase := 2 }
+                when(nc === instrReg.totalWords.resized) { spillLoadPhase := 2 }
               } otherwise {
                 a32Cnt := a32Cnt + 1
               }
             }
           }
-          when(phase === 2 && axiReader.io.cmd.ready) {
+          when(spillLoadPhase === 2 && axiReader.io.cmd.ready) {
             rBufValid := False
             rChunkIdx := 0
             pc := pc + 1
@@ -1816,15 +1826,15 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
     // Final output drain: SRAM_A[outputBaseWord..] -> AXI4 DDR or io.outStream
     // -------------------------------------------------------------------------
     val stateEmitOutput: State = new State {
-      onEntry { cntA := 0; a32Cnt := 0; wChunkCnt := 0; wBufValid := False; wAxiBuf := 0; phase := 0 }
+      onEntry { cntA := 0; a32Cnt := 0; wChunkCnt := 0; wBufValid := False; wAxiBuf := 0; emitPhase := 0 }
       whenIsActive {
         val targetWords = U(plan.outputWords, sramAddrW + 1 bits)
         when(!io.writeToDdr) {
-          when(phase === 0) {
-            aRdEn   := True
-            aRdAddr := (U(plan.outputBaseWord, sramAddrW bits) + cntA.resize(sramAddrW)).resize(sramAddrW)
-            phase   := 1
-          } elsewhen(phase === 1) {
+          when(emitPhase === 0) {
+            aRdEn     := True
+            aRdAddr   := (U(plan.outputBaseWord, sramAddrW bits) + cntA.resize(sramAddrW)).resize(sramAddrW)
+            emitPhase := 1
+          } elsewhen(emitPhase === 1) {
             io.outStream.valid   := True
             io.outStream.payload := sramARdRaw
             when(io.outStream.fire) {
@@ -1834,39 +1844,39 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
                 donePulse := True
                 goto(stateIdle)
               } otherwise {
-                phase := 0
+                emitPhase := 0
               }
             }
           }
         } otherwise {
           val total32    = U(plan.outputWords * a32PerWord, 20 bits)
           val totalBeats = ((total32 +^ U(axiChunksPerBeat - 1)) / U(axiChunksPerBeat)).resize(17 bits)
-          when(phase === 0) {
+          when(emitPhase === 0) {
             axiWriter.io.cmd.valid         := True
             axiWriter.io.cmd.payload.addr  := io.outputDdrAddr
             axiWriter.io.cmd.payload.beats := totalBeats
-            when(axiWriter.io.cmd.fire) { phase := 1 }
-          } elsewhen(phase === 1) {
+            when(axiWriter.io.cmd.fire) { emitPhase := 1 }
+          } elsewhen(emitPhase === 1) {
             when(!wBufValid && cntA < targetWords.resized) {
-              aRdEn   := True
-              aRdAddr := (U(plan.outputBaseWord, sramAddrW bits) + cntA.resize(sramAddrW)).resize(sramAddrW)
-              phase   := 2
+              aRdEn     := True
+              aRdAddr   := (U(plan.outputBaseWord, sramAddrW bits) + cntA.resize(sramAddrW)).resize(sramAddrW)
+              emitPhase := 2
             } elsewhen(wBufValid) {
               axiWriter.io.data.valid   := True
               axiWriter.io.data.payload := wAxiBuf
               when(axiWriter.io.data.fire) {
                 wBufValid := False
                 wAxiBuf   := 0
-                when(cntA === targetWords.resized) { phase := 4 }
+                when(cntA === targetWords.resized) { emitPhase := 4 }
               }
             } elsewhen(cntA === targetWords.resized) {
-              phase := 4
+              emitPhase := 4
             }
-          } elsewhen(phase === 2) {
-            wordBuf := sramARdRaw
-            a32Cnt  := 0
-            phase   := 3
-          } elsewhen(phase === 3) {
+          } elsewhen(emitPhase === 2) {
+            wordBuf   := sramARdRaw
+            a32Cnt    := 0
+            emitPhase := 3
+          } elsewhen(emitPhase === 3) {
             val word32 = Bits(32 bits)
             val baseK  = (a32Cnt.resize(log2Up(macK + 1)) * U(32 / elemBits)).resize(log2Up(macK max 2))
             for (i <- 0 until (32 / elemBits)) word32(i * elemBits, elemBits bits) := wordBuf((baseK + U(i)).resized)
@@ -1878,7 +1888,7 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
                 when(a32Cnt === U(a32PerWord - 1)) {
                   val nc = cntA + 1
                   cntA := nc
-                  when(nc === targetWords.resized) { phase := 4 } otherwise { phase := 1 }
+                  when(nc === targetWords.resized) { emitPhase := 4 } otherwise { emitPhase := 1 }
                 } otherwise {
                   a32Cnt := a32Cnt + 1
                 }
@@ -1896,12 +1906,12 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
               when(a32Cnt === U(a32PerWord - 1)) {
                 val nc = cntA + 1
                 cntA := nc
-                phase := 1
+                emitPhase := 1
               } otherwise {
                 a32Cnt := a32Cnt + 1
               }
             }
-          } elsewhen(phase === 4) {
+          } elsewhen(emitPhase === 4) {
             when(!axiWriter.io.busy) {
               donePulse := True
               goto(stateIdle)
