@@ -126,7 +126,7 @@ class UartSoC[T <: Data](
       val pBridgeOutCnt   = Reg(UInt(8 bits))  init 0
       val pBusyCycles     = Reg(UInt(16 bits)) init 0
       val pRDataHash      = Reg(Bits(64 bits)) init 0
-      val pLastRData      = Reg(Bits(64 bits)) init 0
+      val pRDataHashHi    = Reg(Bits(64 bits)) init 0
       val pAccOutByte0    = Reg(Bits(8 bits))  init 0
       val pAccOutByte1    = Reg(Bits(8 bits))  init 0
       val pBridgeByte0    = Reg(Bits(8 bits))  init 0
@@ -144,7 +144,7 @@ class UartSoC[T <: Data](
         pBridgeOutCnt := 0
         pBusyCycles   := 0
         pRDataHash    := 0
-        pLastRData    := 0
+        pRDataHashHi  := 0
         pAccOutByte0  := 0
         pAccOutByte1  := 0
         pBridgeByte0  := 0
@@ -171,9 +171,10 @@ class UartSoC[T <: Data](
           when(acc.io.axiMaster.r.payload.last) {
             pRLastCnt := pRLastCnt + 1
           }
-          val rData64 = acc.io.axiMaster.r.payload.data.resize(64)
-          pRDataHash := pRDataHash.rotateLeft(1) ^ rData64
-          pLastRData := rData64
+          val rData64   = acc.io.axiMaster.r.payload.data.resize(64)
+          val rDataHi64 = if (axiConfig.dataWidth > 64) acc.io.axiMaster.r.payload.data(axiConfig.dataWidth - 1 downto 64).resize(64) else B(0, 64 bits)
+          pRDataHash   := pRDataHash.rotateLeft(1) ^ rData64
+          pRDataHashHi := pRDataHashHi.rotateLeft(1) ^ rDataHi64
         }
         when(acc.io.outStream.stream.fire) {
           pAccOutCnt := pAccOutCnt + 1
@@ -191,7 +192,7 @@ class UartSoC[T <: Data](
       val probeWord0 = pBridgeOutCnt.asBits ## pAccOutCnt.asBits ## pRLastCnt.asBits ## pRFireCnt.asBits ## pArFireCnt.asBits
       val probeWord1 = pRDataHash
       val probeWord2 = pBusyCycles.asBits ## pExpBeats.asBits ## pBridgeByte1 ## pBridgeByte0 ## pAccOutByte1 ## pAccOutByte0
-      val probeWord3 = pLastRData
+      val probeWord3 = pRDataHashHi
       val probeWord4 = pLastAr ## pFirstAr
     }
 
