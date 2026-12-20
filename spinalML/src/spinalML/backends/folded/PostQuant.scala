@@ -14,6 +14,69 @@ import spinalML.utils.{Float => MlFloat}
  */
 object PostQuantMath {
 
+  /** Pre-decoded shift controls and thermometer sticky mask derived solely from `shift`. */
+  case class ShiftPredecode(
+    overflowShift: Bool,
+    shiftClamped: UInt,
+    shiftMinus1: UInt,
+    shiftNz: Bool,
+    stickyMask: Bits
+  )
+
+  /**
+   * Decode barrel-shift clamps and thermometer `stickyMask` (`bit b = shift > b + 1`)
+   * without a wide left-shift + subtractor carry chain.
+   */
+  def decodeShift(
+    inW: Int,
+    shift: UInt,
+    rounding: RoundingMode = RoundingConfig.current
+  ): ShiftPredecode = {
+    val idxW = log2Up(inW max 2)
+    val cmpW = shift.getWidth max log2Up(inW + 1)
+    val shiftExt = shift.resize(cmpW)
+    val overflowShift = shiftExt >= U(inW, cmpW bits)
+    val shiftClamped = Mux(overflowShift, U(inW - 1, idxW bits), shift.resize(idxW))
+
+    if (rounding == RoundingMode.Truncate) {
+      ShiftPredecode(overflowShift, shiftClamped, U(0, idxW bits), False, B(0, inW bits))
+    } else {
+      val shiftMinus1 = Mux(shift === 0, U(0, idxW bits), (shift - 1).resize(idxW))
+      val shiftNz = shiftExt =/= U(0, cmpW bits)
+      val stickyMask = Bits(inW bits)
+      for (b <- 0 until inW) {
+        // Bit b lies strictly below (shift - 1) iff shift >= 2 && b < shift - 1 (i.e. shift > b + 1)
+        stickyMask(b) := (if (b + 1 >= (1 << cmpW)) False else (shiftExt > U(b + 1, cmpW bits)))
+      }
+      ShiftPredecode(overflowShift, shiftClamped, shiftMinus1, shiftNz, stickyMask)
+    }
+  }
+
+  /**
+   * Stage-A shift + RNE prep consuming pre-decoded shift controls and `stickyMask`
+   * (allows registering [[decodeShift]] alongside an earlier multiply stage).
+   */
+  def runtimeShiftPrepDecoded(
+    value: SInt,
+    overflowShift: Bool,
+    shiftClamped: UInt,
+    shiftMinus1: UInt,
+    shiftNz: Bool,
+    stickyMask: Bits,
+    rounding: RoundingMode = RoundingConfig.current
+  ): (SInt, Bool, Bool) = {
+    val inW = value.getWidth
+    val rawShifted = (value >> shiftClamped).resize(inW)
+    val roundUp = if (rounding == RoundingMode.Truncate) {
+      False
+    } else {
+      val guard = (value.asUInt >> shiftMinus1)(0)
+      val sticky = (value.asUInt & stickyMask.asUInt) =/= 0
+      shiftNz && guard && (sticky || rawShifted(0))
+    }
+    (rawShifted, roundUp, overflowShift)
+  }
+
   /**
    * Stage-A precomputation for [[runtimeShiftRound]]: performs the variable barrel shift,
    * guard/sticky extraction, and `roundUp` decision without the final increment adder.
@@ -23,24 +86,10 @@ object PostQuantMath {
     shift: UInt,
     rounding: RoundingMode = RoundingConfig.current
   ): (SInt, Bool, Bool) = {
-    val inW = value.getWidth
-    val idxW = log2Up(inW max 2)
-    val cmpW = shift.getWidth max log2Up(inW + 1)
-    val shiftExt = shift.resize(cmpW)
-    val overflowShift = shiftExt >= U(inW, cmpW bits)
-    val shiftClamped = Mux(overflowShift, U(inW - 1, idxW bits), shift.resize(idxW))
-
-    val rawShifted = (value >> shiftClamped).resize(inW)
-    val roundUp = if (rounding == RoundingMode.Truncate) {
-      False
-    } else {
-      val shiftMinus1 = Mux(shift === 0, U(0, idxW bits), (shift - 1).resize(idxW))
-      val guard = (value.asUInt >> shiftMinus1)(0)
-      val stickyMask = ((U(1, inW bits) << shiftMinus1) - 1).resize(inW)
-      val sticky = (shiftExt >= U(2, cmpW bits)) && ((value.asUInt & stickyMask) =/= 0)
-      (shiftExt =/= U(0, cmpW bits)) && guard && (sticky || rawShifted(0))
-    }
-    (rawShifted, roundUp, overflowShift)
+    val pre = decodeShift(value.getWidth, shift, rounding)
+    runtimeShiftPrepDecoded(
+      value, pre.overflowShift, pre.shiftClamped, pre.shiftMinus1, pre.shiftNz, pre.stickyMask, rounding
+    )
   }
 
   /** Stage-B completion for [[runtimeShiftRound]]: conditional +1 increment and overflow select. */
@@ -166,8 +215,13 @@ case class PostQuant(cfg: PostQuantConfig) extends Component {
   }
 
   case class Stage1Payload() extends Bundle {
-    val scaled = Vec(SInt(cfg.prodBits bits), lanes)
-    val params = PostQuantParams(cfg)
+    val scaled        = Vec(SInt(cfg.prodBits bits), lanes)
+    val overflowShift = if (cfg.enableRequant) Bool() else null
+    val shiftClamped  = if (cfg.enableRequant) UInt(log2Up(cfg.prodBits max 2) bits) else null
+    val shiftMinus1   = if (cfg.enableRequant && cfg.rounding != RoundingMode.Truncate) UInt(log2Up(cfg.prodBits max 2) bits) else null
+    val shiftNz       = if (cfg.enableRequant && cfg.rounding != RoundingMode.Truncate) Bool() else null
+    val stickyMask    = if (cfg.enableRequant && cfg.rounding != RoundingMode.Truncate) Bits(cfg.prodBits bits) else null
+    val params        = PostQuantParams(cfg)
   }
 
   // Stage 0: + bias (captures per-beat params, bias, and scaleMul atomically on io.in.fire)
@@ -188,10 +242,21 @@ case class PostQuant(cfg: PostQuantConfig) extends Component {
   }
   val s0Reg = s0Comb.m2sPipe()
 
-  // Stage 1: * scaleMul (positive Q multiplier -> signed product)
+  // Stage 1: * scaleMul (positive Q multiplier -> signed product) + parallel shift pre-decode
   val s1Comb = Stream(Stage1Payload())
   s1Comb.arbitrationFrom(s0Reg)
   s1Comb.params := s0Reg.params
+  if (cfg.enableRequant) {
+    val effShift = Mux(s0Reg.params.requantEn, s0Reg.params.shift, U(0, cfg.maxShiftBits bits))
+    val pre = PostQuantMath.decodeShift(cfg.prodBits, effShift, cfg.rounding)
+    s1Comb.overflowShift := pre.overflowShift
+    s1Comb.shiftClamped  := pre.shiftClamped
+    if (cfg.rounding != RoundingMode.Truncate) {
+      s1Comb.shiftMinus1 := pre.shiftMinus1
+      s1Comb.shiftNz     := pre.shiftNz
+      s1Comb.stickyMask  := pre.stickyMask
+    }
+  }
   for (l <- 0 until lanes) {
     if (cfg.enableRequant) {
       val scaleSigned = (B"0" ## s0Reg.scaleMul(l)).asSInt // non-negative multBits+1 signed
@@ -203,7 +268,7 @@ case class PostQuant(cfg: PostQuantConfig) extends Component {
   }
   val s1Reg = s1Comb.m2sPipe()
 
-  // Stage 2a: variable barrel-shift + guard/sticky/roundUp prep (single shift path)
+  // Stage 2a: variable barrel-shift + guard/sticky/roundUp prep (using registered decodeShift)
   // Stage 2b: final RNE +1 increment -> optional ReLU -> optional +zpOut -> format clamp
   val clampInW = (cfg.outElemBits + 16) max 24
 
@@ -219,9 +284,16 @@ case class PostQuant(cfg: PostQuantConfig) extends Component {
     val s2aComb = Stream(Stage2APayload())
     s2aComb.arbitrationFrom(s1Reg)
     s2aComb.params := s1Reg.params
-    val effShift = Mux(s1Reg.params.requantEn, s1Reg.params.shift, U(0, cfg.maxShiftBits bits))
     for (l <- 0 until lanes) {
-      val (rawS, rUp, ovf) = PostQuantMath.runtimeShiftPrep(s1Reg.scaled(l), effShift, cfg.rounding)
+      val (rawS, rUp, ovf) = PostQuantMath.runtimeShiftPrepDecoded(
+        s1Reg.scaled(l),
+        s1Reg.overflowShift,
+        s1Reg.shiftClamped,
+        if (cfg.rounding != RoundingMode.Truncate) s1Reg.shiftMinus1 else null,
+        if (cfg.rounding != RoundingMode.Truncate) s1Reg.shiftNz else null,
+        if (cfg.rounding != RoundingMode.Truncate) s1Reg.stickyMask else null,
+        cfg.rounding
+      )
       s2aComb.rawShifted(l)    := rawS
       s2aComb.roundUp(l)       := rUp
       s2aComb.overflowShift(l) := ovf
