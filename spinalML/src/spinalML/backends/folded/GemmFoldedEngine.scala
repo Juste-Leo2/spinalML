@@ -102,11 +102,13 @@ case class FoldedAxiReader(axiConfig: Axi4Config, maxBurstBeats: Int = 256) exte
   val burstRemain = Reg(UInt(log2Up(maxBurstBeats + 1) bits)) init (0)
   val addrReg     = Reg(UInt(axiConfig.addressWidth bits)) init (0)
 
-  val arValidReg  = RegInit(False)
-  val arAddrReg   = Reg(UInt(axiConfig.addressWidth bits)) init (0)
-  val arLenReg    = Reg(UInt(8 bits)) init (0)
-  val arBeatsReg  = Reg(UInt(log2Up(maxBurstBeats + 1) bits)) init (0)
-  val cmdReadyReg = RegInit(True)
+  val arValidReg   = RegInit(False)
+  val arAddrReg    = Reg(UInt(axiConfig.addressWidth bits)) init (0)
+  val arLenReg     = Reg(UInt(8 bits)) init (0)
+  val arBeatsReg   = Reg(UInt(log2Up(maxBurstBeats + 1) bits)) init (0)
+  val planValidReg = RegInit(False)
+  val planBeatsReg = Reg(UInt(log2Up(maxBurstBeats + 1) bits)) init (0)
+  val cmdReadyReg  = RegInit(True)
 
   // Equivalent to (remaining === 0) && (burstRemain === 0) && !arValidReg, pre-registered for timing
   io.cmd.ready := cmdReadyReg
@@ -134,13 +136,19 @@ case class FoldedAxiReader(axiConfig: Axi4Config, maxBurstBeats: Int = 256) exte
   if (io.axi.ar.config.useQos)    io.axi.ar.qos    := 0
   if (io.axi.ar.config.useRegion) io.axi.ar.region := 0
 
-  when(!arValidReg && (remaining =/= 0) && (burstRemain === 0)) {
-    arValidReg := True
-    arAddrReg  := addrReg
-    arLenReg   := (burstLen - 1).resize(8 bits)
-    arBeatsReg := burstLen.resized
-    addrReg    := addrReg + (burstLen << log2Up(bytesPerBeat)).resize(axiConfig.addressWidth)
-    remaining  := remaining - burstLen
+  // Two-stage burst issue: Stage A registers burstLen, Stage B issues AR + updates addrReg/remaining
+  when(!planValidReg && !arValidReg && (remaining =/= 0) && (burstRemain === 0)) {
+    planValidReg := True
+    planBeatsReg := burstLen.resized
+  }
+  when(planValidReg) {
+    planValidReg := False
+    arValidReg   := True
+    arAddrReg    := addrReg
+    arLenReg     := (planBeatsReg - 1).resize(8 bits)
+    arBeatsReg   := planBeatsReg
+    addrReg      := addrReg + (planBeatsReg << log2Up(bytesPerBeat)).resize(axiConfig.addressWidth)
+    remaining    := remaining - planBeatsReg.resize(17 bits)
   }
 
   when(io.axi.ar.fire) {
@@ -179,12 +187,14 @@ case class FoldedAxiWriter(axiConfig: Axi4Config, maxBurstBeats: Int = 256) exte
   val bPending    = RegInit(False)
   val addrReg     = Reg(UInt(axiConfig.addressWidth bits)) init (0)
 
-  val awValidReg  = RegInit(False)
-  val awAddrReg   = Reg(UInt(axiConfig.addressWidth bits)) init (0)
-  val awLenReg    = Reg(UInt(8 bits)) init (0)
-  val awBeatsReg  = Reg(UInt(log2Up(maxBurstBeats + 1) bits)) init (0)
+  val awValidReg   = RegInit(False)
+  val awAddrReg    = Reg(UInt(axiConfig.addressWidth bits)) init (0)
+  val awLenReg     = Reg(UInt(8 bits)) init (0)
+  val awBeatsReg   = Reg(UInt(log2Up(maxBurstBeats + 1) bits)) init (0)
+  val planValidReg = RegInit(False)
+  val planBeatsReg = Reg(UInt(log2Up(maxBurstBeats + 1) bits)) init (0)
 
-  val isIdle   = (remaining === 0) && (burstRemain === 0) && !bPending && !awValidReg
+  val isIdle   = (remaining === 0) && (burstRemain === 0) && !bPending && !awValidReg && !planValidReg
   io.busy     := !isIdle
   io.cmd.ready := isIdle
 
@@ -209,13 +219,19 @@ case class FoldedAxiWriter(axiConfig: Axi4Config, maxBurstBeats: Int = 256) exte
   if (io.axi.aw.config.useQos)    io.axi.aw.qos    := 0
   if (io.axi.aw.config.useRegion) io.axi.aw.region := 0
 
-  when(!awValidReg && (remaining =/= 0) && (burstRemain === 0) && !bPending) {
-    awValidReg := True
-    awAddrReg  := addrReg
-    awLenReg   := (burstLen - 1).resize(8 bits)
-    awBeatsReg := burstLen.resized
-    addrReg    := addrReg + (burstLen << log2Up(bytesPerBeat)).resize(axiConfig.addressWidth)
-    remaining  := remaining - burstLen
+  // Two-stage burst issue: Stage A registers burstLen, Stage B issues AW + updates addrReg/remaining
+  when(!planValidReg && !awValidReg && (remaining =/= 0) && (burstRemain === 0) && !bPending) {
+    planValidReg := True
+    planBeatsReg := burstLen.resized
+  }
+  when(planValidReg) {
+    planValidReg := False
+    awValidReg   := True
+    awAddrReg    := addrReg
+    awLenReg     := (planBeatsReg - 1).resize(8 bits)
+    awBeatsReg   := planBeatsReg
+    addrReg      := addrReg + (planBeatsReg << log2Up(bytesPerBeat)).resize(axiConfig.addressWidth)
+    remaining    := remaining - planBeatsReg.resize(17 bits)
   }
 
   when(io.axi.aw.fire) {
