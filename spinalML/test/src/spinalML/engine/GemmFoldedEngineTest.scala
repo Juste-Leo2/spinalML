@@ -31,8 +31,10 @@ object SimAxiRam {
     axi.b.id     #= 0
     axi.b.resp   #= 0
 
-    // Read channel responder (driven/sampled on falling edges for zero posedge race)
+    // Read channel responder (driven/sampled on falling edges after reset for zero t=0/posedge race)
     fork {
+      cd.waitSampling()
+      cd.waitFallingEdge()
       while (true) {
         axi.ar.ready #= true
         while (!axi.ar.valid.toBoolean) {
@@ -64,6 +66,8 @@ object SimAxiRam {
 
     // Write channel responder
     fork {
+      cd.waitSampling()
+      cd.waitFallingEdge()
       while (true) {
         axi.aw.ready #= true
         while (!axi.aw.valid.toBoolean) {

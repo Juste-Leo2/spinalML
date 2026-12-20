@@ -17,11 +17,11 @@ import spinalML.nn.Accelerator
  * - `TangPrimer20kDdr3` (Gowin_rPLL 303.75 MHz / 75.94 MHz + POR + Ddr3Lite burst controller)
  * - `UartSoC` with `DdrAdapter` (`externalDram = true`)
  *
- * By default (`useAsyncAxiClock = true`), the Accelerator + UART SoC run on the board's 27 MHz
- * `sys_clk` domain and cross cleanly to the 75.94 MHz DDR3 controller via `Axi4ToDdrBurst`
- * + `StreamFifoCC`, keeping ML datapath timing slack comfortable on GW2A-18C while `UartSoC` remains held in reset until DDR3
- * calibration (`init_done`) finishes. Physical port names and instance hierarchy (`ddr3.*`)
- * match `boards/constraints/tang-primer-20k-ddr3.cst` and `.sdc`.
+ * With `useAsyncAxiClock = false` (default), the Accelerator + UART SoC share the DDR3
+ * controller's synchronous 75.94 MHz `pclk` domain (`useAsyncAxiClock = true` falls back
+ * to the 27 MHz `sys_clk` domain with `StreamFifoCC` CDC), eliminating CDC latency while
+ * keeping `UartSoC` held in reset until DDR3 calibration (`init_done`) finishes. Physical
+ * port names and instance hierarchy (`ddr3.*`) match `boards/constraints/tang-primer-20k-ddr3.cst` and `.sdc`.
  */
 class TangPrimer20kDdr3SoC[T <: Data](
   val acceleratorFactory: () => Accelerator[T],
@@ -33,7 +33,7 @@ class TangPrimer20kDdr3SoC[T <: Data](
   val outCount: Int = 10,
   val version: Int = 0x01,
   val ddrConfig: Ddr3Config = Ddr3Config.tangPrimer20k(),
-  val useAsyncAxiClock: Boolean = true,
+  val useAsyncAxiClock: Boolean = false,
   val fence: FenceConfig = FenceConfig.strictDram
 ) extends Component {
   noIoPrefix()

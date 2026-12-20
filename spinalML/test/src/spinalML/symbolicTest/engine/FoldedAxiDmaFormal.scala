@@ -24,9 +24,20 @@ class FoldedAxiReaderFormal extends Component {
 
   val remaining   = dut.remaining.pull()
   val burstRemain = dut.burstRemain.pull()
-  val burstLen    = dut.burstLen.pull()
   val beatsToBnd  = dut.beatsToBoundary.pull()
   val addrReg     = dut.addrReg.pull()
+  val arValidReg  = dut.arValidReg.pull()
+  val arAddrReg   = dut.arAddrReg.pull()
+  val arLenReg    = dut.arLenReg.pull()
+  val arBeatsReg  = dut.arBeatsReg.pull()
+
+  // Snapshot boundary & total-remaining bounds when AR is staged
+  val stagedBeatsToBnd = Reg(UInt(16 bits)) init (0)
+  val stagedRemBefore  = Reg(UInt(17 bits)) init (0)
+  when(!arValidReg && (remaining =/= 0) && (burstRemain === 0)) {
+    stagedBeatsToBnd := beatsToBnd
+    stagedRemBefore  := remaining
+  }
 
   assumeInitial(clockDomain.isResetActive)
 
@@ -44,17 +55,22 @@ class FoldedAxiReaderFormal extends Component {
   }
 
   when(pastValid()) {
-    assert(dut.io.cmd.ready === ((remaining === 0) && (burstRemain === 0)))
-    assert(dut.io.axi.ar.valid === ((remaining =/= 0) && (burstRemain === 0)))
+    assert(dut.io.cmd.ready === ((remaining === 0) && (burstRemain === 0) && !arValidReg))
+    assert(dut.io.axi.ar.valid === arValidReg)
     assert(dut.io.axi.r.ready === dut.io.data.ready)
   }
 
   // Burst legality & 4 KiB boundary safety
   when(dut.io.axi.ar.valid) {
-    assert(dut.io.axi.ar.addr === addrReg)
-    assert(dut.io.axi.ar.len === (burstLen - 1).resize(8 bits))
-    assert(burstLen >= 1 && burstLen <= remaining)
-    assert((dut.io.axi.ar.len.expand + 1) <= beatsToBnd)
+    assert(dut.io.axi.ar.addr === arAddrReg)
+    assert(dut.io.axi.ar.len === arLenReg)
+    assert(arBeatsReg >= 1 && arBeatsReg <= stagedRemBefore)
+    assert((dut.io.axi.ar.len.expand + 1) === arBeatsReg)
+    assert((dut.io.axi.ar.len.expand + 1) <= stagedBeatsToBnd)
+    // Address + burst must stay inside the same 4 KiB page
+    val startOffset = dut.io.axi.ar.addr(0, 12 bits).resize(13 bits)
+    val burstBytes  = ((dut.io.axi.ar.len.expand + 1) << 2).resize(13 bits)
+    assert(startOffset + burstBytes <= 4096)
   }
 
   // Exact R-beat accounting across split bursts
@@ -95,9 +111,19 @@ class FoldedAxiWriterFormal extends Component {
   val remaining   = dut.remaining.pull()
   val burstRemain = dut.burstRemain.pull()
   val bPending    = dut.bPending.pull()
-  val burstLen    = dut.burstLen.pull()
   val beatsToBnd  = dut.beatsToBoundary.pull()
   val addrReg     = dut.addrReg.pull()
+  val awValidReg  = dut.awValidReg.pull()
+  val awAddrReg   = dut.awAddrReg.pull()
+  val awLenReg    = dut.awLenReg.pull()
+  val awBeatsReg  = dut.awBeatsReg.pull()
+
+  val stagedBeatsToBnd = Reg(UInt(16 bits)) init (0)
+  val stagedRemBefore  = Reg(UInt(17 bits)) init (0)
+  when(!awValidReg && (remaining =/= 0) && (burstRemain === 0) && !bPending) {
+    stagedBeatsToBnd := beatsToBnd
+    stagedRemBefore  := remaining
+  }
 
   assumeInitial(clockDomain.isResetActive)
 
@@ -115,6 +141,7 @@ class FoldedAxiWriterFormal extends Component {
 
   when(pastValid()) {
     assert(dut.io.cmd.ready === !dut.io.busy)
+    assert(dut.io.axi.aw.valid === awValidReg)
     assert(dut.io.axi.b.ready === bPending)
     when(!dut.io.busy) {
       assert(!dut.io.axi.aw.valid)
@@ -123,11 +150,15 @@ class FoldedAxiWriterFormal extends Component {
   }
 
   when(dut.io.axi.aw.valid) {
-    assert(dut.io.axi.aw.addr === addrReg)
-    assert(dut.io.axi.aw.len === (burstLen - 1).resize(8 bits))
-    assert(burstLen >= 1 && burstLen <= remaining)
-    assert((dut.io.axi.aw.len.expand + 1) <= beatsToBnd)
+    assert(dut.io.axi.aw.addr === awAddrReg)
+    assert(dut.io.axi.aw.len === awLenReg)
+    assert(awBeatsReg >= 1 && awBeatsReg <= stagedRemBefore)
+    assert((dut.io.axi.aw.len.expand + 1) === awBeatsReg)
+    assert((dut.io.axi.aw.len.expand + 1) <= stagedBeatsToBnd)
     assert(!bPending)
+    val startOffset = dut.io.axi.aw.addr(0, 12 bits).resize(13 bits)
+    val burstBytes  = ((dut.io.axi.aw.len.expand + 1) << 2).resize(13 bits)
+    assert(startOffset + burstBytes <= 4096)
   }
 
   when(dut.io.axi.w.valid) {
@@ -156,10 +187,10 @@ object FoldedAxiDmaFormal {
   def main(args: Array[String]): Unit = {
     val cfg = FormalConfig
       .withSymbiYosys
-      .withBMC(9)
+      .withBMC(12)
       .withTimeout(120)
       .withDebug
-      .withEngies(List(SmtBmc(solver = SmtBmcSolver.cvc4)))
+      .withEngies(List(SmtBmc(solver = SmtBmcSolver.Boolector)))
       .workspacePath("formal")
     cfg.doVerify(new FoldedAxiReaderFormal, "folded_axi_reader_formal")
     cfg.doVerify(new FoldedAxiWriterFormal, "folded_axi_writer_formal")
