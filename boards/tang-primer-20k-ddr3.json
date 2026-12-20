@@ -32,7 +32,6 @@
       "--vopt", "family=GW2A-18C",
       "--vopt", "allow-unconstrained",
       "--ignore-rel-clk",
-      "--tmg-ripup",
       "--placer-heap-timingweight", "40",
       "--placer-heap-critexp", "4",
       "--timing-allow-fail",
