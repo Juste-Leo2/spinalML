@@ -17,11 +17,14 @@ import spinalML.nn.Accelerator
  * - `TangPrimer20kDdr3` (Gowin_rPLL 303.75 MHz / 75.94 MHz + POR + Ddr3Lite burst controller)
  * - `UartSoC` with `DdrAdapter` (`externalDram = true`)
  *
- * With `useAsyncAxiClock = false` (default), the Accelerator + UART SoC share the DDR3
- * controller's synchronous 75.94 MHz `pclk` domain (`useAsyncAxiClock = true` falls back
- * to the 27 MHz `sys_clk` domain with `StreamFifoCC` CDC), eliminating CDC latency while
- * keeping `UartSoC` held in reset until DDR3 calibration (`init_done`) finishes. Physical
- * port names and instance hierarchy (`ddr3.*`) match `boards/constraints/tang-primer-20k-ddr3.cst` and `.sdc`.
+ * With `useAsyncAxiClock = true` and `useHostPll = true` (default), the Accelerator + UART SoC
+ * run in a dedicated 54.00 MHz `Gowin_HostPll` clock domain and cross to the 75.94 MHz DDR3
+ * controller via `Axi4ToDdrBurst` + `StreamFifoCC`, keeping `Ddr3Lite` isolated at ~100 MHz
+ * PnR Fmax while preserving comfortable SoC timing slack and holding `UartSoC` in reset until
+ * both PLLs lock and DDR3 calibration (`init_done`) finishes. Setting `useHostPll = false` falls
+ * back to `sys_clk` (`clkFreq`), and `useAsyncAxiClock = false` runs synchronously on `pclk`.
+ * Physical port names and instance hierarchy (`ddr3.*`) match
+ * `boards/constraints/tang-primer-20k-ddr3.cst` and `.sdc`.
  */
 class TangPrimer20kDdr3SoC[T <: Data](
   val acceleratorFactory: () => Accelerator[T],
@@ -33,8 +36,10 @@ class TangPrimer20kDdr3SoC[T <: Data](
   val outCount: Int = 10,
   val version: Int = 0x01,
   val ddrConfig: Ddr3Config = Ddr3Config.tangPrimer20k(),
-  val useAsyncAxiClock: Boolean = false,
-  val fence: FenceConfig = FenceConfig.strictDram
+  val useAsyncAxiClock: Boolean = true,
+  val fence: FenceConfig = FenceConfig.strictDram,
+  val useHostPll: Boolean = true,
+  val enableDiagProbes: Boolean = true
 ) extends Component {
   noIoPrefix()
 
@@ -64,10 +69,23 @@ class TangPrimer20kDdr3SoC[T <: Data](
     val DDR3_ODT    = out Bool()
   }
 
+  val hostPll = if (useAsyncAxiClock && useHostPll) {
+    val pll = new Gowin_HostPll()
+    pll.io.clkin := io.sys_clk
+    pll
+  } else null
+
+  val asyncClock = if (!useAsyncAxiClock) null
+                   else if (useHostPll) hostPll.io.clkout
+                   else io.sys_clk
+  val asyncFreqHz = if (!useAsyncAxiClock) BigInt(ddrConfig.pclkHz)
+                    else if (useHostPll) BigInt(54000000)
+                    else clkFreq
+
   val asyncReset = if (useAsyncAxiClock) Bool() else null
   val asyncHostDomain = if (useAsyncAxiClock) {
     ClockDomain(
-      clock  = io.sys_clk,
+      clock  = asyncClock,
       reset  = asyncReset,
       config = ClockDomainConfig(resetKind = ASYNC, resetActiveLevel = HIGH)
     )
@@ -84,7 +102,7 @@ class TangPrimer20kDdr3SoC[T <: Data](
   ddr3.io.sys_clk    := io.sys_clk
   ddr3.io.sys_resetn := io.sys_resetn
   if (useAsyncAxiClock) {
-    asyncReset := !ddr3.io.rstn_out
+    asyncReset := (if (useHostPll) !(ddr3.io.rstn_out && hostPll.io.lock) else !ddr3.io.rstn_out)
   }
 
   io.DDR3_DQ     <> ddr3.io.pad.DDR3_DQ
@@ -102,7 +120,7 @@ class TangPrimer20kDdr3SoC[T <: Data](
   io.DDR3_ODT    := ddr3.io.pad.DDR3_ODT
 
   val hostClockDomain = if (useAsyncAxiClock) asyncHostDomain else ddr3.controllerClockDomain
-  val hostFreqHz      = if (useAsyncAxiClock) clkFreq else BigInt(ddrConfig.pclkHz)
+  val hostFreqHz      = if (useAsyncAxiClock) asyncFreqHz else BigInt(ddrConfig.pclkHz)
 
   val socArea = new ClockingArea(hostClockDomain) {
     val initReady = if (useAsyncAxiClock) BufferCC(ddr3.io.init_done, False) else ddr3.io.init_done
@@ -120,7 +138,8 @@ class TangPrimer20kDdr3SoC[T <: Data](
       outCount             = outCount,
       version              = version,
       target               = Target.FPGA(),
-      externalDram         = true
+      externalDram         = true,
+      enableDiagProbes     = enableDiagProbes
     )
     // Hold UartSoC in reset until DDR3 calibration completes so early host commands cannot be lost.
     soc.io.resetN := initReady

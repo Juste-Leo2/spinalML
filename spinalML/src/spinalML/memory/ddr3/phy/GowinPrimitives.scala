@@ -143,15 +143,21 @@ class IOBUF extends BlackBox {
   noIoPrefix()
 }
 
-class rPLL extends BlackBox {
-  addGeneric("FCLKIN", "27")
+class rPLL(
+  idivSel: Int = 3,
+  fbdivSel: Int = 44,
+  odivSel: Int = 2,
+  fclkin: String = "27",
+  psdaSel: String = "0100"
+) extends BlackBox {
+  addGeneric("FCLKIN", fclkin)
   addGeneric("DYN_IDIV_SEL", "false")
-  addGeneric("IDIV_SEL", 3)
+  addGeneric("IDIV_SEL", idivSel)
   addGeneric("DYN_FBDIV_SEL", "false")
-  addGeneric("FBDIV_SEL", 44)
+  addGeneric("FBDIV_SEL", fbdivSel)
   addGeneric("DYN_ODIV_SEL", "false")
-  addGeneric("ODIV_SEL", 2)
-  addGeneric("PSDA_SEL", "0100")
+  addGeneric("ODIV_SEL", odivSel)
+  addGeneric("PSDA_SEL", psdaSel)
   addGeneric("DYN_DA_EN", "false")
   addGeneric("DUTYDA_SEL", "1000")
   addGeneric("CLKOUT_FT_DIR", B"1'b1")
@@ -212,4 +218,44 @@ class Gowin_rPLL extends Component {
   io.clkoutp := rpll_inst.io.CLKOUTP
   io.clkoutd := rpll_inst.io.CLKOUTD
   io.lock    := rpll_inst.io.LOCK
+}
+
+/**
+ * Secondary Gowin rPLL for the async SoC / Accelerator clock domain (default 54.00 MHz from 27 MHz:
+ * IDIV=0 (/1 -> PFD=27.0 MHz), FBDIV=1 (*2 -> CLKOUT=54.0 MHz), ODIV=16 (VCO=864 MHz)).
+ * Uses `rpll_host` so `tang-primer-20k-ddr3.cst`'s `*pll/rpll_inst` PLL_L[0] anchor stays
+ * exclusive to the DDR3 controller PLL.
+ */
+class Gowin_HostPll(
+  val idivSel: Int = 0,
+  val fbdivSel: Int = 1,
+  val odivSel: Int = 16,
+  val fclkin: String = "27"
+) extends Component {
+  val io = new Bundle {
+    val clkin  = in Bool()
+    val clkout = out Bool()
+    val lock   = out Bool()
+  }
+
+  val rpll_host = new rPLL(
+    idivSel  = idivSel,
+    fbdivSel = fbdivSel,
+    odivSel  = odivSel,
+    fclkin   = fclkin,
+    psdaSel  = "0000"
+  )
+  rpll_host.io.CLKIN   := io.clkin
+  rpll_host.io.CLKFB   := False
+  rpll_host.io.RESET   := False
+  rpll_host.io.RESET_P := False
+  rpll_host.io.FBDSEL  := B(0, 6 bits)
+  rpll_host.io.IDSEL   := B(0, 6 bits)
+  rpll_host.io.ODSEL   := B(0, 6 bits)
+  rpll_host.io.PSDA    := B(0, 4 bits)
+  rpll_host.io.DUTYDA  := B(0, 4 bits)
+  rpll_host.io.FDLY    := B(0, 4 bits)
+
+  io.clkout := rpll_host.io.CLKOUT
+  io.lock   := rpll_host.io.LOCK
 }
