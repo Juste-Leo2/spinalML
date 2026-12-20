@@ -39,7 +39,7 @@ class TangPrimer20kDdr3SoC[T <: Data](
   val useAsyncAxiClock: Boolean = true,
   val fence: FenceConfig = FenceConfig.strictDram,
   val useHostPll: Boolean = true,
-  val enableDiagProbes: Boolean = true
+  val enableDiagProbes: Boolean = false
 ) extends Component {
   noIoPrefix()
 
@@ -79,7 +79,7 @@ class TangPrimer20kDdr3SoC[T <: Data](
                    else if (useHostPll) hostPll.io.clkout
                    else io.sys_clk
   val asyncFreqHz = if (!useAsyncAxiClock) BigInt(ddrConfig.pclkHz)
-                    else if (useHostPll) BigInt(54000000)
+                    else if (useHostPll) BigInt(40500000)
                     else clkFreq
 
   val asyncReset = if (useAsyncAxiClock) Bool() else null

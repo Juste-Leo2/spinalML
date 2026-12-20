@@ -221,14 +221,14 @@ class Gowin_rPLL extends Component {
 }
 
 /**
- * Secondary Gowin rPLL for the async SoC / Accelerator clock domain (default 54.00 MHz from 27 MHz:
- * IDIV=0 (/1 -> PFD=27.0 MHz), FBDIV=1 (*2 -> CLKOUT=54.0 MHz), ODIV=16 (VCO=864 MHz)).
+ * Secondary Gowin rPLL for the async SoC / Accelerator clock domain (default 40.50 MHz from 27 MHz:
+ * IDIV=1 (/2 -> PFD=13.5 MHz), FBDIV=2 (*3 -> CLKOUT=40.5 MHz), ODIV=16 (VCO=648 MHz)).
  * Uses `rpll_host` so `tang-primer-20k-ddr3.cst`'s `*pll/rpll_inst` PLL_L[0] anchor stays
  * exclusive to the DDR3 controller PLL.
  */
 class Gowin_HostPll(
-  val idivSel: Int = 0,
-  val fbdivSel: Int = 1,
+  val idivSel: Int = 1,
+  val fbdivSel: Int = 2,
   val odivSel: Int = 16,
   val fclkin: String = "27"
 ) extends Component {
