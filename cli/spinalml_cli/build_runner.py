@@ -551,7 +551,7 @@ def _execute_yosys_synthesis(
     yosys_bin = get_bin_path("yosys")
     synth_cmd_name = board_cfg.get("build", {}).get("synth_cmd", "synth_gowin")
 
-    if no_dsp or "synth_gowin" in synth_cmd_name:
+    if no_dsp:
         if "-nodsp" not in synth_cmd_name:
             synth_cmd_name = f"{synth_cmd_name} -nodsp"
 
