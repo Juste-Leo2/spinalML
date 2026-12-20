@@ -133,7 +133,7 @@ case class AddrGen2D[T <: Data](
   val strideWChunksReg = Reg(UInt(addrW bits)) init (0) // strideW * cChunks
   val padLeftAddrReg   = Reg(UInt(addrW bits)) init (0) // (-padLeft * cChunks) mod 2^addrW
   val kyStartAddrReg   = Reg(UInt(addrW bits)) init (0) // kyStart * wordsPerRow
-  val kRowStartReg     = Reg(UInt(kRowW bits)) init (0) // kxStart * cChunks + cStart
+  val kStartOffReg     = Reg(UInt(addrW bits)) init (0) // kyStart * wordsPerRow + kxStart * cChunks + cStart
 
   // Running Conv2D address accumulators (zero multipliers on critical path)
   val yBaseAddrReg     = Reg(UInt(addrW bits)) init (0) // baseAddr + (yOut*strideH - padTop)*wordsPerRow
@@ -147,7 +147,7 @@ case class AddrGen2D[T <: Data](
   val kxCntReg    = Reg(UInt(addrCfg.kWW bits)) init (0)
   val kyCntReg    = Reg(UInt(addrCfg.kHW bits)) init (0)
   val kyOffAddrReg = Reg(UInt(addrW bits)) init (0) // ky * wordsPerRow
-  val kRowOffReg   = Reg(UInt(kRowW bits)) init (0) // kx * cChunks + cChunk
+  val kAddrOffReg  = Reg(UInt(addrW bits)) init (0) // ky * wordsPerRow + kx * cChunks + cChunk
 
   // Running Linear address accumulator: baseAddr + kStart + row * cChunks
   val linRowAddrReg     = Reg(UInt(addrW bits)) init (0)
@@ -170,7 +170,7 @@ case class AddrGen2D[T <: Data](
   val effKx        = Mux(kIsZero, cmdReg.kxStart, kxCntReg)
   val effKy        = Mux(kIsZero, cmdReg.kyStart, kyCntReg)
   val effKyOffAddr = Mux(kIsZero, kyStartAddrReg, kyOffAddrReg)
-  val effKRowOff   = Mux(kIsZero, kRowStartReg, kRowOffReg)
+  val effKAddrOff  = Mux(kIsZero, kStartOffReg, kAddrOffReg)
 
   // Signed 2D input coordinates + OOB padding check (1 adder each)
   val iySigned = (effYBaseSigned + effKy.resize(coordW - 1).intoSInt).resize(coordW)
@@ -181,8 +181,8 @@ case class AddrGen2D[T <: Data](
     (ixSigned < 0) ||
     (ixSigned >= cmdReg.wIn.resize(coordW - 1).intoSInt)
 
-  // Multiplier-free address calculation (2 adders for Conv2D, 1 adder for Linear)
-  val convAddr   = (effXyBaseAddr + effKyOffAddr + effKRowOff).resize(addrW)
+  // Multiplier-free address calculation (1 adder each for Conv2D and Linear)
+  val convAddr   = (effXyBaseAddr + effKAddrOff).resize(addrW)
   val linearAddr = (effLinRowAddr + io.aPort.kChunk.resize(addrW)).resize(addrW)
 
   val effOob  = !cmdReg.isLinear && convOob
@@ -229,11 +229,13 @@ case class AddrGen2D[T <: Data](
     val kxWrap    = kxNext >= cmdReg.kW.resize(addrCfg.kWW + 1)
     val kRowWrap  = cWrap && kxWrap
 
+    val nextKyOff  = (effKyOffAddr + cmdReg.wordsPerRow.resize(addrW)).resize(addrW)
+    val nextKAddr  = (effKAddrOff + 1).resize(addrW)
     cCntReg      := Mux(cWrap, U(0, addrCfg.cChunkW bits), cNextStep.resize(addrCfg.cChunkW))
     kxCntReg     := Mux(!cWrap, effKx, Mux(kxWrap, U(0, addrCfg.kWW bits), kxNext.resize(addrCfg.kWW)))
     kyCntReg     := Mux(!kRowWrap, effKy, (effKy + 1).resize(addrCfg.kHW))
-    kRowOffReg   := Mux(kRowWrap, U(0, kRowW bits), (effKRowOff + 1).resize(kRowW))
-    kyOffAddrReg := Mux(kRowWrap, (effKyOffAddr + cmdReg.wordsPerRow.resize(addrW)).resize(addrW), effKyOffAddr)
+    kAddrOffReg  := Mux(kRowWrap, nextKyOff, nextKAddr)
+    kyOffAddrReg := Mux(kRowWrap, nextKyOff, effKyOffAddr)
   }
 
   // Command init takes precedence on tile start (always 1+ cycle before first aPort.valid)
@@ -259,7 +261,8 @@ case class AddrGen2D[T <: Data](
     val y0Addr  = (io.cmd.baseAddr + (y0S.resize(addrW).asUInt * wpr.resize(addrW)).resize(addrW)).resize(addrW)
     val x0Addr  = (x0S.resize(addrW).asUInt * cc.resize(addrW)).resize(addrW)
     val ky0Addr = (io.cmd.kyStart * wpr).resize(addrW)
-    val kr0Addr = ((io.cmd.kxStart * cc).resize(kRowW) + io.cmd.cStart.resize(kRowW)).resize(kRowW)
+    val kr0Addr = ((io.cmd.kxStart * cc).resize(addrW) + io.cmd.cStart.resize(addrW)).resize(addrW)
+    val k0Off   = (ky0Addr + kr0Addr).resize(addrW)
     val lin0    = (io.cmd.baseAddr + io.cmd.kStart.resize(addrW)).resize(addrW)
 
     negPadLeftReg    := negPL
@@ -269,7 +272,7 @@ case class AddrGen2D[T <: Data](
     strideWChunksReg := sWChunks
     padLeftAddrReg   := negPLAddr
     kyStartAddrReg   := ky0Addr
-    kRowStartReg     := kr0Addr
+    kStartOffReg     := k0Off
     yBaseAddrReg     := y0Addr
     xBaseAddrReg     := x0Addr
     xyBaseAddrReg    := (y0Addr + x0Addr).resize(addrW)
@@ -293,6 +296,6 @@ case class AddrGen2D[T <: Data](
     kxCntReg     := io.cmd.kxStart
     kyCntReg     := io.cmd.kyStart
     kyOffAddrReg := ky0Addr
-    kRowOffReg   := kr0Addr
+    kAddrOffReg  := k0Off
   }
 }
