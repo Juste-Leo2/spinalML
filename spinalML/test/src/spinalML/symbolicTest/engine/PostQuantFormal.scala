@@ -14,14 +14,16 @@ import spinalML.engine.{PostQuant, PostQuantConfig, PostQuantWordPacker, QuantFm
 class PostQuantStreamFormal extends Component {
   val cfg = PostQuantConfig(
     vecLanes = 1, macK = 4, accBits = 16, outElemBits = 8, multBits = 8, maxShiftBits = 4,
-    enableBias = false, enableRequant = false, enableRelu = true,
+    enableBias = false, enableRequant = true, enableRelu = true,
     outFmts = Seq(QuantFmt.I8), rounding = RoundingMode.Rne
   )
   val dut = FormalDut(PostQuant(cfg))
 
-  dut.io.params.shift    := 0
-  dut.io.params.reluEn   := True
-  dut.io.params.outFmtId := 0
+  dut.io.params.requantEn := True
+  dut.io.params.shift     := 0
+  dut.io.params.reluEn    := True
+  dut.io.params.outFmtId  := 0
+  dut.io.scaleMul.foreach(_ := 1)
   anyseq(dut.io.in.valid)
   dut.io.in.payload.foreach(_ := 0)
   anyseq(dut.io.out.ready)
@@ -40,7 +42,7 @@ class PostQuantStreamFormal extends Component {
   }
 
   when(pastValid()) {
-    assert(inFlight <= 4)
+    assert(inFlight <= 5)
     when(inFlight === 0) {
       assert(!dut.io.out.valid)
     }
@@ -107,7 +109,7 @@ object PostQuantFormal {
       .withBMC(9)
       .withTimeout(120)
       .withDebug
-      .withEngies(List(SmtBmc(solver = SmtBmcSolver.cvc4)))
+      .withEngies(List(SmtBmc(solver = SmtBmcSolver.Boolector)))
       .workspacePath("formal")
     cfg.doVerify(new PostQuantStreamFormal, "post_quant_stream_formal")
     cfg.doVerify(new PostQuantWordPackerFormal, "post_quant_word_packer_formal")

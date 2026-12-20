@@ -15,6 +15,55 @@ import spinalML.utils.{Float => MlFloat}
 object PostQuantMath {
 
   /**
+   * Stage-A precomputation for [[runtimeShiftRound]]: performs the variable barrel shift,
+   * guard/sticky extraction, and `roundUp` decision without the final increment adder.
+   */
+  def runtimeShiftPrep(
+    value: SInt,
+    shift: UInt,
+    rounding: RoundingMode = RoundingConfig.current
+  ): (SInt, Bool, Bool) = {
+    val inW = value.getWidth
+    val idxW = log2Up(inW max 2)
+    val cmpW = shift.getWidth max log2Up(inW + 1)
+    val shiftExt = shift.resize(cmpW)
+    val overflowShift = shiftExt >= U(inW, cmpW bits)
+    val shiftClamped = Mux(overflowShift, U(inW - 1, idxW bits), shift.resize(idxW))
+
+    val rawShifted = (value >> shiftClamped).resize(inW)
+    val roundUp = if (rounding == RoundingMode.Truncate) {
+      False
+    } else {
+      val shiftMinus1 = Mux(shift === 0, U(0, idxW bits), (shift - 1).resize(idxW))
+      val guard = (value.asUInt >> shiftMinus1)(0)
+      val stickyMask = ((U(1, inW bits) << shiftMinus1) - 1).resize(inW)
+      val sticky = (shiftExt >= U(2, cmpW bits)) && ((value.asUInt & stickyMask) =/= 0)
+      (shiftExt =/= U(0, cmpW bits)) && guard && (sticky || rawShifted(0))
+    }
+    (rawShifted, roundUp, overflowShift)
+  }
+
+  /** Stage-B completion for [[runtimeShiftRound]]: conditional +1 increment and overflow select. */
+  def runtimeShiftFinish(
+    rawShifted: SInt,
+    roundUp: Bool,
+    overflowShift: Bool,
+    negSrc: Bool,
+    outWidth: Int,
+    rounding: RoundingMode = RoundingConfig.current
+  ): SInt = {
+    val inW = rawShifted.getWidth
+    val result = SInt(inW bits)
+    if (rounding == RoundingMode.Truncate) {
+      result := Mux(overflowShift, Mux(negSrc, S(-1, inW bits), S(0, inW bits)), rawShifted)
+    } else {
+      val rneVal = (rawShifted + Mux(roundUp, S(1, inW bits), S(0, inW bits))).resize(inW)
+      result := Mux(overflowShift, S(0, inW bits), rneVal)
+    }
+    result.resize(outWidth)
+  }
+
+  /**
    * Arithmetic right shift with RNE (guard + sticky, tie-to-even) or truncation,
    * preserving full dynamic range prior to optional ReLU / zero-point / clamping.
    */
@@ -24,28 +73,8 @@ object PostQuantMath {
     outWidth: Int,
     rounding: RoundingMode = RoundingConfig.current
   ): SInt = {
-    val inW = value.getWidth
-    val idxW = log2Up(inW max 2)
-    val cmpW = shift.getWidth max log2Up(inW + 1)
-    val shiftExt = shift.resize(cmpW)
-    val shiftClamped = Mux(shiftExt >= U(inW, cmpW bits), U(inW - 1, idxW bits), shift.resize(idxW))
-
-    val rawShifted = (value >> shiftClamped).resize(inW)
-    val overflowShift = shiftExt >= U(inW, cmpW bits)
-
-    val result = SInt(inW bits)
-    if (rounding == RoundingMode.Truncate) {
-      result := Mux(overflowShift, Mux(value.msb, S(-1, inW bits), S(0, inW bits)), rawShifted)
-    } else {
-      val shiftMinus1 = Mux(shift === 0, U(0, idxW bits), (shift - 1).resize(idxW))
-      val guard = (value.asUInt >> shiftMinus1)(0)
-      val stickyMask = ((U(1, inW bits) << shiftMinus1) - 1).resize(inW)
-      val sticky = (shiftExt >= U(2, cmpW bits)) && ((value.asUInt & stickyMask) =/= 0)
-      val roundUp = (shiftExt =/= U(0, cmpW bits)) && guard && (sticky || rawShifted(0))
-      val rneVal = (rawShifted + Mux(roundUp, S(1, inW bits), S(0, inW bits))).resize(inW)
-      result := Mux(overflowShift, S(0, inW bits), rneVal)
-    }
-    result.resize(outWidth)
+    val (rawShifted, roundUp, overflowShift) = runtimeShiftPrep(value, shift, rounding)
+    runtimeShiftFinish(rawShifted, roundUp, overflowShift, value.msb, outWidth, rounding)
   }
 
   /** Clamp a signed intermediate value to the two's-complement or unsigned range of `fmt`, encoded in `containerBits`. */
@@ -174,39 +203,74 @@ case class PostQuant(cfg: PostQuantConfig) extends Component {
   }
   val s1Reg = s1Comb.m2sPipe()
 
-  // Stage 2: >> shift (RNE) -> optional ReLU -> optional +zpOut -> format clamp
+  // Stage 2a: variable barrel-shift + guard/sticky/roundUp prep (single shift path)
+  // Stage 2b: final RNE +1 increment -> optional ReLU -> optional +zpOut -> format clamp
   val clampInW = (cfg.outElemBits + 16) max 24
-  val s2Comb = Stream(Vec(Bits(cfg.outElemBits bits), lanes))
-  s2Comb.arbitrationFrom(s1Reg)
 
-  for (l <- 0 until lanes) {
-    val shifted = if (cfg.enableRequant) {
-      Mux(
-        s1Reg.params.requantEn,
-        PostQuantMath.runtimeShiftRound(s1Reg.scaled(l), s1Reg.params.shift, clampInW, cfg.rounding),
-        PostQuantMath.runtimeShiftRound(s1Reg.scaled(l), U(0, cfg.maxShiftBits bits), clampInW, cfg.rounding)
+  val s2Out = if (cfg.enableRequant) {
+    case class Stage2APayload() extends Bundle {
+      val rawShifted    = Vec(SInt(cfg.prodBits bits), lanes)
+      val roundUp       = Vec(Bool(), lanes)
+      val overflowShift = Vec(Bool(), lanes)
+      val negSrc        = Vec(Bool(), lanes)
+      val params        = PostQuantParams(cfg)
+    }
+
+    val s2aComb = Stream(Stage2APayload())
+    s2aComb.arbitrationFrom(s1Reg)
+    s2aComb.params := s1Reg.params
+    val effShift = Mux(s1Reg.params.requantEn, s1Reg.params.shift, U(0, cfg.maxShiftBits bits))
+    for (l <- 0 until lanes) {
+      val (rawS, rUp, ovf) = PostQuantMath.runtimeShiftPrep(s1Reg.scaled(l), effShift, cfg.rounding)
+      s2aComb.rawShifted(l)    := rawS
+      s2aComb.roundUp(l)       := rUp
+      s2aComb.overflowShift(l) := ovf
+      s2aComb.negSrc(l)        := s1Reg.scaled(l).msb
+    }
+    val s2aReg = s2aComb.m2sPipe()
+
+    val s2bComb = Stream(Vec(Bits(cfg.outElemBits bits), lanes))
+    s2bComb.arbitrationFrom(s2aReg)
+    for (l <- 0 until lanes) {
+      val shifted = PostQuantMath.runtimeShiftFinish(
+        s2aReg.rawShifted(l), s2aReg.roundUp(l), s2aReg.overflowShift(l), s2aReg.negSrc(l), clampInW, cfg.rounding
       )
-    } else {
-      s1Reg.scaled(l).resize(clampInW)
+      val postRelu = if (cfg.enableRelu) {
+        Mux(s2aReg.params.reluEn && shifted < 0, S(0, clampInW bits), shifted)
+      } else {
+        shifted
+      }
+      val withZp = if (cfg.enableZeroPointOut) {
+        (postRelu + s2aReg.params.zpOut.resize(clampInW)).resize(clampInW)
+      } else {
+        postRelu
+      }
+      val candidates = cfg.intOutFmts.map(fmt => PostQuantMath.clampToFmt(withZp, fmt, cfg.outElemBits))
+      s2bComb.payload(l) := (if (candidates.size == 1) candidates.head else Vec(candidates)(s2aReg.params.outFmtId))
     }
-
-    val postRelu = if (cfg.enableRelu) {
-      Mux(s1Reg.params.reluEn && shifted < 0, S(0, clampInW bits), shifted)
-    } else {
-      shifted
+    s2bComb
+  } else {
+    val s2Comb = Stream(Vec(Bits(cfg.outElemBits bits), lanes))
+    s2Comb.arbitrationFrom(s1Reg)
+    for (l <- 0 until lanes) {
+      val shifted = s1Reg.scaled(l).resize(clampInW)
+      val postRelu = if (cfg.enableRelu) {
+        Mux(s1Reg.params.reluEn && shifted < 0, S(0, clampInW bits), shifted)
+      } else {
+        shifted
+      }
+      val withZp = if (cfg.enableZeroPointOut) {
+        (postRelu + s1Reg.params.zpOut.resize(clampInW)).resize(clampInW)
+      } else {
+        postRelu
+      }
+      val candidates = cfg.intOutFmts.map(fmt => PostQuantMath.clampToFmt(withZp, fmt, cfg.outElemBits))
+      s2Comb.payload(l) := (if (candidates.size == 1) candidates.head else Vec(candidates)(s1Reg.params.outFmtId))
     }
-
-    val withZp = if (cfg.enableZeroPointOut) {
-      (postRelu + s1Reg.params.zpOut.resize(clampInW)).resize(clampInW)
-    } else {
-      postRelu
-    }
-
-    val candidates = cfg.intOutFmts.map(fmt => PostQuantMath.clampToFmt(withZp, fmt, cfg.outElemBits))
-    s2Comb.payload(l) := (if (candidates.size == 1) candidates.head else Vec(candidates)(s1Reg.params.outFmtId))
+    s2Comb
   }
 
-  io.out <-< s2Comb
+  io.out <-< s2Out
 }
 
 /**
