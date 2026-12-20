@@ -106,7 +106,7 @@ object PostQuantFormal {
   def main(args: Array[String]): Unit = {
     val cfg = FormalConfig
       .withSymbiYosys
-      .withBMC(9)
+      .withBMC(10)
       .withTimeout(120)
       .withDebug
       .withEngies(List(SmtBmc(solver = SmtBmcSolver.Boolector)))

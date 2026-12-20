@@ -270,7 +270,9 @@ case class PostQuant(cfg: PostQuantConfig) extends Component {
     s2Comb
   }
 
-  io.out <-< s2Out
+  // Register ready backpressure as well as valid/payload (`<-/<` = m2sPipe + s2mPipe)
+  // so downstream FSM/packer ready logic does not chain backward to gemm.outFifo.
+  io.out <-/< s2Out
 }
 
 /**
@@ -333,7 +335,7 @@ case class PostQuantFloat(
     s1Comb.payload(l) := afterRelu
   }
 
-  io.out <-< s1Comb
+  io.out <-/< s1Comb
 }
 
 /** Word output from [[PostQuantWordPacker]], ready to write directly to `SRAM_A`. */
