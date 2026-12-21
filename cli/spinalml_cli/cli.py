@@ -4,6 +4,7 @@ import subprocess
 import sys
 import time
 import typer
+import typer.core
 from typing import List, Optional
 from pathlib import Path
 
@@ -11,10 +12,45 @@ from .config import load_config, get_bin_path, get_project_root, get_active_fram
 from .installer import setup_tools
 from .compile_flow import resolve_rounding as _resolve_rounding
 
+class _SpinalMLGroup(typer.core.TyperGroup):
+    """Hide completion options from default --help; reveal them with --help-all."""
+
+    def get_params(self, ctx):
+        params = super().get_params(ctx)
+        show_all = bool(ctx.params.get("help_all", False))
+        for p in params:
+            if p.name in ("install_completion", "show_completion"):
+                p.hidden = not show_all
+        return params
+
+
 app = typer.Typer(
+    cls=_SpinalMLGroup,
     help="SpinalML CLI - Wrapper for FPGA Tools",
-    context_settings={"help_option_names": ["-h", "--help"]}
+    epilog="Tip: run 'spinalml --help-all' (-a) to show Dev verification suites and Toolchain wrappers.",
+    context_settings={"help_option_names": ["-h", "--help"]},
 )
+
+
+@app.callback(invoke_without_command=True)
+def _main_callback(
+    ctx: typer.Context,
+    help_all: bool = typer.Option(
+        False,
+        "-a",
+        "--help-all",
+        is_eager=True,
+        help="Show all commands (including Dev verification & Toolchain wrappers) and exit.",
+    ),
+):
+    if help_all:
+        for cmd in ctx.command.commands.values():
+            cmd.hidden = False
+        typer.echo(ctx.get_help())
+        raise typer.Exit()
+    if ctx.invoked_subcommand is None:
+        typer.echo(ctx.get_help())
+        raise typer.Exit()
 
 @app.command()
 def setup(
@@ -29,7 +65,7 @@ def setup(
     config = load_config()
     setup_tools(config, debug=debug, force=force, clean_cache=clean_cache)
 
-@app.command()
+@app.command(rich_help_panel="Toolchain & Maintenance", hidden=True)
 def doctor():
     """
     Check the health of the uv-managed Python envs (interpreter, pins, leaks).
@@ -40,7 +76,7 @@ def doctor():
     if not ok:
         raise typer.Exit(code=1)
 
-@app.command(name="pylibs")
+@app.command(name="pylibs", rich_help_panel="Toolchain & Maintenance", hidden=True)
 def pylibs():
     """
     Show pinned vs installed Python packages for each managed env.
@@ -51,7 +87,7 @@ def pylibs():
     if not ok:
         raise typer.Exit(code=1)
 
-@app.command(name="clean-cache")
+@app.command(name="clean-cache", rich_help_panel="Toolchain & Maintenance", hidden=True)
 def clean_cache(
     debug: bool = typer.Option(False, "--debug", help="Show verbose raw logs")
 ):
@@ -119,49 +155,49 @@ def run_tool(tool_name: str, args: List[str], exit_on_error: bool = True) -> int
             sys.exit(1)
         return 1
 
-@app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+@app.command(rich_help_panel="Toolchain & Maintenance", hidden=True, context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
 def mill(ctx: typer.Context):
     """
     Run Mill build tool
     """
     run_tool("mill", ctx.args)
 
-@app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+@app.command(rich_help_panel="Toolchain & Maintenance", hidden=True, context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
 def verilator(ctx: typer.Context):
     """
     Run Verilator
     """
     run_tool("verilator", ctx.args)
 
-@app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+@app.command(rich_help_panel="Toolchain & Maintenance", hidden=True, context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
 def uv(ctx: typer.Context):
     """
     Run uv (managed Python package manager)
     """
     run_tool("uv", ctx.args)
 
-@app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+@app.command(rich_help_panel="Toolchain & Maintenance", hidden=True, context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
 def sby(ctx: typer.Context):
     """
     Run SymbiYosys (sby)
     """
     run_tool("sby", ctx.args)
 
-@app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+@app.command(rich_help_panel="Toolchain & Maintenance", hidden=True, context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
 def nextpnr(ctx: typer.Context, arch: str = typer.Argument(..., help="Architecture (e.g. ice40, ecp5, himbaechel)")):
     """
     Run nextpnr. Use args to specify architecture (e.g. 'spinalml nextpnr ice40')
     """
     run_tool(f"nextpnr-{arch}", ctx.args)
     
-@app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+@app.command(rich_help_panel="Toolchain & Maintenance", hidden=True, context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
 def yosys(ctx: typer.Context):
     """
     Run Yosys
     """
     run_tool("yosys", ctx.args)
 
-@app.command(name="openfpgaloader", context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+@app.command(name="openfpgaloader", rich_help_panel="Toolchain & Maintenance", hidden=True, context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
 def open_fpga_loader(ctx: typer.Context):
     """
     Run openFPGALoader
@@ -514,7 +550,7 @@ def test(
     if rc != 0:
         raise typer.Exit(code=rc)
 
-@app.command(name="test-all", rich_help_panel="Dev")
+@app.command(name="test-all", rich_help_panel="Dev", hidden=True)
 def test_all(
     filter: Optional[str] = typer.Option(None, "-k", "--filter", help="Filter tests by name pattern (regex or substring)"),
     fail_fast: bool = typer.Option(False, "-x", "--fail-fast", help="Stop execution immediately on first failure"),
@@ -533,7 +569,7 @@ def test_all(
     if code != 0:
         raise typer.Exit(code=code)
 
-@app.command(name="test-all-formal", rich_help_panel="Dev")
+@app.command(name="test-all-formal", rich_help_panel="Dev", hidden=True)
 def test_all_formal(
     filter: Optional[str] = typer.Option(None, "-k", "--filter", help="Filter formal tests by name pattern (regex or substring)"),
     fail_fast: bool = typer.Option(False, "-x", "--fail-fast", help="Stop execution immediately on first failure"),
@@ -553,7 +589,7 @@ def test_all_formal(
     if code != 0:
         raise typer.Exit(code=code)
 
-@app.command(name="test-all-oracle", rich_help_panel="Dev", context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+@app.command(name="test-all-oracle", rich_help_panel="Dev", hidden=True, context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
 def test_all_oracle(
     ctx: typer.Context,
     filter: Optional[str] = typer.Option(None, "-k", "--filter", help="Filter oracle ops/cases by name pattern"),
