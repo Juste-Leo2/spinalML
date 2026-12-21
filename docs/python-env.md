@@ -1,31 +1,31 @@
 # Python environments (uv-managed)
 
 > Single source of truth for pins: `requirements/` + `/requirements.txt`.
-> Humans never hand-install beyond bootstrapping the CLI: `spinalml setup [--dev]`.
+> Humans never hand-install beyond bootstrapping the CLI: `spinalml setup`.
 
 ## 1. Layout — 2 envs, no more
 
 | Env | Path | Content | Created by |
 | --- | ---- | ------- | ---------- |
 | CLI | `<root>/.venv` | `/requirements.txt` (typer, requests, rich) | Dev bootstrap (`uv venv` + `uv pip install`) |
-| managed | `~/.spinalml_tools/.venv` | base + dram (LiteDRAM), + dev extras with `--dev` | `setup` / `setup --dev` |
+| managed | `~/.spinalml_tools/.venv` | base + dram (LiteDRAM) | `setup` |
 
 Requirement sets (`requirements/`):
 
 | File | Packages | Installed… |
 | ---- | -------- | ---------- |
-| `base.txt` | pytest, pytest-cov, numpy (`==`) | …by plain `setup` |
-| `dram.txt` | migen, litex, litedram (`==`, PyPI) | …by plain `setup` (pure Python, cheap) |
-| `dev.txt` | cocotb, cocotb-test, cocotbext-axi (`==`, `sys_platform != 'win32'`) | …by `setup --dev` only |
+| `base.txt` | pytest, pytest-cov, numpy (`==`) | …by `setup` |
+| `dram.txt` | migen, litex, litedram (`==`, PyPI) | …by `setup` (pure Python, cheap) |
+| `oracle.txt` | pytest, numpy, torch CPU (`==`) | …on demand for `test-all-oracle` |
 
 `/requirements.txt` (repo root) is the CLI set only. It keeps the universal
 `pip install -r requirements.txt` reflex working with a safe, minimal result.
 
-**Single-runtime rule.** Test and generation flows (`test-all-python`,
+**Single-runtime rule.** Test and generation flows (`test-all-oracle`, `import`,
 future `dram-gen`) ALWAYS spawn the managed env python by absolute path —
 from sources and frozen alike. The root `.venv` runs the CLI only and can
 never run tests. Shell activated on `.venv` + `pytest` by hand does not work:
-use `spinalml test-all-python`. This is on purpose.
+use `spinalml test-all-oracle`. This is on purpose.
 
 ## 2. Flows
 
@@ -36,32 +36,25 @@ source .venv/bin/activate            # or .venv\Scripts\activate on Windows
 uv pip install -r requirements.txt   # CLI only
 
 python cli/main.py setup             # tools + managed env (base + dram / LiteDRAM ready)
-python cli/main.py setup --dev       # + cocotb (co-simulation)
 
 python cli/main.py doctor            # health: interpreter, pins, leaks
 python cli/main.py pylibs            # pinned vs installed per env
 python cli/main.py uv --version      # managed uv (0.12.18 pinné)
 ```
 
-`setup` is **stateless for the managed env**: plain `setup` always reinstalls the managed env
-WITHOUT dev extras (it `--clear`s, cocotb included). There is no sticky flag:
-pass `--dev` every time you need co-sim. CI therefore runs `setup --dev`
-uniformly in every job — a plain `setup` interleaved between jobs sharing one
-runner would wipe cocotb for the next job. `setup` does NOT `--clear` the root `.venv`,
+`setup` is **stateless for the managed env**: it always reinstalls the managed env
+cleanly via `--clear`. `setup` does NOT `--clear` the root `.venv`,
 avoiding executable locking errors on Windows and ensuring clean separation.
 
 ## 3. Adding a dependency
 
-1. Add the pin to the right file (`base` / `dram` / `dev.txt`; `==`, never `>=`,
+1. Add the pin to the right file (`base` / `dram` / `oracle.txt`; `==`, never `>=`,
    except the CLI set which intentionally uses ranges).
-2. Re-run `setup` / `setup --dev` (venvs are `--clear`ed: exactness guaranteed).
+2. Re-run `setup` (venvs are `--clear`ed: exactness guaranteed).
 3. Check `spinalml pylibs` (must be all OK) and `spinalml doctor`.
 
 ## 4. Platform policy
 
-- cocotb is excluded on native Windows by markers (`sys_platform != 'win32'`,
-  kept as-is): `--dev` degrades gracefully there, no special code. Co-sim runs
-  on Linux / WSL (see the `test-all-python` notice).
 - The LiteX stack (`migen`, `litex`, `litedram`) is pure Python: same risk class as typer, installs everywhere.
 - The PyInstaller exe is CLI-only (typer/rich/requests). Heavy sets (LiteDRAM, pytest) live in
   the managed env (`~/.spinalml_tools/.venv`), never in the exe — that is what keeps the binary small,

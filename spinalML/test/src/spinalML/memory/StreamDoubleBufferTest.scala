@@ -348,12 +348,4 @@ class StreamDoubleBufferTest extends AnyFunSuite {
       println("[StreamDoubleBufferTest] All residency, reload and eager prefetch contract checks PASSED cleanly!")
     }
   }
-
-  test("Generate Verilog for Python Cocotb") {
-    SpinalConfig().generateVerilog {
-      val dut = StreamDoubleBuffer(I32(), depth = 8, lanes = 2) // 4 addresses per bank
-      dut.setDefinitionName("StreamDoubleBufferTestComp")
-      dut
-    }
-  }
 }

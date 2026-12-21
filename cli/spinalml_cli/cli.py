@@ -21,15 +21,13 @@ def setup(
     debug: bool = typer.Option(False, "--debug", help="Show verbose raw logs"),
     force: bool = typer.Option(False, "-f", "--force", help="Force reinstallation of tools even if already up to date"),
     clean_cache: bool = typer.Option(False, "--clean-cache", help="Clean Coursier & Ivy caches before setup"),
-    dev: bool = typer.Option(False, "--dev", help="Also install co-simulation extras (cocotb) into the managed Python env")
 ):
     """
     Download and extract all necessary tools (Mill, OSS CAD Suite, uv) to ~/.spinalml_tools,
     then (re)create the uv-managed Python env (~/.spinalml_tools/.venv for tests and LiteDRAM).
-    Plain setup leaves cocotb out; --dev adds it.
     """
     config = load_config()
-    setup_tools(config, debug=debug, force=force, clean_cache=clean_cache, dev=dev)
+    setup_tools(config, debug=debug, force=force, clean_cache=clean_cache)
 
 @app.command()
 def doctor():
@@ -516,7 +514,7 @@ def test(
     if rc != 0:
         raise typer.Exit(code=rc)
 
-@app.command(name="test-all", hidden=True)
+@app.command(name="test-all", rich_help_panel="Dev")
 def test_all(
     filter: Optional[str] = typer.Option(None, "-k", "--filter", help="Filter tests by name pattern (regex or substring)"),
     fail_fast: bool = typer.Option(False, "-x", "--fail-fast", help="Stop execution immediately on first failure"),
@@ -535,7 +533,7 @@ def test_all(
     if code != 0:
         raise typer.Exit(code=code)
 
-@app.command(name="test-all-formal", hidden=True)
+@app.command(name="test-all-formal", rich_help_panel="Dev")
 def test_all_formal(
     filter: Optional[str] = typer.Option(None, "-k", "--filter", help="Filter formal tests by name pattern (regex or substring)"),
     fail_fast: bool = typer.Option(False, "-x", "--fail-fast", help="Stop execution immediately on first failure"),
@@ -555,74 +553,7 @@ def test_all_formal(
     if code != 0:
         raise typer.Exit(code=code)
 
-@app.command(name="test-all-python", hidden=True, context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
-def test_all_python(
-
-    ctx: typer.Context,
-    filter: Optional[str] = typer.Option(None, "-k", "--filter", help="Filter tests by name pattern (regex or substring)"),
-    fail_fast: bool = typer.Option(False, "-x", "--fail-fast", help="Stop execution immediately on first failure"),
-    verbose: bool = typer.Option(False, "-v", "--verbose", help="Print failure logs and error traces directly to the terminal"),
-    log_dir: Optional[Path] = typer.Option(None, "--log-dir", help="Directory to store failure logs (default: out/python_reports)"),
-    dry_run: bool = typer.Option(False, "--dry-run", help="List discovered Python test files without running them"),
-    debug_math: bool = typer.Option(False, "--debug-math", help="Generate true_math_errors.log with detailed precision errors"),
-    ci_sleep: float = typer.Option(0.0, "--ci", help="Pause in seconds between test file sequences (0 = disabled; use e.g. --ci 3 on slow-SD/self-hosted runners)"),
-):
-    """
-    Run Python Cocotb/Pytest hardware co-simulations sequentially (file-by-file) with Verilator.
-    Requires Linux (or Windows via WSL) due to Cocotb VPI bridge architecture.
-    """
-    if sys.platform == "win32":
-        typer.secho(
-            "\n[Notice] Cocotb + Verilator hardware co-simulations require a Linux environment (Linux, Radxa ARM64, or Windows via WSL).\n"
-            "Cocotb's official VPI bridge does not support Verilator on native Windows.\n\n"
-            "To run Python co-simulations on Windows, please run inside WSL:\n"
-            "  wsl python cli/main.py test-all-python\n\n"
-            "Note: Native Windows fully supports Scala dynamic simulations and formal proofs:\n"
-            "  python cli/main.py test-all\n"
-            "  python cli/main.py test-all-formal\n",
-            fg=typer.colors.YELLOW,
-            bold=True
-        )
-        raise typer.Exit(code=1)
-
-    from .python_runner import run_all_python_tests
-    code = run_all_python_tests(
-        filter_pattern=filter,
-        fail_fast=fail_fast,
-        log_dir=log_dir,
-        dry_run=dry_run,
-        verbose=verbose,
-        ci_sleep=ci_sleep,
-        debug_math=debug_math,
-        extra_args=ctx.args if ctx.args else None
-    )
-    if code != 0:
-        raise typer.Exit(code=code)
-
-@app.command(name="test-python", hidden=True, context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
-def test_python_alias(
-    ctx: typer.Context,
-    filter: Optional[str] = typer.Option(None, "-k", "--filter", help="Filter tests by name pattern (regex or substring)"),
-    fail_fast: bool = typer.Option(False, "-x", "--fail-fast", help="Stop execution immediately on first failure"),
-    verbose: bool = typer.Option(False, "-v", "--verbose", help="Show verbose output (-s, -v)"),
-    log_dir: Optional[Path] = typer.Option(None, "--log-dir", help="Directory to store failure logs (default: out/python_reports)"),
-    dry_run: bool = typer.Option(False, "--dry-run", help="List discovered Python test files without running them"),
-    debug_math: bool = typer.Option(False, "--debug-math", help="Generate true_math_errors.log with detailed precision errors"),
-    ci_sleep: float = typer.Option(0.0, "--ci", help="Pause in seconds between test file sequences (0 = disabled)"),
-):
-    """Alias for test-all-python."""
-    test_all_python(
-        ctx=ctx,
-        filter=filter,
-        fail_fast=fail_fast,
-        verbose=verbose,
-        log_dir=log_dir,
-        dry_run=dry_run,
-        debug_math=debug_math,
-        ci_sleep=ci_sleep
-    )
-
-@app.command(name="test-all-oracle", context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+@app.command(name="test-all-oracle", rich_help_panel="Dev", context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
 def test_all_oracle(
     ctx: typer.Context,
     filter: Optional[str] = typer.Option(None, "-k", "--filter", help="Filter oracle ops/cases by name pattern"),
@@ -636,7 +567,7 @@ def test_all_oracle(
 ):
     """
     Run RTL simulation traces via `mill -j 1` and verify them against PyTorch CPU oracles.
-    Works natively across Windows, Linux, and ARM64 without cocotb.
+    Works natively across Windows, Linux, and ARM64.
     """
     from .runners.oracle import run_all_oracle_tests
     code = run_all_oracle_tests(

@@ -122,8 +122,4 @@ class Conv1DTest extends AnyFunSuite {
       SpinalConfig().generateVerilog(Conv1DTestCompMulti(dt(), accDt()))
     }
   }
-
-  test("Generate Verilog Conv1DReArmTestComp for Python co-simulation") {
-    SpinalConfig().generateVerilog(Conv1DReArmTestComp(I8(), I32()))
-  }
 }

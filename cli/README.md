@@ -21,7 +21,7 @@ Single-file standalone executables are automatically built and available for dow
 
 ### What's inside the binary?
 - **Ultra-lightweight (~15 MB)**: The binary bundles the pure CLI engine (`typer`, `rich`, `requests`), FPGA board profiles (`boards/`), the hardware framework (`spinalML/`), and the build configuration (`build.mill`).
-- **What is NOT bundled**: Python co-simulation tests (`cocotb`, `pytest`). Cocotb requires dynamic VPI compilation linked against the local system's CPython 3.12 (on Linux or WSL). Users who want to run the development Python test suite should use the full source environment (see [`docs/building_from_source.md`](../docs/building_from_source.md)).
+- **What is NOT bundled**: Python test environments (`pytest`, `torch`, etc.). Users who want to run the development Python test suite should use the full source environment (see [`docs/building_from_source.md`](../docs/building_from_source.md)).
 
 ### Quickstart with the binary:
 ```bash

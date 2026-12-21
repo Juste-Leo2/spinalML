@@ -1,6 +1,6 @@
 # Setting up SpinalML from Source & Running All Test Suites
 
-This document is the complete reference for setting up the full **SpinalML** development environment from source, running the entire hardware verification matrix (ScalaTest, SymbiYosys Formal, and Python Cocotb co-simulations), and building standalone executables.
+This document is the complete reference for setting up the full **SpinalML** development environment from source, running the entire hardware verification matrix (ScalaTest, SymbiYosys Formal, and PyTorch CPU Oracles), and building standalone executables.
 
 > [!IMPORTANT]
 > **Working Directory Rule:**
@@ -11,8 +11,7 @@ This document is the complete reference for setting up the full **SpinalML** dev
 ## 1. Prerequisites & System Dependencies
 
 ### Platform Support:
-- **Scala simulations, compilation, synthesis, and FPGA flashing**: Fully supported natively on **Linux, macOS, and Windows**.
-- **Python Cocotb co-simulations (`test-all-python`)**: Requires **Linux** (native or via **WSL 2 on Windows**). Cocotb's VPI bridge with Verilator is not supported on native Windows.
+- **Scala simulations, SymbiYosys formal proofs, PyTorch CPU oracles, compilation, synthesis, and FPGA flashing**: Fully supported natively on **Linux, macOS, and Windows**.
 
 ### System Packages (Linux / Ubuntu / WSL 2):
 ```bash
@@ -26,11 +25,9 @@ sudo apt-get install -y --no-install-recommends \
 
 ---
 
-## 2. The Python 3.12 Global Requirement (Crucial for Cocotb)
+## 2. The Python 3.12 Environment
 
-> [!WARNING]
-> **VPI Teardown Safety Gate**:
-> Cocotb hardware co-simulation with Verilator requires a **Python 3.12** environment. If the global interpreter or the `.venv` interpreter does not match Python 3.12 (e.g. running on an older system Python like 3.10 on Ubuntu 22.04), the simulation will encounter memory corruption upon exit (`double free or corruption` during VPI bridge teardown).
+SpinalML uses **Python 3.12** for its `uv`-managed CLI and test environments.
 
 ### Step 2.1: Ensure Global Python is 3.12 via `pyenv`
 If your distribution does not have Python 3.12 as default, use `pyenv`:
@@ -75,7 +72,7 @@ source .venv/bin/activate
 
 # 4. Install the CLI runtime, then let setup manage the rest
 uv pip install -r requirements.txt
-python cli/main.py setup --dev   # tools + pytest/numpy/LiteX/cocotb, all uv-managed
+python cli/main.py setup       # tools + pytest/numpy/LiteX, all uv-managed
 ```
 
 ---
@@ -120,10 +117,10 @@ Executes bounded model checking (BMC) and induction proofs:
 python cli/main.py test-all-formal -v
 ```
 
-### 4. Python Cocotb Co-Simulations
-Executes test cases in `tests/python/` via pytest & Cocotb:
+### 4. PyTorch CPU Oracle Verification
+Exports RTL simulation traces and verifies them against PyTorch CPU oracles:
 ```bash
-python cli/main.py test-all-python -v
+python cli/main.py test-all-oracle -v
 ```
 
 ---

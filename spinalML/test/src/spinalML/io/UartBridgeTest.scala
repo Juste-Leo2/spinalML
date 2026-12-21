@@ -225,22 +225,4 @@ class UartBridgeTest extends AnyFunSuite {
       rtlHeader = "/* spinalML | Copyright (c) 2026 Léonard Adamo (Juste-Leo2) | SPDX-License-Identifier: MIT */"
     ).generateVerilog(UartBridgeTestComp(27000000, 115200))
   }
-
-  test("Generate Verilog UartBridgeWideCsrTestComp for Python co-simulation") {
-    SpinalConfig(
-      headerWithDate = true,
-      rtlHeader = "/* spinalML | Copyright (c) 2026 Léonard Adamo (Juste-Leo2) | SPDX-License-Identifier: MIT */"
-    ).generateVerilog {
-      val dut = UartBridgeTestComp(27000000, 115200, csrAddrWidth = 12)
-      dut.setDefinitionName("UartBridgeWideCsrTestComp")
-      dut
-    }
-  }
-
-  test("Generate Verilog UartBridgeWideWordTestComp for Python co-simulation") {
-    SpinalConfig(
-      headerWithDate = true,
-      rtlHeader = "/* spinalML | Copyright (c) 2026 Léonard Adamo (Juste-Leo2) | SPDX-License-Identifier: MIT */"
-    ).generateVerilog(UartBridgeWideWordTestComp(wordWidth = 128))
-  }
 }

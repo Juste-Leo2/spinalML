@@ -124,13 +124,11 @@ SpinalML provides standalone, single-file executables for **Windows**, **Linux (
 
 ---
 
-### Option B: Developer Environment from Source (with Python Co-Simulations)
+### Option B: Developer Environment from Source
 
-If you are developing SpinalML or running **Python Cocotb co-simulations**, clone the repository and follow:
+If you are developing SpinalML or running the full verification suite from source, clone the repository and follow:
 
 **[Guide: Setting up SpinalML from Source & Running All Tests](docs/building_from_source.md)**
-
-*(Includes the essential Python 3.12 global interpreter requirement for Cocotb VPI on Ubuntu / WSL 2, and `uv` bootstrap instructions).*
 
 ---
 

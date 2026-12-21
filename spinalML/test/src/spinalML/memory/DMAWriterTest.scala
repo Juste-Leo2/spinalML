@@ -314,20 +314,4 @@ class DMAWriterTest extends AnyFunSuite {
         f"Read 0x$memWord%016X != expected 0x$expectedWord%016X (strobe was 0x00 if bytes 0-3 are still 0xEE)")
     }
   }
-
-  test("Generate Verilog for DMAWriterTestWrapper") {
-    SpinalConfig().generateVerilog {
-      val dut = DMAWriterTestWrapper()
-      dut.setDefinitionName("DMAWriterTestComp")
-      dut
-    }
-  }
-
-  test("Generate Verilog for DMAWriterPartialTestWrapper") {
-    SpinalConfig().generateVerilog {
-      val dut = DMAWriterPartialTestWrapper()
-      dut.setDefinitionName("DMAWriterPartialTestComp")
-      dut
-    }
-  }
 }

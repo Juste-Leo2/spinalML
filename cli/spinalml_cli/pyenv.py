@@ -5,8 +5,7 @@
 Two environments, one source of truth for pins:
 - CLI env     (<root>/.venv)          : strict minimum to run the CLI (/requirements.txt).
 - Managed env (TOOLS_DIR/.venv)       : every Python flow (pytest, dram-gen, ...).
-  Base (requirements/base.txt) + DRAM (requirements/dram.txt) by default,
-  + co-sim extras (requirements/dev.txt, cocotb, Linux-only) with --dev.
+  Base (requirements/base.txt) + DRAM (requirements/dram.txt).
 
 Single test runtime rule: test/dram flows ALWAYS spawn the managed env python
 by absolute path, from sources and frozen alike. The root .venv never runs tests.
@@ -17,8 +16,6 @@ resolved by uv). Exactness comes from --clear: install into an empty venv
 leaves no stale extras. (`uv pip sync` is deliberately NOT used: it installs
 only the literally-listed set and drops transitive deps like pluggy.)
 A venv holds no user data: recreation is always safe.
-Plain `setup` is stateless: it always reinstalls the managed env WITHOUT dev
-extras (use `setup --dev` to add cocotb back).
 """
 
 import os
@@ -53,16 +50,15 @@ def cli_requirements() -> List[Path]:
     return [get_project_root() / "requirements.txt"]
 
 
-def managed_requirements(with_dev: bool = False) -> List[Path]:
+def managed_requirements() -> List[Path]:
     reqdir = get_project_root() / "requirements"
-    reqs = [reqdir / "base.txt", reqdir / "dram.txt"]
-    if with_dev:
-        reqs.append(reqdir / "dev.txt")
-    return reqs
+    return [reqdir / "base.txt", reqdir / "dram.txt"]
 
 
-def dev_requirements() -> List[Path]:
-    return [get_project_root() / "requirements" / "dev.txt"]
+def find_python_interpreter() -> Optional[str]:
+    """Single test runtime: the uv-managed env by absolute path (sources and frozen alike)."""
+    py = venv_python(managed_env_dir())
+    return str(py) if py.exists() else None
 
 
 def _uv_bin() -> str:
@@ -139,10 +135,9 @@ def ensure_cli_env(debug: bool = False, console=None) -> Path:
     return ensure_env(env_dir, cli_requirements(), "CLI", "cli", debug=debug, console=console)
 
 
-def ensure_managed_env(with_dev: bool = False, debug: bool = False, console=None) -> Path:
-    extra = " + dev extras" if with_dev else " (no dev extras; pass --dev for cocotb)"
-    return ensure_env(managed_env_dir(), managed_requirements(with_dev),
-                      f"managed{extra}", "full" if with_dev else "managed",
+def ensure_managed_env(debug: bool = False, console=None) -> Path:
+    return ensure_env(managed_env_dir(), managed_requirements(),
+                      "managed", "managed",
                       debug=debug, console=console)
 
 
@@ -151,8 +146,6 @@ def check_env(python: Path, kind: str) -> Tuple[bool, str]:
     if not python.exists():
         return False, f"{python} does not exist"
     mods = "typer,rich,requests" if kind == "cli" else "pytest,numpy"
-    if kind == "full" and os.name != "nt":
-        mods += ",cocotb"
     # importlib.util.find_spec avoids executing module code (fast, side-effect free).
     code = (
         "import sys, importlib.util; "
@@ -180,17 +173,6 @@ def check_env(python: Path, kind: str) -> Tuple[bool, str]:
     return True, f"python {version}, {len(mods.split(','))} modules ok"
 
 
-def has_dev_extras(python: Path) -> bool:
-    """True iff the managed env has the cocotb set (i.e. setup --dev was used)."""
-    code = "import importlib.util; print(importlib.util.find_spec('cocotb') is not None)"
-    try:
-        res = subprocess.run([str(python), "-c", code],
-                             capture_output=True, text=True, timeout=60)
-    except Exception:
-        return False
-    return res.returncode == 0 and res.stdout.strip() == "True"
-
-
 def doctor_data() -> List[Dict[str, str]]:
     """Per-env health rows for `spinalml doctor` / end-of-setup report."""
     rows = []
@@ -203,12 +185,6 @@ def doctor_data() -> List[Dict[str, str]]:
         ok, detail = check_env(venv_python(path), kind)
         out.append({"env": name, "path": str(path),
                     "status": "OK" if ok else "FAIL", "detail": detail})
-    managed_py = venv_python(managed_env_dir())
-    if managed_py.exists():
-        dev = has_dev_extras(managed_py)
-        out.append({"env": "dev-extras", "path": "cocotb set in managed env",
-                    "status": "installed" if dev else "missing",
-                    "detail": "setup --dev installs it; plain setup removes it"})
     exe = Path(sys.executable)
     if IS_FROZEN:
         home = "frozen"
@@ -223,8 +199,8 @@ def doctor_data() -> List[Dict[str, str]]:
 def print_doctor(debug: bool = False, console=None) -> bool:
     """Prints the env health table. Returns True iff all managed envs are OK."""
     rows = doctor_data()
-    ok = all(r["status"] in ("OK", "installed", "managed", "frozen", "EXTERNAL")
-             for r in rows if r["env"] not in ("cli-process", "dev-extras"))
+    ok = all(r["status"] in ("OK", "managed", "frozen", "EXTERNAL")
+             for r in rows if r["env"] != "cli-process")
     if debug or console is None:
         for r in rows:
             print(f"[{r['status']}] {r['env']:12s} {r['path']} :: {r['detail']}")
@@ -241,7 +217,7 @@ def print_doctor(debug: bool = False, console=None) -> bool:
             table.add_row(r["env"], r["path"], f"[{color}]{r['status']}[/{color}]", r["detail"])
         console.print(table)
     if not ok:
-        hint = "Run 'spinalml setup' (or 'spinalml setup --dev' for co-simulation) to (re)create them."
+        hint = "Run 'spinalml setup' to (re)create them."
         if debug or console is None:
             print(hint)
         else:
@@ -296,8 +272,7 @@ def pylibs_data() -> List[Dict[str, str]]:
     envs = []
     if not IS_FROZEN and (get_project_root() / "requirements.txt").exists():
         envs.append(("CLI", cli_env_dir(), cli_requirements()))
-    envs.append(("managed", managed_env_dir(),
-                 managed_requirements() + dev_requirements()))
+    envs.append(("managed", managed_env_dir(), managed_requirements()))
     rows = []
     for name, path, reqs in envs:
         py = venv_python(path)
@@ -321,12 +296,9 @@ def pylibs_data() -> List[Dict[str, str]]:
 
 
 def print_pylibs(debug: bool = False, console=None) -> bool:
-    """Prints pinned-vs-installed table. Returns True iff no MISSING/DRIFT/NO ENV,
-    except dev extras which are allowed to be MISSING without --dev."""
+    """Prints pinned-vs-installed table. Returns True iff no MISSING/DRIFT/NO ENV."""
     rows = pylibs_data()
-    dev_pkgs = set(collect_pins(dev_requirements()))
-    ok = all(r["status"] == "OK" or (r["env"] == "managed" and r["package"] in dev_pkgs)
-             for r in rows)
+    ok = all(r["status"] == "OK" for r in rows)
     if debug or console is None:
         for r in rows:
             print(f"[{r['status']}] {r['env']:8s} {r['package']:15s} pinned={r['pinned']:10s} installed={r['installed']}")
@@ -340,11 +312,7 @@ def print_pylibs(debug: bool = False, console=None) -> bool:
         table.add_column("Status")
         for r in rows:
             color = {"OK": "green", "DRIFT": "yellow"}.get(r["status"], "red")
-            if r["status"] == "MISSING" and r["env"] == "managed" and r["package"] in dev_pkgs:
-                color = "yellow"
             table.add_row(r["env"], r["package"], r["pinned"], r["installed"],
                           f"[{color}]{r['status']}[/{color}]")
         console.print(table)
-        if any(r["env"] == "managed" and r["package"] in dev_pkgs and r["status"] == "MISSING" for r in rows):
-            console.print("[yellow]dev extras (cocotb) missing: `spinalml setup --dev` to install.[/yellow]")
     return ok

@@ -11,7 +11,7 @@ import spinalML.dtypes.I8
 import spinalML.tensors.Tensor
 import org.scalatest.funsuite.AnyFunSuite
 
-// Wrapper to expose full Axi4 for the simulator and Python Cocotb
+// Wrapper to expose full Axi4 for the simulator
 case class DMAReader2DTestWrapper() extends Component {
   val axiDataWidth = 64
   val outLanes = 1
@@ -198,14 +198,6 @@ class DMAReader2DTest extends AnyFunSuite {
       val flatExpected = expected.flatten
       assert(timeout < 2000, s"Timeout waiting for 32 elements: got ${got.length} (${got.mkString(",")})")
       assert(got.toSeq == flatExpected, s"Expected $flatExpected, got ${got.toSeq}")
-    }
-  }
-
-  test("Generate Verilog for Python Cocotb") {
-    SpinalConfig().generateVerilog {
-      val dut = DMAReader2DTestWrapper()
-      dut.setDefinitionName("DMAReader2DTestComp")
-      dut
     }
   }
 }

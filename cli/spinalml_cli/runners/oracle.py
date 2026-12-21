@@ -12,7 +12,7 @@ from rich.console import Console
 from rich.panel import Panel
 
 from ..config import get_active_framework_root, get_bin_path
-from .cocotb import find_python_interpreter
+from ..pyenv import find_python_interpreter
 from .env import setup_tool_env
 
 

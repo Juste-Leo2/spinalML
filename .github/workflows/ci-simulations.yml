@@ -25,10 +25,6 @@ on:
         description: "4. PyTorch CPU Oracle Tests"
         type: boolean
         default: true
-      test_python:
-        description: "5. Python Co-Simulations (Pytest) [Disabled on push - slow on Radxa]"
-        type: boolean
-        default: false
 
 env:
   PYTHONUNBUFFERED: "1"
@@ -132,7 +128,7 @@ jobs:
           source .venv/bin/activate
           uv pip install -r requirements.txt
 
-      - name: GATE — Verify active Python is 3.12.x (VPI teardown safety)
+      - name: GATE — Verify active Python is 3.12.x
         run: |
           export PATH="$HOME/.pyenv/bin:$HOME/.pyenv/shims:$PATH"
           echo "Global python3 :  $(python3 --version 2>&1)"
@@ -140,7 +136,7 @@ jobs:
           MAJMIN_UV=$(uv run python -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")' 2>&1)
           MAJMIN_GL=$(python3 -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")' 2>&1)
           if [ "$MAJMIN_UV" != "3.12" ] || [ "$MAJMIN_GL" != "3.12" ]; then
-            echo "Python <3.12 detected (VPI teardown crash: 'double free or corruption')."
+            echo "Python != 3.12 detected."
             echo "Check pyenv global (${{ env.PYTHON_TARGET }}) and rebuild the .venv."
             exit 1
           fi
@@ -150,7 +146,7 @@ jobs:
         run: |
           export PATH="$HOME/.spinalml_tools:$HOME/.spinalml_tools/oss-cad-suite/bin:$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
           source .venv/bin/activate
-          python cli/main.py setup --dev
+          python cli/main.py setup
 
   # =========================================================================
   # 1. SCALATEST DYNAMIC SIMULATIONS
@@ -179,10 +175,10 @@ jobs:
           uv venv -p 3.12 --clear .venv
           source .venv/bin/activate
           uv pip install -r requirements.txt
-          python cli/main.py setup --dev
+          python cli/main.py setup
           MAJMIN=$(uv run python -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")' 2>&1)
           if [ "$MAJMIN" != "3.12" ]; then
-            echo "[ERROR] .venv python is not 3.12 (VPI teardown crash). Aborting."
+            echo "[ERROR] .venv python is not 3.12. Aborting."
             exit 1
           fi
           echo "[OK] .venv ready on ${{ env.PYTHON_TARGET }}."
@@ -225,10 +221,10 @@ jobs:
           uv venv -p 3.12 --clear .venv
           source .venv/bin/activate
           uv pip install -r requirements.txt
-          python cli/main.py setup --dev
+          python cli/main.py setup
           MAJMIN=$(uv run python -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")' 2>&1)
           if [ "$MAJMIN" != "3.12" ]; then
-            echo "[ERROR] .venv python is not 3.12 (VPI teardown crash). Aborting."
+            echo "[ERROR] .venv python is not 3.12. Aborting."
             exit 1
           fi
           echo "[OK] .venv ready on ${{ env.PYTHON_TARGET }}."
@@ -270,10 +266,10 @@ jobs:
           uv venv -p 3.12 --clear .venv
           source .venv/bin/activate
           uv pip install -r requirements.txt
-          python cli/main.py setup --dev
+          python cli/main.py setup
           MAJMIN=$(uv run python -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")' 2>&1)
           if [ "$MAJMIN" != "3.12" ]; then
-            echo "[ERROR] .venv python is not 3.12 (VPI teardown crash). Aborting."
+            echo "[ERROR] .venv python is not 3.12. Aborting."
             exit 1
           fi
           echo "[OK] .venv ready on ${{ env.PYTHON_TARGET }}."
@@ -316,10 +312,10 @@ jobs:
           uv venv -p 3.12 --clear .venv
           source .venv/bin/activate
           uv pip install -r requirements.txt
-          python cli/main.py setup --dev
+          python cli/main.py setup
           MAJMIN=$(uv run python -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")' 2>&1)
           if [ "$MAJMIN" != "3.12" ]; then
-            echo "[ERROR] .venv python is not 3.12 (VPI teardown crash). Aborting."
+            echo "[ERROR] .venv python is not 3.12. Aborting."
             exit 1
           fi
           echo "[OK] .venv ready on ${{ env.PYTHON_TARGET }}."
@@ -329,7 +325,7 @@ jobs:
           export PATH="$HOME/.pyenv/bin:$HOME/.pyenv/shims:$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
           ORACLE_PY="$HOME/.spinalml_tools/.venv/bin/python"
           if [ ! -x "$ORACLE_PY" ]; then
-            echo "[ERROR] Managed oracle Python $ORACLE_PY missing - setup --dev must run first."
+            echo "[ERROR] Managed oracle Python $ORACLE_PY missing - setup must run first."
             exit 1
           fi
           uv pip install --python "$ORACLE_PY" -r requirements/oracle.txt
@@ -340,50 +336,3 @@ jobs:
           source .venv/bin/activate
           # Restricted to LITTLE cores (0,1,2,3) on Radxa Rock to prevent thermal/power crashes
           taskset -c 0,1,2,3 python cli/main.py test-all-oracle -v
-
-  # =========================================================================
-  # 5. PYTHON HARDWARE CO-SIMULATIONS (PYTEST)
-  # =========================================================================
-  python-tests:
-    name: Python Hardware Co-Simulations
-    needs: [prepare-env, simulation-tests, universal-tests, formal-proofs, oracle-tests]
-    if: |
-      always() &&
-      (github.event_name == 'workflow_dispatch' && (inputs.test_python == true || inputs.test_python == 'true')) &&
-      !contains(needs.*.result, 'failure') &&
-      !contains(needs.*.result, 'cancelled')
-    runs-on: [self-hosted, arm64, radxa]
-    timeout-minutes: 1440
-    env:
-      COURSIER_JVM: system
-      JAVA_HOME: /usr/lib/jvm/default-java
-      JAVA_OPTS: "-Xmx8G"
-      MAKEFLAGS: "-j 1"
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Bootstrap .venv & Dependencies
-        run: |
-          export PATH="$HOME/.pyenv/bin:$HOME/.pyenv/shims:$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
-          PYENV_PY="$PYENV_ROOT/versions/${{ env.PYTHON_TARGET }}/bin/python"
-          if [ ! -x "$PYENV_PY" ]; then
-            echo "[ERROR] Global interpreter $PYENV_PY missing - the prepare-env job must run first."
-            exit 1
-          fi
-          uv venv -p 3.12 --clear .venv
-          source .venv/bin/activate
-          uv pip install -r requirements.txt
-          python cli/main.py setup --dev
-          MAJMIN=$(uv run python -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")' 2>&1)
-          if [ "$MAJMIN" != "3.12" ]; then
-            echo "[ERROR] .venv python is not 3.12 (VPI teardown crash). Aborting."
-            exit 1
-          fi
-          echo "[OK] .venv ready on ${{ env.PYTHON_TARGET }}."
-
-      - name: Run Pytest Co-Simulations
-        run: |
-          export PATH="$HOME/.spinalml_tools:$HOME/.spinalml_tools/oss-cad-suite/bin:$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
-          export VERILATOR_ROOT="$HOME/.spinalml_tools/oss-cad-suite/share/verilator"
-          source .venv/bin/activate
-          taskset -c 0,1,2,3 python cli/main.py test-all-python -v --ci 3

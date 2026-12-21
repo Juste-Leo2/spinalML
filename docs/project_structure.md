@@ -143,6 +143,6 @@ SpinalML combines three independent verification layers to guarantee correctness
    - High-speed C++ simulation compiling the complete generated Verilog RTL with AXI4 memory models.
    - Executed through Mill test suites: `python cli/main.py test-all`
 
-3. **Universal Test Engine & Bit-Exact Software Oracles (`ModelReplica` & Cocotb)**:
+3. **Universal Test Engine & Bit-Exact Software Oracles (`ModelReplica` & PyTorch Oracle)**:
    - The CLI test command (`python cli/main.py test <model.scala>`) automatically generates an SoC simulation harness, loads deterministic weights, streams inputs, and verifies that hardware output matches the software oracle with zero numerical deviation (`deviation = 0.000`).
-   - Python co-simulations cross-check mathematical operations against NumPy references: `python cli/main.py test-all-python`
+   - PyTorch CPU oracle verification cross-checks RTL traces against PyTorch references: `python cli/main.py test-all-oracle`

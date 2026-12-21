@@ -47,7 +47,7 @@ uv venv -p 3.12 --clear .venv
 uv pip install -r requirements.txt
 
 # Provision EDA tools (Mill, Verilator, Yosys, nextpnr, openFPGALoader) + managed Python envs
-python cli/main.py setup --dev
+python cli/main.py setup
 ```
 
 ---
@@ -131,8 +131,8 @@ python cli/main.py test-all
 # 2. Run formal verification proofs (SymbiYosys + Z3 k-induction)
 python cli/main.py test-all-formal
 
-# 3. Run Python/Cocotb co-simulations against NumPy golden models
-python cli/main.py test-all-python
+# 3. Run PyTorch CPU oracle verification
+python cli/main.py test-all-oracle
 ```
 
 ---

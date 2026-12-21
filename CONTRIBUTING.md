@@ -56,8 +56,8 @@ uv venv -p 3.12 --clear .venv
 uv pip install -r requirements.txt
 
 # 3. Provision the hardware EDA toolchain (Mill, Verilator, Yosys, nextpnr)
-#    + uv-managed Python envs (pytest, numpy, LiteX; +cocotb for co-simulation)
-python cli/main.py setup --dev
+#    + uv-managed Python envs (pytest, numpy, LiteX)
+python cli/main.py setup
 ```
 
 ---
@@ -90,8 +90,8 @@ Hardware changes must always be verified before submission:
 # Run ScalaTest unit and integration tests
 python cli/main.py test-all
 
-# Run Python / Cocotb / Verilator co-simulations
-python cli/main.py test-all-python
+# Run PyTorch CPU oracle verification
+python cli/main.py test-all-oracle
 
 # Run formal verification (SymbiYosys) if applicable
 python cli/main.py test-all-formal

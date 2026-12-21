@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Léonard Adamo (Juste-Leo2) - SPDX-License-Identifier: MIT
 
-"""Shared sequential-runner engine (test-all, test-all-formal, test-all-python).
+"""Shared sequential-runner engine (test-all, test-all-formal).
 
 The three runners were line-for-line the same state machine
 (discover -> dry-run -> sequential loop with try/except -> logs -> tables);
@@ -73,10 +73,10 @@ class RunContext:
 
 
 class RunnerHooks:
-    """Per-runner behavior. Defaults cover the scala runner; formal/cocotb override."""
+    """Per-runner behavior. Defaults cover the scala runner; formal overrides."""
 
     def prepare_all(self, ctx: RunContext) -> None:
-        """Early side effects before the loop (cocotb: orphan cleanup, math log)."""
+        """Early side effects before the loop."""
 
     def check_tool(self, ctx: RunContext) -> Optional[str]:
         """Returns the full error line if the run cannot start, else None."""
