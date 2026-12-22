@@ -12,7 +12,7 @@ from rich.console import Console
 from rich.panel import Panel
 
 from ..config import get_active_framework_root, get_bin_path
-from ..pyenv import find_python_interpreter
+from ..pyenv import ensure_package_group, find_python_interpreter
 from .env import setup_tool_env
 
 
@@ -37,8 +37,7 @@ def preflight_oracle_interpreter(py_bin: str) -> Optional[str]:
     if missing:
         return (
             f"{py_bin} is missing: {missing}. "
-            "Install oracle deps with: "
-            f"uv pip install --system-certs --python \"{py_bin}\" -r requirements/oracle.txt"
+            "Run 'spinalml setup' or check your network connection."
         )
     return None
 
@@ -134,6 +133,14 @@ def run_all_oracle_tests(
         expand=False,
     ))
 
+    # Ensure Python oracle deps (pytest, numpy, torch CPU) BEFORE running mill.
+    try:
+        ensure_package_group("base", console=console)
+        py_bin = ensure_package_group("oracle", console=console)
+    except Exception as exc:
+        console.print(f"[bold red]Error preparing oracle Python environment:[/] {exc}")
+        return 1
+
     if not skip_sim:
         rc = _run_scala_oracle(project_root, resolved_out, seed, filter_pattern, verbose, resolved_log)
         if rc != 0:
@@ -146,7 +153,7 @@ def run_all_oracle_tests(
         console.print(f"[bold red]Error:[/] No oracle trace JSON files found in {resolved_out}")
         return 1
 
-    py_bin = find_python_interpreter()
+    py_bin = find_python_interpreter() or py_bin
     if not py_bin:
         console.print("[bold red]Error:[/] Managed Python venv not found. Run 'spinalml setup' first.")
         return 1

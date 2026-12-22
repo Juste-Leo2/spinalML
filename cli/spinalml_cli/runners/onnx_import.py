@@ -14,7 +14,7 @@ from typing import Optional
 from rich.console import Console
 
 from ..config import CLI_DIR, get_active_framework_root, get_bin_path
-from ..pyenv import find_python_interpreter
+from ..pyenv import ensure_package_group
 from .env import setup_tool_env
 
 
@@ -31,11 +31,7 @@ def preflight_onnx_interpreter(py_bin: str) -> Optional[str]:
     if res.returncode != 0:
         return f"{py_bin} check failed: {(res.stderr or '').strip()[-300:]}"
     if res.stdout.strip() != "True":
-        return (
-            f"{py_bin} is missing 'onnx'. "
-            "Install ONNX deps with: "
-            f"uv pip install --python \"{py_bin}\" -r requirements/onnx.txt"
-        )
+        return f"{py_bin} is missing 'onnx'. Run 'spinalml setup' first."
     return None
 
 
@@ -150,9 +146,12 @@ def run_onnx_import(
     no_shape_inference: bool = False,
 ) -> int:
     """Validate an ONNX model, generate IR/Model.scala/params (+ optional weights.bin), or dump the catalog."""
-    py_bin = find_python_interpreter()
-    if not py_bin:
-        console.print("[bold red]Error:[/] Managed Python venv not found. Run 'spinalml setup' first.")
+    try:
+        py_bin = ensure_package_group("base", console=console)
+        if calib_path is not None:
+            py_bin = ensure_package_group("calib", console=console)
+    except Exception as exc:
+        console.print(f"[bold red]Error preparing Python environment for import:[/] {exc}")
         return 1
 
     err = preflight_onnx_interpreter(py_bin)

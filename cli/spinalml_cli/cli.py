@@ -9,7 +9,7 @@ from typing import List, Optional
 from pathlib import Path
 
 from .config import load_config, get_bin_path, get_project_root, get_active_framework_root
-from .installer import setup_tools
+from .installer import ensure_initial_setup, setup_tools
 from .compile_flow import resolve_rounding as _resolve_rounding
 
 class _SpinalMLGroup(typer.core.TyperGroup):
@@ -27,7 +27,6 @@ class _SpinalMLGroup(typer.core.TyperGroup):
 app = typer.Typer(
     cls=_SpinalMLGroup,
     help="SpinalML CLI - Wrapper for FPGA Tools",
-    epilog="Tip: run 'spinalml --help-all' (-a) to show Dev verification suites and Toolchain wrappers.",
     context_settings={"help_option_names": ["-h", "--help"]},
 )
 
@@ -52,15 +51,15 @@ def _main_callback(
         typer.echo(ctx.get_help())
         raise typer.Exit()
 
-@app.command()
+@app.command(rich_help_panel="Toolchain & Maintenance", hidden=True)
 def setup(
     debug: bool = typer.Option(False, "--debug", help="Show verbose raw logs"),
     force: bool = typer.Option(False, "-f", "--force", help="Force reinstallation of tools even if already up to date"),
     clean_cache: bool = typer.Option(False, "--clean-cache", help="Clean Coursier & Ivy caches before setup"),
 ):
     """
-    Download and extract all necessary tools (Mill, OSS CAD Suite, uv) to ~/.spinalml_tools,
-    then (re)create the uv-managed Python env (~/.spinalml_tools/.venv for tests and LiteDRAM).
+    Download and extract all necessary tools (Mill, OSS CAD Suite, w64devkit on Windows, uv) to ~/.spinalml_tools,
+    then ensure the unified uv-managed Python env (~/.spinalml_tools/.venv: CLI + pytest, numpy, onnx).
     """
     config = load_config()
     setup_tools(config, debug=debug, force=force, clean_cache=clean_cache)
@@ -103,6 +102,8 @@ def clean_cache(
 
 def run_tool(tool_name: str, args: List[str], exit_on_error: bool = True) -> int:
     """Helper to run an installed tool and pass along arguments."""
+    if tool_name not in ("uv", "uvx"):
+        ensure_initial_setup()
     bin_path = get_bin_path(tool_name)
     
     if not bin_path.exists():
@@ -226,6 +227,7 @@ def compile(
     AxiReadMem) into the output directory with FPGA board-specific settings.
     """
     from .compile_flow import run_compile
+    ensure_initial_setup()
     run_compile(file, out, chain, soc, board, clk, baud, out_count,
                 word_width, bram_words, no_dsp, rounding, run_tool, engine=engine)
 
@@ -516,6 +518,7 @@ def test(
     Run hardware simulation tests (bit-exact, streaming, tiling, memory verification).
     Supports single Scala files or directories containing test circuits.
     """
+    ensure_initial_setup()
     if not file.exists():
         typer.echo(f"Error: Path {file} does not exist.", err=True)
         raise typer.Exit(code=1)
@@ -565,6 +568,7 @@ def test_all(
     Captures failure traces into individual log files under out/test_reports/.
     """
     from .test_runner import run_all_tests
+    ensure_initial_setup()
     code = run_all_tests(filter_pattern=filter, fail_fast=fail_fast, log_dir=log_dir, dry_run=dry_run, verbose=verbose, ci_sleep=ci_sleep, retries=retry)
     if code != 0:
         raise typer.Exit(code=code)
@@ -585,6 +589,7 @@ def test_all_formal(
     Discovers all *Formal.scala specs under symbolicTest/ and executes them via SMT-BMC.
     """
     from .formal_runner import run_all_formal_tests
+    ensure_initial_setup()
     code = run_all_formal_tests(filter_pattern=filter, fail_fast=fail_fast, log_dir=log_dir, dry_run=dry_run, timeout=timeout, verbose=verbose, ci_sleep=ci_sleep, retries=retry)
     if code != 0:
         raise typer.Exit(code=code)
@@ -606,6 +611,7 @@ def test_all_oracle(
     Works natively across Windows, Linux, and ARM64.
     """
     from .runners.oracle import run_all_oracle_tests
+    ensure_initial_setup()
     code = run_all_oracle_tests(
         filter_pattern=filter,
         seed=seed,
@@ -642,6 +648,7 @@ def import_onnx(
     and optionally pack weights.bin + config.json via Scala FoldedWeightPacker (--pack).
     """
     from .runners.onnx_import import run_onnx_import
+    ensure_initial_setup()
     code = run_onnx_import(
         model_path=model,
         check_only=check,
@@ -681,6 +688,7 @@ def build(
     """
     from .build_runner import run_build
     import os as _os
+    ensure_initial_setup()
     rounding_value, rounding_label = _resolve_rounding(rounding)
     if rounding_value is not None:
         _os.environ["SPINALML_ROUNDING"] = rounding_value
@@ -713,6 +721,7 @@ def flash(
     Auto-detects the latest bitstream in hw_build/<board>/ or takes an explicit bitstream path.
     """
     from .flash_runner import run_flash
+    ensure_initial_setup()
     code = run_flash(
         bitstream=bitstream,
         board=board,

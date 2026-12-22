@@ -53,26 +53,17 @@ python3 --version
 
 ---
 
-## 3. Environment Bootstrap with `uv`
+## 3. Running from Source (Zero-Config Auto-Bootstrap)
 
-We use [**uv**](https://github.com/astral-sh/uv) for fast, deterministic dependency management.
+`cli/main.py` automatically downloads [**uv**](https://github.com/astral-sh/uv) and bootstraps the unified Python 3.12 environment at `~/.spinalml_tools/.venv` on first run—no manual `uv venv` or `pip install` required:
 
 ```bash
-# 1. Install uv
-curl -LsSf https://astral.sh/uv/install.sh | sh
-export PATH="$HOME/.cargo/bin:$PATH"
-
-# 2. Clone the repository and enter the root
+# 1. Clone the repository and enter the root
 git clone https://github.com/Juste-Leo2/spinalML.git
 cd spinalML
 
-# 3. Create the CLI .venv (uv provisions Python 3.12 automatically)
-uv venv -p 3.12 --clear .venv
-source .venv/bin/activate
-
-# 4. Install the CLI runtime, then let setup manage the rest
-uv pip install -r requirements.txt
-python cli/main.py setup       # tools + pytest/numpy/LiteX, all uv-managed
+# 2. Run setup (or jump directly to compile/test/build — setup runs automatically if missing)
+python cli/main.py setup
 ```
 
 ---
