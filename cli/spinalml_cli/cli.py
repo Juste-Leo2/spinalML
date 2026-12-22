@@ -338,7 +338,7 @@ def _run_single_test_file_once(
                 "      expectedLogits = Some(replicaLogits),\n"
                 "      imgBase = dutImgBase,\n"
                 "      weightBase = dutWeightBase,\n"
-                "      timeoutCycles = if (dutSpill) 200000 else 50000\n"
+                "      timeoutCycles = dutTimeout\n"
                 "    )"
             )
             if stress:
@@ -379,7 +379,7 @@ def _run_single_test_file_once(
                     "      expectedLogits = Some(replicaLogits),\n"
                     "      imgBase = dutImgBase,\n"
                     "      weightBase = dutWeightBase,\n"
-                    "      timeoutCycles = if (dutSpill) 200000 else 50000,\n"
+                    "      timeoutCycles = dutTimeout,\n"
                     f"      tag = \"{comp_name}-stress-{stress_level}-{stress_seed}\"\n"
                     "    )"
                 )
@@ -392,7 +392,7 @@ import spinal.lib._
 import spinal.lib.bus.amba4.axi.{{Axi4Config, Axi4}}
 import spinal.lib.bus.amba4.axilite.AxiLite4
 import spinalML.harness.{{MemoryHarness, UniversalTestHarness, ChaosDut, DramChaosConfig, DramChaosInterposer}}
-import spinalML.replica.{{HWArithmetic, WeightMemoryLayout, ModelReplica}}
+import spinalML.replica.{{HWArithmetic, WeightMemoryLayout, ModelReplica, FoldedReplica}}
 import spinalML.nn.{{Accelerator, Linear, MemorySpec}}
 {import_stmt}
 
@@ -410,16 +410,15 @@ import spinalML.nn.{{Accelerator, Linear, MemorySpec}}
     var dutImgBase: Long = 0x10000L
     var dutWeightBase: Long = 0x20000L
     var dutSpill: Boolean = false
+    var dutTimeout: Int = 50000
 
 {compile_open}      val isGemmFolded = dut match {{
         case a: Accelerator[_] => a.engineConfig.mode == spinalML.engine.EngineMode.GemmFolded
         case _ => false
       }}
-      if (isGemmFolded) {{
-        throw new UnsupportedOperationException(
-          "[spinalml test] GemmFolded models are not yet supported by the generic Dataflow oracle in 'spinalml test'. " +
-          "Use a dedicated suite (e.g. FoldedAcceleratorTest / FoldedMultiTopologyTest) or EngineConfig.dataflow."
-        )
+      val dutAxiCfg = dut match {{
+        case a: Accelerator[_] => a.axiConfig
+        case _ => axiConfig
       }}
       val (layers, layerInputs) = dut match {{
         case a: Accelerator[_] => (a.graph.layers, a.graph.layerInputs)
@@ -433,11 +432,38 @@ import spinalML.nn.{{Accelerator, Linear, MemorySpec}}
       }}
       dutImgBase = memSpec.imgBase
       dutWeightBase = memSpec.weightBase
-      dutSpill = layers.exists {{ case l: Linear if l.spilling => true; case _ => false }}
-      
+      dutSpill = if (isGemmFolded) {{
+        dut.asInstanceOf[Accelerator[_]].foldedBackend.plan.totalSpillBytes > 0
+      }} else {{
+        layers.exists {{ case l: Linear if l.spilling => true; case _ => false }}
+      }}
+      dutTimeout = if (isGemmFolded) {{
+        val blobBytes = dut.asInstanceOf[Accelerator[_]].foldedBackend.plan.totalBlobBytes
+        (if (dutSpill) 200000 else 50000) max (blobBytes * 2)
+      }} else {{
+        if (dutSpill) 200000 else 50000
+      }}
+
       // 1. Build deterministic test weights packed to AXI beats
-      val packed = WeightMemoryLayout.buildDeterministicWeights(layers, pipelineDtype, axiConfig, layerInputs = layerInputs)
-      packedWords = packed.words
+      val packedDataflow = if (!isGemmFolded) {{
+        val p = WeightMemoryLayout.buildDeterministicWeights(layers, pipelineDtype, dutAxiCfg, layerInputs = layerInputs)
+        packedWords = p.words
+        Some(p)
+      }} else None
+
+      val foldedParamsMap = if (isGemmFolded) {{
+        val acc = dut.asInstanceOf[Accelerator[_]]
+        val prof = acc.foldedBackend.plan.hwProfile
+        val fp = FoldedReplica.buildDeterministicParams(
+          layers, inputShape, isFloat = prof.isFloat, expBits = prof.expBits, mantBits = prof.mantBits,
+          layerInputs = layerInputs, existing = acc.foldedParams
+        )
+        val blob = acc.foldedBackend.plan.buildWeightBlob(fp, dutAxiCfg.dataWidth)
+        packedWords = blob.grouped(8).map {{ g =>
+          g.zipWithIndex.foldLeft(BigInt(0)) {{ case (w, (b, bi)) => w | (BigInt(b & 0xFF) << (bi * 8)) }}
+        }}.toSeq
+        Some(fp)
+      }} else None
       
       // 2. Build deterministic input tensor
       val inElems = inputShape.product
@@ -448,7 +474,11 @@ import spinalML.nn.{{Accelerator, Linear, MemorySpec}}
           if (inData.isInstanceOf[UInt]) (((idx * 7 + 3) % 15)).toLong
           else (((idx * 7 + 3) % 15) - 7).toLong
         }}
-        imgWords = MemoryHarness.packBytes(inInts.map(_.toInt))
+        imgWords = if (inData.getBitsWidth == 16) {{
+          inInts.grouped(4).map(g => MemoryHarness.word(g.map(_.toInt).padTo(4, 0))).toSeq
+        }} else {{
+          MemoryHarness.packBytes(inInts.map(_.toInt))
+        }}
         ModelReplica.IntTensor(inputShape, inInts, inData.getBitsWidth)
       }} else {{
         val (eW: Int, mW: Int) = inData match {{
@@ -475,7 +505,12 @@ import spinalML.nn.{{Accelerator, Linear, MemorySpec}}
       }}
       
       // 3. Compute software oracle with intermediate activation previews
-      val replicaResult = ModelReplica.forwardWithTrace(layers, inputShape, inputTensor, packed, layerInputs)
+      val replicaResult = if (isGemmFolded) {{
+        val acc = dut.asInstanceOf[Accelerator[_]]
+        FoldedReplica.forwardWithTrace(layers, inputShape, inputTensor, foldedParamsMap.get, acc.engineConfig, layerInputs)
+      }} else {{
+        ModelReplica.forwardWithTrace(layers, inputShape, inputTensor, packedDataflow.get, layerInputs)
+      }}
       replicaLogits = replicaResult.logits
 {compile_close}
     
