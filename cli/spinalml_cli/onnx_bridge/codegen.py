@@ -69,8 +69,8 @@ _DTYPE_CTORS = {
 }
 
 _ENGINE_CTORS = {
-    "folded-fast": "EngineConfig.tang20kFast",
-    "fast": "EngineConfig.tang20kFast",
+    "folded-fast": "EngineConfig.GemmFolded.tang20kFast",
+    "fast": "EngineConfig.GemmFolded.tang20kFast",
     "dataflow": "EngineConfig.dataflow",
 }
 
@@ -109,7 +109,7 @@ def _dtype_ctor(dtype: str) -> str:
 
 
 def _engine_ctor(engine: str) -> str:
-    return _ENGINE_CTORS.get(engine.strip().lower(), "EngineConfig.tang20kCompact")
+    return _ENGINE_CTORS.get(engine.strip().lower(), "EngineConfig.GemmFolded.tang20kCompact")
 
 
 def _record_weight_entry(

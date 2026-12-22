@@ -24,7 +24,7 @@ import spinalML.nn._
  */
 case class Model(
   override val axiConfig: Axi4Config = Axi4Config(addressWidth = 32, dataWidth = 64, idWidth = 4),
-  override val engineConfig: EngineConfig = EngineConfig.tang20kCompact
+  override val engineConfig: EngineConfig = EngineConfig.GemmFolded.tang20kCompact
 ) extends Accelerator(
   dataType = I8(),
   inputShape = Seq(28, 28, 1),

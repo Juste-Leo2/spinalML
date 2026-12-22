@@ -84,7 +84,7 @@ spinalML/
 │   │   ├── Mnist_weights.npz   # Trained quantized model weights
 │   │   └── top.fs              # Pre-compiled bitstream
 │   └── MnistFolded/            # Bounded-area W4A8 MNIST on Tang Primer 20K DDR3 (`GemmFolded`)
-│       └── Model.scala         # `EngineConfig.tang20kCompact` folded accelerator description
+│       └── Model.scala         # `EngineConfig.GemmFolded.tang20kCompact` folded accelerator description
 │
 ├── scripts/                    # Hardware host utilities
 │   └── test_hardware_1d.py     # Host script for UART physical FPGA inference

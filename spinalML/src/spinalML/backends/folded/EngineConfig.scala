@@ -65,25 +65,49 @@ object EngineConfig {
   /** Spatial per-layer streaming dataflow mode (`Sequential`). */
   val dataflow: EngineConfig = EngineConfig(mode = EngineMode.Dataflow)
 
-  /** Minimal GW2A-18 (Tang Primer 20K) preset: 16 MACs/cycle, 24 KiB on-chip SRAM. */
-  val tang20kCompact: EngineConfig = EngineConfig(
-    mode = EngineMode.GemmFolded,
-    macN = 4,
-    macK = 4,
-    vecLanes = 1,
-    tileMax = (32, 32, 64),
-    onChipSramBudgetBytes = 24576,
-    numEngines = 1
-  )
+  /** Time-multiplexed bounded-area GEMM + Vector/SFU engine (`GemmFoldedEngine`). */
+  object GemmFolded {
+    def apply(
+      macN: Int = 4,
+      macK: Int = 4,
+      vecLanes: Int = 1,
+      tileMax: (Int, Int, Int) = (32, 32, 64),
+      onChipSramBudgetBytes: Int = 32768,
+      numEngines: Int = 1,
+      pruneUnusedOps: Boolean = true,
+      rounding: RoundingMode = RoundingConfig.current,
+      dspConfig: DspConfig = DspConfig.default
+    ): EngineConfig = EngineConfig(
+      mode = EngineMode.GemmFolded,
+      macN = macN,
+      macK = macK,
+      vecLanes = vecLanes,
+      tileMax = tileMax,
+      onChipSramBudgetBytes = onChipSramBudgetBytes,
+      numEngines = numEngines,
+      pruneUnusedOps = pruneUnusedOps,
+      rounding = rounding,
+      dspConfig = dspConfig
+    )
 
-  /** Balanced GW2A-18 (Tang Primer 20K) preset: 32 MACs/cycle, 2-lane VPU, 32 KiB on-chip SRAM. */
-  val tang20kFast: EngineConfig = EngineConfig(
-    mode = EngineMode.GemmFolded,
-    macN = 4,
-    macK = 8,
-    vecLanes = 2,
-    tileMax = (32, 32, 64),
-    onChipSramBudgetBytes = 32768,
-    numEngines = 1
-  )
+    /** Minimal GW2A-18 (Tang Primer 20K) preset: 16 MACs/cycle, 24 KiB on-chip SRAM. */
+    val tang20kCompact: EngineConfig = apply(
+      macN = 4,
+      macK = 4,
+      vecLanes = 1,
+      tileMax = (32, 32, 64),
+      onChipSramBudgetBytes = 24576,
+      numEngines = 1
+    )
+
+    /** Balanced GW2A-18 (Tang Primer 20K) preset: 32 MACs/cycle, 2-lane VPU, 32 KiB on-chip SRAM. */
+    val tang20kFast: EngineConfig = apply(
+      macN = 4,
+      macK = 8,
+      vecLanes = 2,
+      tileMax = (32, 32, 64),
+      onChipSramBudgetBytes = 32768,
+      numEngines = 1
+    )
+  }
 }

@@ -59,7 +59,7 @@ def wrap_i8(x: np.ndarray) -> np.ndarray:
     return ((x.astype(np.int32) + 128) & 0xFF) - 128
 
 
-# Hardware geometry matching examples/BenchFolded250K/Model.scala (EngineConfig.tang20kCompact)
+# Hardware geometry matching examples/BenchFolded250K/Model.scala (EngineConfig.GemmFolded.tang20kCompact)
 LAYER_GEOMS = {
     0:  dict(is_linear=False, m_tot=36, n_tot=16,  in_c=4,   k_h=3, k_w=3),
     4:  dict(is_linear=True,  m_tot=1,  n_tot=256, in_c=144, k_h=1, k_w=1),

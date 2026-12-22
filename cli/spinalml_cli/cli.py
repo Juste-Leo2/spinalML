@@ -411,7 +411,17 @@ import spinalML.nn.{{Accelerator, Linear, MemorySpec}}
     var dutWeightBase: Long = 0x20000L
     var dutSpill: Boolean = false
 
-{compile_open}      val (layers, layerInputs) = dut match {{
+{compile_open}      val isGemmFolded = dut match {{
+        case a: Accelerator[_] => a.engineConfig.mode == spinalML.engine.EngineMode.GemmFolded
+        case _ => false
+      }}
+      if (isGemmFolded) {{
+        throw new UnsupportedOperationException(
+          "[spinalml test] GemmFolded models are not yet supported by the generic Dataflow oracle in 'spinalml test'. " +
+          "Use a dedicated suite (e.g. FoldedAcceleratorTest / FoldedMultiTopologyTest) or EngineConfig.dataflow."
+        )
+      }}
+      val (layers, layerInputs) = dut match {{
         case a: Accelerator[_] => (a.graph.layers, a.graph.layerInputs)
         case _ => (dut.modelSpec, Nil)
       }}

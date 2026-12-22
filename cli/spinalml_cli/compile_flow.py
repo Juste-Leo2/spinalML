@@ -210,11 +210,11 @@ def build_autorunner(opts: dict, tgt: dict, entry: dict, workspace_src: Path) ->
         if eng_opt:
             engine_map = {
                 "dataflow": "spinalML.engine.EngineConfig.dataflow",
-                "folded": "spinalML.engine.EngineConfig.tang20kCompact",
-                "folded-compact": "spinalML.engine.EngineConfig.tang20kCompact",
-                "compact": "spinalML.engine.EngineConfig.tang20kCompact",
-                "folded-fast": "spinalML.engine.EngineConfig.tang20kFast",
-                "fast": "spinalML.engine.EngineConfig.tang20kFast",
+                "folded": "spinalML.engine.EngineConfig.GemmFolded.tang20kCompact",
+                "folded-compact": "spinalML.engine.EngineConfig.GemmFolded.tang20kCompact",
+                "compact": "spinalML.engine.EngineConfig.GemmFolded.tang20kCompact",
+                "folded-fast": "spinalML.engine.EngineConfig.GemmFolded.tang20kFast",
+                "fast": "spinalML.engine.EngineConfig.GemmFolded.tang20kFast",
             }
             if eng_opt not in engine_map:
                 typer.echo(f"Error: Unknown --engine '{eng_opt}'. Expected one of: {', '.join(engine_map.keys())}.", err=True)
