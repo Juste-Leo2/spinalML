@@ -21,7 +21,7 @@ Single-file standalone executables are automatically built and available for dow
 
 ### What's inside the binary?
 - **Ultra-lightweight (~15 MB)**: The binary bundles the pure CLI engine (`typer`, `rich`, `requests`), FPGA board profiles (`boards/`), the hardware framework (`spinalML/`), and the build configuration (`build.mill`).
-- **What is NOT bundled**: Python test environments (`pytest`, `torch`, etc.). Users who want to run the development Python test suite should use the full source environment (see [`docs/building_from_source.md`](../docs/building_from_source.md)).
+- **What is NOT bundled**: Python test environments (`pytest`, `torch`, etc.). When you run `import` or `test-all-oracle`, SpinalML automatically manages these in `~/.spinalml_tools/.venv` via `uv` (see [`docs/python-env.md`](../docs/python-env.md)).
 
 ### Quickstart with the binary:
 ```bash
@@ -29,13 +29,10 @@ Single-file standalone executables are automatically built and available for dow
 # 2. Navigate to the root of your SpinalML project
 cd spinalML
 
-# 3. Initialize EDA tools (OSS CAD Suite, Mill, w64devkit)
-./spinalml setup
-
-# 4. Compile a Scala model into Verilog
+# 3. Compile a Scala model into Verilog (first run auto-provisions Mill & OSS CAD Suite)
 ./spinalml compile tests/universal/UniversalOpsDemo.scala -o rtl/
 
-# 5. Run bit-exact verification under Verilator
+# 4. Run bit-exact verification under Verilator
 ./spinalml test tests/universal/UniversalOpsDemo.scala
 ```
 
@@ -58,16 +55,11 @@ The resulting binary will be generated in the `dist/` directory.
 
 ## 3. Running from Python Sources
 
-If you prefer running the CLI without building a binary:
+No manual virtualenv or `pip install` is needed—`cli/main.py` auto-bootstraps `uv` and `~/.spinalml_tools/.venv` on first run:
 
-1. **Install the minimal dependencies:**
-   ```bash
-   uv pip install -r requirements.txt
-   ```
-2. **Invoke the CLI via `python cli/main.py`:**
-   ```bash
-   python cli/main.py --help
-   ```
+```bash
+python cli/main.py --help
+```
 
 ---
 
@@ -75,13 +67,9 @@ If you prefer running the CLI without building a binary:
 
 | Command | Description |
 | :--- | :--- |
-| `spinalml setup` | Automatically downloads and configures Mill and OSS CAD Suite in `~/.spinalml_tools` |
 | `spinalml compile <model.scala>` | Compiles a Scala model into standalone Verilog and generates the UartSoC wrapper |
 | `spinalml test <model.scala>` | Runs universal bit-exact verification under Verilator C++ simulation |
+| `spinalml import <model.onnx>` | Parses an ONNX model into SpinalML IR and generates `Model.scala` + weights |
 | `spinalml build <model.scala>` | Yosys synthesis -> NextPNR place & route -> `.fs` bitstream generation |
 | `spinalml flash` | Programs the connected USB FPGA board via openFPGALoader |
-| `spinalml mill [...]` | Direct wrapper for the Mill Scala build tool |
-| `spinalml verilator [...]` | Direct wrapper for the Verilator simulator |
-| `spinalml yosys [...]` | Direct wrapper for the Yosys synthesis tool |
-| `spinalml nextpnr <arch> [...]` | Direct wrapper for NextPNR (`ice40`, `himbaechel`, etc.) |
-| `spinalml openfpgaloader [...]` | Direct wrapper for the JTAG/UART programming utility |
+| `spinalml -a` / `--help-all` | Lists Dev verification suites (`test-all*`) and Toolchain wrappers (`setup`, `mill`, `verilator`, `yosys`, `nextpnr`, `openfpgaloader`, ...) |

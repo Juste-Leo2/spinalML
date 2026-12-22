@@ -48,8 +48,7 @@ spinalML/
 ├── CONTRIBUTING.md             # Contribution guidelines & development conventions
 ├── LICENSE                     # MIT License
 ├── CITATION.cff                # Citation metadata
-├── requirements.txt           # CLI runtime only (typer, rich, requests); full envs are uv-managed
-├── requirements/              # Managed env pins for `spinalml setup` (base, dram, dev)
+├── requirements.txt           # Minimal CLI runtime (typer, rich, requests); tool pins live in cli/config.json
 │
 ├── boards/                     # Hardware target definitions
 │   ├── tang-primer-20k.json    # Sipeed Tang Primer 20K (Gowin GW2A-18) configuration
