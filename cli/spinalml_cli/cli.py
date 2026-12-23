@@ -684,6 +684,7 @@ def import_onnx(
     dump_weights: bool = typer.Option(False, "--dump-weights", help="Also write raw FP32 weights as <model>.weights.npz for Python inspection"),
     pack: bool = typer.Option(False, "--pack", help="Invoke Scala FoldedWeightPacker to emit weights.bin + config.json"),
     board: str = typer.Option("tang-primer-20k-ddr3", "--board", help="Target board recorded in config.json when --pack is used"),
+    baud: Optional[int] = typer.Option(None, "--baud", help="UART baudrate recorded in config.json when --pack is used (default: board baud_rate or 115200)"),
     as_json: bool = typer.Option(False, "--json", help="Print report or catalog as JSON"),
     catalog: bool = typer.Option(False, "--catalog", help="Show SpinalML coverage against all ONNX schemas installed in the managed env"),
     no_shape_inference: bool = typer.Option(False, "--no-shape-inference", help="Skip onnx.shape_inference pass"),
@@ -706,6 +707,7 @@ def import_onnx(
         dump_weights=dump_weights,
         pack=pack,
         board=board,
+        baud=baud,
         as_json=as_json,
         catalog=catalog,
         no_shape_inference=no_shape_inference,
@@ -723,6 +725,7 @@ def build(
     synth_only: bool = typer.Option(False, "--synth-only", "--yosys", help="Stop after Yosys synthesis (quick resource check)"),
     pnr_only: bool = typer.Option(False, "--pnr-only", "--nextpnr", help="Stop after nextpnr place-and-route (skip bitstream pack)"),
     clk: Optional[str] = typer.Option(None, "--clk", help="Clock frequency override (e.g. '27MHz', '50MHz', '100MHz')"),
+    baud: Optional[int] = typer.Option(None, "--baud", help="UART baudrate override when compiling .scala (default: from board or 115200)"),
     no_dsp: bool = typer.Option(False, "--no-dsp", help="Disable hardware DSP block inference in synthesis (forces all arithmetic to LUTs)"),
     rounding: Optional[str] = typer.Option(None, "--rounding", help="Narrowing rounding policy for elaboration: 'rne' (default, unbiased) or 'trunc' (legacy bit-exact). If omitted, SPINALML_ROUNDING is kept, then RNE"),
     engine: Optional[str] = typer.Option(None, "--engine", help="Engine execution mode override ('dataflow', 'folded-compact', 'folded-fast')")
@@ -747,6 +750,7 @@ def build(
         synth_only=synth_only,
         pnr_only=pnr_only,
         clk_override=clk,
+        baud_override=baud,
         no_dsp=no_dsp,
         rounding=rounding,
         engine=engine

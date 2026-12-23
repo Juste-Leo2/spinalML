@@ -13,7 +13,7 @@ import spinal.lib._
  * - `ready` goes low during the whole frame and returns high in IDLE.
  */
 class UartTx(clkFreq: BigInt, baudRate: BigInt) extends Component {
-  val clkPerBit = (clkFreq / baudRate).toInt
+  val clkPerBit = UartTiming.clkPerBit(clkFreq, baudRate)
 
   val io = new Bundle {
     val start = in(Bool())

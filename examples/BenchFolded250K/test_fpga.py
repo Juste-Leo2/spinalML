@@ -244,12 +244,13 @@ def main():
     default_port = "COM8" if sys.platform == "win32" else "/dev/ttyUSB0"
     ap = argparse.ArgumentParser(description="Verify BenchFolded250K on Tang Primer 20K DDR3 vs NumPy")
     ap.add_argument("--port", default=default_port, help=f"Serial port (default: {default_port})")
-    ap.add_argument("--baud", type=int, default=115200, help="UART baudrate (default: 115200)")
+    ap.add_argument("--baud", type=int, default=None, help="UART baudrate (default: from config.json or 115200)")
     ap.add_argument("--repeat", type=int, default=1, help="Number of inferences (1st uses golden input, next are random)")
     ap.add_argument("--check-only", action="store_true", help="Only verify NumPy replica against Scala golden offline")
     args = ap.parse_args()
 
     meta, layers, weights_bin = load_model_data()
+    baudrate = int(args.baud if args.baud is not None else meta.get("baud", 115200))
     x0 = np.array(meta["input"], dtype=np.int8)
     scala_golden = np.array(meta["golden"], dtype=np.int32)
     np_out = numpy_forward(x0, layers)
@@ -274,7 +275,7 @@ def main():
     weight_base = int(meta["weightBase"], 16)
     out_count = int(np.prod(meta["outputShape"]))
 
-    with serial.Serial(port=args.port, baudrate=args.baud, timeout=2.0, write_timeout=2.0) as ser:
+    with serial.Serial(port=args.port, baudrate=baudrate, timeout=2.0, write_timeout=2.0) as ser:
         ser.reset_input_buffer()
         ser.reset_output_buffer()
 
@@ -282,9 +283,9 @@ def main():
         ser.flush()
         v = ser.read(1)
         if len(v) != 1 or v[0] != 0x01:
-            print(f"[ERROR] FPGA did not reply with protocol v1 on {args.port} @ {args.baud} (got {v!r})")
+            print(f"[ERROR] FPGA did not reply with protocol v1 on {args.port} @ {baudrate} (got {v!r})")
             return 2
-        print(f"[OK  ] Connected to FPGA on {args.port} @ {args.baud} baud (proto v{v[0]}).")
+        print(f"[OK  ] Connected to FPGA on {args.port} @ {baudrate} baud (proto v{v[0]}).")
 
         uart_write_mem(ser, weight_base, weights_bin, show_progress=True)
 

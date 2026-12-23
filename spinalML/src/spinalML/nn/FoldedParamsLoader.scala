@@ -86,7 +86,8 @@ object FoldedParamsLoader {
     modelName: String,
     acc: Accelerator[_],
     paramsJsonPath: Path,
-    target: String = "tang-primer-20k-ddr3"
+    target: String = "tang-primer-20k-ddr3",
+    uartBaudrate: Int = 115200
   ): Path = {
     val loaded = load(paramsJsonPath)
     RuntimeArtifact.exportFoldedBundle(
@@ -95,7 +96,8 @@ object FoldedParamsLoader {
       acc = acc,
       paramsByLayer = loaded.paramsByLayer,
       target = target,
-      outputScale = loaded.outputScale
+      outputScale = loaded.outputScale,
+      uartBaudrate = uartBaudrate
     )
   }
 }

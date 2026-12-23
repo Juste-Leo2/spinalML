@@ -259,8 +259,10 @@ def ensure_weights_uploaded(ser, port: str) -> bool:
     return True
 
 
-def infer_on_hardware(raw_bytes: bytes, port: str = DEFAULT_PORT, baud: int = DEFAULT_BAUD):
+def infer_on_hardware(raw_bytes: bytes, port: str = DEFAULT_PORT, baud=None):
     """Runs MNIST inference on Tang Primer 20K over UART and returns dequantized logits."""
+    if baud is None:
+        baud = DEFAULT_BAUD
     if not HAS_SERIAL:
         raise RuntimeError("pyserial is not installed.")
 
@@ -597,7 +599,7 @@ def create_demo():
 
 
 def main():
-    global RUNTIME_PORT
+    global RUNTIME_PORT, DEFAULT_BAUD
     parser = argparse.ArgumentParser(
         description="SpinalML MNIST demo: Tang Primer 20K hardware vs NumPy reference."
     )
@@ -607,11 +609,16 @@ def main():
                         help="Skip the terminal baseline entirely")
     parser.add_argument("--port", default=None,
                         help=f"UART port for the baseline and the UI default (default: {DEFAULT_PORT})")
+    parser.add_argument("--baud", type=int, default=None,
+                        help=f"Override UART baudrate from {CONFIG_FILE.name} (default: {DEFAULT_BAUD})")
     parser.add_argument("--save-results", default=None, metavar="JSON",
                         help="Write baseline logits/predictions to JSON")
     parser.add_argument("--128", dest="axi_128", action="store_true",
                         help="Use 128-bit AXI4 communication/weight alignment (tang-primer-20k-ddr3)")
     args = parser.parse_args()
+
+    if args.baud is not None:
+        DEFAULT_BAUD = args.baud
 
     if args.axi_128 or AXI_BYTES == 16:
         enable_128bit_mode()

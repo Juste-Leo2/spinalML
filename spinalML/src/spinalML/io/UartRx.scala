@@ -5,6 +5,17 @@ package spinalML.io
 import spinal.core._
 import spinal.lib._
 
+/** Shared UART baud divider calculation with nearest-integer rounding. */
+private[io] object UartTiming {
+  /** Compute `clkPerBit = round(clkFreq / baudRate)` and reject invalid ratios. */
+  def clkPerBit(clkFreq: BigInt, baudRate: BigInt): Int = {
+    require(clkFreq > 0 && baudRate > 0, s"Invalid UART clocks: clkFreq=$clkFreq, baudRate=$baudRate")
+    val rounded = ((clkFreq + (baudRate / 2)) / baudRate).toInt
+    require(rounded >= 4, s"Unsupported UART ratio clkFreq=$clkFreq / baudRate=$baudRate -> clkPerBit=$rounded (< 4)")
+    rounded
+  }
+}
+
 /**
  * UART receiver, 1:1 port of the reference uart_rx.v (frame timing included).
  *
@@ -15,7 +26,7 @@ import spinal.lib._
  * - `valid` pulses for exactly one clock cycle when a byte commits.
  */
 class UartRx(clkFreq: BigInt, baudRate: BigInt) extends Component {
-  val clkPerBit = (clkFreq / baudRate).toInt
+  val clkPerBit = UartTiming.clkPerBit(clkFreq, baudRate)
 
   val io = new Bundle {
     val rx    = in(Bool())

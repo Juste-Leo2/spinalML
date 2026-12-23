@@ -420,19 +420,20 @@ def main():
     ap = argparse.ArgumentParser(description="Verify mnist-12 (ONNX) on Tang Primer 20K DDR3 vs NumPy INT8 replica")
     ap.add_argument("--bundle", type=Path, default=DEFAULT_BUNDLE, help="Bundle directory (default: out/mnist12)")
     ap.add_argument("--port", default=default_port, help=f"Serial port (default: {default_port})")
-    ap.add_argument("--baud", type=int, default=115200, help="UART baudrate (default: 115200)")
+    ap.add_argument("--baud", type=int, default=None, help="UART baudrate (default: from config.json or 115200)")
     ap.add_argument("--repeat", type=int, default=3, help="Number of random test images (CLI mode)")
     ap.add_argument("--check-only", action="store_true", help="Only run the NumPy INT8 replica offline")
     ap.add_argument("--ui", action="store_true", help="Launch the interactive Gradio drawing interface")
     args = ap.parse_args()
 
     cfg, params_meta, layers, weights_bin = load_bundle(args.bundle)
+    baudrate = int(args.baud if args.baud is not None else cfg.get("uart", {}).get("baudrate", 115200))
     img_base = int(cfg["memory"]["img_base_addr"], 16)
     weight_base = int(cfg["memory"]["weight_base_addr"], 16)
     out_count = int(cfg["io"]["output"]["bytes"])
 
     _BUNDLE_STATE.update({
-        "baud": args.baud,
+        "baud": baudrate,
         "img_base": img_base,
         "weight_base": weight_base,
         "out_count": out_count,
@@ -462,7 +463,7 @@ def main():
         print("[FAIL] pyserial not installed. Run inside the managed venv or install pyserial.", file=sys.stderr)
         sys.exit(1)
 
-    with serial.Serial(args.port, args.baud, timeout=2.0) as ser:
+    with serial.Serial(args.port, baudrate, timeout=2.0) as ser:
         time.sleep(0.2)
         ser.reset_input_buffer()
         ser.write(bytes([CMD_VERSION]))
@@ -471,7 +472,7 @@ def main():
         if not ver:
             print(f"[FAIL] No response from FPGA on {args.port}", file=sys.stderr)
             sys.exit(1)
-        print(f"[OK  ] Connected to FPGA on {args.port} @ {args.baud} baud (proto v{ver[0]}).")
+        print(f"[OK  ] Connected to FPGA on {args.port} @ {baudrate} baud (proto v{ver[0]}).")
 
         uart_write_mem(ser, weight_base, weights_bin, show_progress=True)
 

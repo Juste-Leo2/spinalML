@@ -46,29 +46,29 @@ Synthesized using **Yosys** (`synth_gowin -family gw2a`) and placed & routed via
 
 | Resource | Used | Capacity | Utilization | Status |
 | :--- | :---: | :---: | :---: | :---: |
-| **Logic (LUT4)** | **7,528** | 20,736 | **36.3 %** | OK |
-| **Registers (FF)** | **3,632** | 15,552 | **23.4 %** | OK |
+| **Logic (LUT4)** | **7,465** | 20,736 | **36.0 %** | OK |
+| **Registers (FF)** | **3,624** | 15,552 | **23.3 %** | OK |
 | **Block RAM (BSRAM)** | **32** | 46 | **69.6 %** | OK |
 | **DSP (MULT)** | **22** | 48 | **45.8 %** (`22 MULT18X18`, `1 MULT9X9`) | OK |
 
-*Measured from `python cli/main.py build examples/Mnist/Model.scala --board tang-primer-20k` (`GemmFolded` no-DDR `UartSoC`, 64-bit AXI + 4,096-word `BramAdapter`, `pnr_report.json`; plus 3,322 ALU, 93 RAM16SDP4, 598 MUX2_LUT5, 18 MUX2_LUT6, 1 MUX2_LUT7, 1 rPLL), verified 3/3 bit-exact on hardware (`max|dLogit| = 0.0000`).*
+*Measured from `python cli/main.py build examples/Mnist/Model.scala --board tang-primer-20k` (`GemmFolded` no-DDR `UartSoC`, 64-bit AXI + 4,096-word `BramAdapter`, `pnr_report.json`; plus 3,314 ALU, 93 RAM16SDP4, 622 MUX2_LUT5, 22 MUX2_LUT6, 3 MUX2_LUT7, 1 rPLL), verified `--selftest-only` + 40/40 burst bit-exact on hardware (`67.05 FPS`, `max|dLogit| = 0.0000`).*
 
 #### Timing & Performance Summary (BRAM)
 - **Target Clock**: **40.50 MHz** (from 27.00 MHz board crystal via `GowinHostPll`)
-- **Estimated Fmax**: **64.51 MHz** (`hostPll.io_clkout`, Timing constraints MET, +24.01 MHz slack)
+- **Estimated Fmax**: **65.24 MHz** (`hostPll.io_clkout`, Timing constraints MET, +24.74 MHz slack)
 - **Bitstream Size**: **7,093.4 KiB** (`top.fs`)
-- **Runtime Artifacts**: `config.json` (883 B) + `weights.bin` (6,304 B), uploaded over UART at 115,200 baud (`img_base_addr = 0x10000`, `weight_base_addr = 0x20000`).
+- **Runtime Artifacts**: `config.json` (883 B) + `weights.bin` (6,304 B), uploaded over UART at 1,500,000 baud (`img_base_addr = 0x10000`, `weight_base_addr = 0x20000`).
 
 ### Tang Primer 20K DDR3 (Optional External 128 MB DDR3, `--board tang-primer-20k-ddr3`)
 
 | Resource | Used | Capacity | Utilization | Status |
 | :--- | :---: | :---: | :---: | :---: |
-| **Logic (LUT4)** | **12,480** | 20,736 | **60.2 %** | OK |
-| **Registers (FF)** | **6,068** | 15,552 | **39.0 %** | OK |
+| **Logic (LUT4)** | **12,285** | 20,736 | **59.2 %** | OK |
+| **Registers (FF)** | **6,060** | 15,552 | **39.0 %** | OK |
 | **Block RAM (BSRAM)** | **16** | 46 | **34.8 %** | OK |
 | **DSP (MULT)** | **24** | 48 | **50.0 %** (`22 MULT18X18`, `3 MULT9X9`) | OK |
 
-*Measured from `python cli/main.py build examples/Mnist/Model.scala --board tang-primer-20k-ddr3` (128-bit `Ddr3Lite` controller, async `hostPll.io_clkout` **77.09 MHz** vs 40.50 MHz target / `io_pclk` **94.98 MHz** vs 75.94 MHz / `io_fclk` **623.83 MHz** vs 303.77 MHz; plus 3,752 ALU, 239 RAM16SDP4, 792 MUX2_LUT5, 43 MUX2_LUT6, 19 MUX2_LUT7, 8 MUX2_LUT8, 2 rPLL, 1 DLL, 2 DQS; `7,093.4 KiB` bitstream), verified 5/5 bit-exact on hardware with `--128` (`max|dLogit| = 0.0000`).*
+*Measured from `python cli/main.py build examples/Mnist/Model.scala --board tang-primer-20k-ddr3` (128-bit `Ddr3Lite` controller, async `hostPll.io_clkout` **72.39 MHz** vs 40.50 MHz target (+31.89 MHz slack) / `io_pclk` **102.35 MHz** vs 75.94 MHz / `io_fclk` **623.83 MHz** vs 303.77 MHz; plus 3,736 ALU, 239 RAM16SDP4, 721 MUX2_LUT5, 31 MUX2_LUT6, 12 MUX2_LUT7, 4 MUX2_LUT8, 2 rPLL, 1 DLL, 2 DQS; `7,093.4 KiB` bitstream), verified `--selftest-only --128` + 40/40 burst bit-exact on hardware (`67.23 FPS`, `max|dLogit| = 0.0000`).*
 
 ---
 

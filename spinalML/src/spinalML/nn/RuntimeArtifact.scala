@@ -181,10 +181,11 @@ object RuntimeArtifact {
     acc: Accelerator[_],
     paramsByLayer: Map[Int, FoldedLayerParams],
     target: String = "tang-primer-20k-ddr3",
-    outputScale: Double = 1.0
+    outputScale: Double = 1.0,
+    uartBaudrate: Int = 115200
   ): Path = {
     require(acc.engineConfig.mode == EngineMode.GemmFolded, "exportFoldedBundle requires EngineMode.GemmFolded")
-    val spec  = fromAccelerator(modelName, acc, target = target, outputScale = outputScale)
+    val spec  = fromAccelerator(modelName, acc, target = target, outputScale = outputScale, uartBaudrate = uartBaudrate)
     val blob  = acc.foldedBackend.plan.buildWeightBlob(paramsByLayer, acc.axiConfig.dataWidth)
     writeBundle(outDir, spec, Some(blob))
   }
