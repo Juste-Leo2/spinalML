@@ -361,3 +361,56 @@ def test_canonicalize_mnist12_and_ort_parity(tmp_path: Path):
             assert np.all(entry.scale_muls_int32 < (1 << 17))
 
 
+def test_canonicalize_qdq_constant_dequantize(tmp_path: Path):
+    """Folds static per-channel weight/bias DequantizeLinear nodes so QDQ graphs lower to Model.scala."""
+    w_q = np.array([[[[10, -20], [5, 15]]], [[[-8, 12], [6, -4]]]], dtype=np.int8)
+    w_scale = np.array([0.05, 0.1], dtype=np.float32)
+    w_zp = np.array([0, 0], dtype=np.int8)
+    b_q = np.array([100, -50], dtype=np.int32)
+    b_scale = np.array([0.01, 0.02], dtype=np.float32)
+    b_zp = np.array([0, 0], dtype=np.int32)
+    x_val = np.random.default_rng(7).normal(size=(1, 1, 4, 4)).astype(np.float32)
+
+    x = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 1, 4, 4])
+    y = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 2, 3, 3])
+    nodes = [
+        helper.make_node("DequantizeLinear", ["w_q", "w_s", "w_zp"], ["w_f"], axis=0),
+        helper.make_node("DequantizeLinear", ["b_q", "b_s", "b_zp"], ["b_f"], axis=0),
+        helper.make_node("Conv", ["x", "w_f", "b_f"], ["c_out"], kernel_shape=[2, 2]),
+        helper.make_node("QuantizeLinear", ["c_out", "act_s", "act_zp"], ["c_q"]),
+        helper.make_node("DequantizeLinear", ["c_q", "act_s", "act_zp"], ["y"]),
+    ]
+    path = _save_model(
+        tmp_path,
+        "qdq_conv",
+        nodes,
+        [x],
+        [y],
+        inits=[
+            numpy_helper.from_array(w_q, "w_q"),
+            numpy_helper.from_array(w_scale, "w_s"),
+            numpy_helper.from_array(w_zp, "w_zp"),
+            numpy_helper.from_array(b_q, "b_q"),
+            numpy_helper.from_array(b_scale, "b_s"),
+            numpy_helper.from_array(b_zp, "b_zp"),
+            numpy_helper.from_array(np.array(0.05, dtype=np.float32), "act_s"),
+            numpy_helper.from_array(np.array(0, dtype=np.int8), "act_zp"),
+        ],
+    )
+
+    ir = parse_onnx_file(path)
+    weights = extract_onnx_weights(path)
+    res = canonicalize_graph(ir, weights=weights)
+    assert sum("const_fold_dequantize" in m for m in res.applied) == 2
+    assert [n.op for n in ir.nodes] == ["Conv", "QuantizeLinear", "DequantizeLinear"]
+    assert check_graph(ir, engine="folded").ok
+
+    cg = generate_model_scala(ir, weights=weights)
+    assert "conv2d" in cg.scala_code
+    expected_w0 = w_q.astype(np.float32)[0] * w_scale[0]
+    got_w0 = np.transpose(cg.layer_weights[0]["w"][0], (2, 0, 1))
+    assert np.allclose(got_w0, expected_w0, atol=1e-6)
+    assert np.allclose(cg.layer_weights[0]["b"], b_q.astype(np.float32) * b_scale, atol=1e-6)
+    assert _ort_run(path, {"x": x_val}).shape == (1, 2, 3, 3)
+
+
