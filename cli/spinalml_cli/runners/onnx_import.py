@@ -13,6 +13,7 @@ from typing import Optional
 
 from rich.console import Console
 
+from ..board import load_board_config
 from ..config import CLI_DIR, get_active_framework_root, get_bin_path
 from ..pyenv import ensure_package_group
 from .env import setup_tool_env
@@ -44,14 +45,31 @@ def _subprocess_env() -> dict:
     return env
 
 
+def _resolve_pack_baudrate(board: str, baud: Optional[int]) -> Optional[int]:
+    """Resolves the UART baudrate for config.json export from CLI --baud or board profile."""
+    try:
+        final_baud = int(baud) if baud is not None else int(load_board_config(board).get("baud_rate", 115200))
+    except Exception as exc:
+        console.print(f"[bold red]Error resolving board '{board}' baudrate:[/] {exc}")
+        return None
+    if final_baud <= 0:
+        console.print(f"[bold red]Error:[/] --baud must be positive (got {final_baud}).")
+        return None
+    return final_baud
+
+
 def _pack_bundle_via_scala(
     out_dir: Path,
     model_name: str,
     package_name: str,
     params_json: Path,
     board: str,
+    baud: Optional[int] = None,
 ) -> int:
     """Invoke Scala `FoldedParamsLoader` + `RuntimeArtifact.exportFoldedBundle` via `mill -j 1`."""
+    baudrate = _resolve_pack_baudrate(board, baud)
+    if baudrate is None:
+        return 1
     project_root = get_active_framework_root()
     mill_bin = get_bin_path("mill")
     if not mill_bin.exists():
@@ -87,7 +105,8 @@ object BundleExportRunner {{
         modelName = "{model_name}",
         acc = acc,
         paramsJsonPath = Paths.get("{params_esc}"),
-        target = "{board}"
+        target = "{board}",
+        uartBaudrate = {baudrate}
       )
       acc
     }}
@@ -141,6 +160,7 @@ def run_onnx_import(
     dump_weights: bool = False,
     pack: bool = False,
     board: str = "tang-primer-20k-ddr3",
+    baud: Optional[int] = None,
     as_json: bool = False,
     catalog: bool = False,
     no_shape_inference: bool = False,
@@ -335,6 +355,7 @@ print(json.dumps({
             package_name=package_name,
             params_json=Path(artifacts["params"]),
             board=board,
+            baud=baud,
         )
         if rc_pack != 0:
             return rc_pack

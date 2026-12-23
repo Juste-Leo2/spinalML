@@ -99,7 +99,7 @@ object AddrGen2DFormal {
       .withBMC(8)
       .withTimeout(120)
       .withDebug
-      .withEngies(List(SmtBmc(solver = SmtBmcSolver.cvc4)))
+      .withEngies(List(SmtBmc(solver = SmtBmcSolver.Boolector)))
       .workspacePath("formal")
       .doVerify(new AddrGen2DFormal, "addr_gen_2d_formal")
   }

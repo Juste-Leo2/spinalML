@@ -39,4 +39,18 @@ class UartRxTest extends AnyFunSuite {
       rtlHeader = "/* spinalML | Copyright (c) 2026 Léonard Adamo (Juste-Leo2) | SPDX-License-Identifier: MIT */"
     ).generateVerilog(UartRxTxLoopbackComp(27000000, 115200))
   }
+
+  test("uart_timing_rounding") {
+    assert(UartTiming.clkPerBit(27000000, 115200) == 234)
+    assert(UartTiming.clkPerBit(27000000, 1500000) == 18)
+    assert(UartTiming.clkPerBit(40500000, 921600) == 44)
+    assert(UartTiming.clkPerBit(40500000, 1500000) == 27)
+    assert(UartTiming.clkPerBit(40500000, 2000000) == 20)
+    intercept[IllegalArgumentException] {
+      UartTiming.clkPerBit(40500000, 0)
+    }
+    intercept[IllegalArgumentException] {
+      UartTiming.clkPerBit(27000000, 10000000)
+    }
+  }
 }

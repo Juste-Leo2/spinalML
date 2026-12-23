@@ -8,9 +8,11 @@ and runs live UART inference side-by-side with a bit-exact NumPy W4A8 replica.
 """
 
 import argparse
+import atexit
 import json
 import struct
 import sys
+import threading
 import time
 from pathlib import Path
 import numpy as np
@@ -41,6 +43,7 @@ IMG_BASE_ADDR    = 0x10000
 WEIGHT_BASE_ADDR = 0x20000
 NUM_CLASSES      = 10
 OUT_SCALE        = 0.25
+AXI_BYTES        = 8
 WEIGHTS_BLOB     = None
 
 # Quantization parameters matching exported weights.bin for the NumPy golden replica
@@ -51,6 +54,53 @@ FOLDED_SHIFT1 = 10
 MODEL_DATA = None
 FOLDED_PARAMS = None
 _WEIGHTS_LOADED_PORT = None
+_SERIAL_LOCK = threading.Lock()
+_SERIAL_CONN = None
+_SERIAL_KEY = None
+
+
+def _close_serial_locked():
+    """Closes the cached serial connection (caller must hold `_SERIAL_LOCK`)."""
+    global _SERIAL_CONN, _SERIAL_KEY, _WEIGHTS_LOADED_PORT
+    if _SERIAL_CONN is not None:
+        try:
+            _SERIAL_CONN.close()
+        except Exception:
+            pass
+    _SERIAL_CONN = None
+    _SERIAL_KEY = None
+    _WEIGHTS_LOADED_PORT = None
+
+
+atexit.register(_close_serial_locked)
+
+
+def _get_serial_connection(port: str, baud: int):
+    """Returns a persistent open serial connection, verifying protocol v1 on open."""
+    global _SERIAL_CONN, _SERIAL_KEY
+    if _SERIAL_CONN is not None and getattr(_SERIAL_CONN, "is_open", False) and _SERIAL_KEY == (port, baud):
+        return _SERIAL_CONN
+
+    _close_serial_locked()
+    ser = serial.Serial(port=port, baudrate=baud, timeout=1.0, write_timeout=1.0)
+    try:
+        ser.reset_input_buffer()
+        ser.reset_output_buffer()
+        ser.write(bytes([CMD_VERSION]))
+        ser.flush()
+        v_resp = ser.read(1)
+        if len(v_resp) != 1 or v_resp[0] != 0x01:
+            raise ConnectionError(f"FPGA not responding with protocol v1 on {port} @ {baud}")
+    except Exception:
+        try:
+            ser.close()
+        except Exception:
+            pass
+        raise
+
+    _SERIAL_CONN = ser
+    _SERIAL_KEY = (port, baud)
+    return ser
 
 
 def _rne_shift(val: int, shift: int) -> int:
@@ -93,6 +143,7 @@ def _load_artifacts():
         DEFAULT_BAUD = int(uart.get("baudrate", DEFAULT_BAUD))
         NUM_CLASSES = int(np.prod(out_io.get("shape", [NUM_CLASSES])))
         OUT_SCALE = float(out_io.get("scale", OUT_SCALE))
+        AXI_BYTES = max(1, int(mem.get("axi_data_bits", 64)) // 8)
         weights_bin_name = arts.get("weights", weights_bin_name)
 
     weights_bin_path = ROOT_DIR / weights_bin_name
@@ -202,18 +253,41 @@ def preprocess_canvas_image(image_input):
     return canvas_28, canvas_28.tobytes()
 
 
-def upload_memory_bytes(ser, base_addr: int, data: bytes):
-    """Writes data into FPGA memory over UART 'W' command in 256-byte chunks."""
-    length = len(data)
-    header = bytes([CMD_MEM_WRITE]) + struct.pack("<II", base_addr, length)
-    ser.write(header)
-    ser.flush()
+def _realign_weights_64_to_128(blob: bytes) -> bytes:
+    """Re-aligns 64-bit Mnist weights.bin (6304B) to 128-bit DDR3 AXI beats (6448B)."""
+    if len(blob) != 6304:
+        return blob
+    out = bytearray()
+    for t in range(18):
+        base = t * 232
+        # kTile0 (144B) + kTile1 weights (72B -> pad +8B to 80B) + kTile1 bias/scale (16B)
+        out.extend(blob[base : base + 216])
+        out.extend(b"\x00" * 8)
+        out.extend(blob[base + 216 : base + 232])
+    out.extend(blob[4176:])
+    return bytes(out)
 
-    chunk_size = 256
-    for i in range(0, length, chunk_size):
-        ser.write(data[i:i+chunk_size])
-        ser.flush()
-        time.sleep(0.002)
+
+def enable_128bit_mode():
+    """Switches UART memory alignment and Mnist weights.bin to 128-bit AXI4 mode."""
+    global AXI_BYTES, WEIGHTS_BLOB, _WEIGHTS_LOADED_PORT
+    AXI_BYTES = 16
+    if WEIGHTS_BLOB is not None:
+        WEIGHTS_BLOB = _realign_weights_64_to_128(WEIGHTS_BLOB)
+    _WEIGHTS_LOADED_PORT = None
+    w_len = len(WEIGHTS_BLOB) if WEIGHTS_BLOB is not None else 0
+    print(f"[INFO] 128-bit AXI4 mode enabled (axi_bytes=16, weights.bin={w_len}B)")
+
+
+def upload_memory_bytes(ser, base_addr: int, data: bytes):
+    """Writes data into FPGA memory over UART 'W' command without artificial delays."""
+    if AXI_BYTES > 1 and (len(data) % AXI_BYTES) != 0:
+        data = data + (b"\x00" * (AXI_BYTES - (len(data) % AXI_BYTES)))
+    packet = bytes([CMD_MEM_WRITE]) + struct.pack("<II", base_addr, len(data)) + data
+    chunk_size = 4096
+    for i in range(0, len(packet), chunk_size):
+        ser.write(packet[i:i + chunk_size])
+    ser.flush()
 
 
 def ensure_weights_uploaded(ser, port: str) -> bool:
@@ -229,46 +303,47 @@ def ensure_weights_uploaded(ser, port: str) -> bool:
     return True
 
 
-def infer_on_hardware(raw_bytes: bytes, port: str = DEFAULT_PORT, baud: int = DEFAULT_BAUD):
-    """Runs MNIST inference on Tang Primer 20K over UART and returns dequantized logits."""
+def _run_inference_txrx(ser, raw_bytes: bytes, port: str):
+    """Executes one buffered inference cycle over an already-open serial handle."""
+    weights_loaded_just_now = ensure_weights_uploaded(ser, port)
+    upload_memory_bytes(ser, IMG_BASE_ADDR, raw_bytes)
+
+    cmds = bytearray()
+    for csr_addr, val in ((0x08, IMG_BASE_ADDR), (0x0C, WEIGHT_BASE_ADDR), (0x00, 0x01)):
+        cmds.extend(bytes([CMD_CSR_WRITE]) + struct.pack("<II", csr_addr, val))
+    cmds.append(CMD_READ_LOGITS)
+    ser.write(cmds)
+    ser.flush()
+
+    logits_raw = ser.read(NUM_CLASSES)
+    if len(logits_raw) != NUM_CLASSES:
+        raise TimeoutError(f"Expected {NUM_CLASSES} bytes, received {len(logits_raw)}")
+
+    logits = np.array(
+        [struct.unpack("b", bytes([b]))[0] * OUT_SCALE for b in logits_raw],
+        dtype=np.float32,
+    )
+    return logits, weights_loaded_just_now
+
+
+def infer_on_hardware(raw_bytes: bytes, port: str = DEFAULT_PORT, baud=None):
+    """Runs MNIST inference on Tang Primer 20K over a persistent UART link."""
+    if baud is None:
+        baud = DEFAULT_BAUD
     if not HAS_SERIAL:
         raise RuntimeError("pyserial is not installed.")
 
-    ser = serial.Serial(port=port, baudrate=baud, timeout=1.0, write_timeout=1.0)
-    try:
-        ser.reset_input_buffer()
-        ser.reset_output_buffer()
-
-        ser.write(bytes([CMD_VERSION]))
-        ser.flush()
-        v_resp = ser.read(1)
-        if len(v_resp) != 1 or v_resp[0] != 0x01:
-            raise ConnectionError(f"FPGA not responding with protocol v1 on {port}")
-
-        weights_loaded_just_now = ensure_weights_uploaded(ser, port)
-        upload_memory_bytes(ser, IMG_BASE_ADDR, raw_bytes)
-
-        for csr_addr, val in ((0x08, IMG_BASE_ADDR), (0x0C, WEIGHT_BASE_ADDR), (0x00, 0x01)):
-            ser.write(bytes([CMD_CSR_WRITE]) + struct.pack("<II", csr_addr, val))
-            ser.flush()
-            if csr_addr != 0x00:
-                time.sleep(0.002)
-
-        time.sleep(0.02)
-
-        ser.write(bytes([CMD_READ_LOGITS]))
-        ser.flush()
-        logits_raw = ser.read(NUM_CLASSES)
-        if len(logits_raw) != NUM_CLASSES:
-            raise TimeoutError(f"Expected {NUM_CLASSES} bytes, received {len(logits_raw)}")
-
-        logits = np.array(
-            [struct.unpack("b", bytes([b]))[0] * OUT_SCALE for b in logits_raw],
-            dtype=np.float32,
-        )
-        return logits, weights_loaded_just_now
-    finally:
-        ser.close()
+    with _SERIAL_LOCK:
+        reused = _SERIAL_CONN is not None and _SERIAL_KEY == (port, baud)
+        try:
+            ser = _get_serial_connection(port, baud)
+            return _run_inference_txrx(ser, raw_bytes, port)
+        except Exception:
+            _close_serial_locked()
+            if not reused:
+                raise
+            ser = _get_serial_connection(port, baud)
+            return _run_inference_txrx(ser, raw_bytes, port)
 
 
 def infer_locally_numpy(pix_28x28: np.ndarray) -> np.ndarray:
@@ -341,39 +416,29 @@ def classify_digit(image_input, port_name):
 
 
 def test_or_initialize_fpga(port_name):
-    """Pings the FPGA UART bridge and preloads weights.bin."""
+    """Pings the FPGA UART bridge, keeps the persistent port open, and preloads weights.bin."""
     global _WEIGHTS_LOADED_PORT
     if not HAS_SERIAL:
         return "pyserial not installed."
-    try:
-        ser = serial.Serial(port=port_name, baudrate=DEFAULT_BAUD, timeout=1.5, write_timeout=1.5)
-        ser.reset_input_buffer()
-        ser.reset_output_buffer()
+    with _SERIAL_LOCK:
+        try:
+            ser = _get_serial_connection(port_name, DEFAULT_BAUD)
+            ser.write(bytes([CMD_STATUS]))
+            ser.flush()
+            st_resp = ser.read(1)
+            st_byte = st_resp[0] if st_resp else 0
 
-        ser.write(bytes([CMD_VERSION]))
-        ser.flush()
-        resp = ser.read(1)
-        if len(resp) != 1 or resp[0] != 0x01:
-            ser.close()
-            return f"UNEXPECTED: Ping returned 0x{resp.hex() if resp else 'TIMEOUT'} (expected 0x01)"
-
-        ser.write(bytes([CMD_STATUS]))
-        ser.flush()
-        st_resp = ser.read(1)
-        st_byte = st_resp[0] if st_resp else 0
-
-        if WEIGHTS_BLOB is not None:
-            upload_memory_bytes(ser, WEIGHT_BASE_ADDR, WEIGHTS_BLOB)
-            _WEIGHTS_LOADED_PORT = port_name
-            ser.close()
-            return (
-                f"CONNECTED & READY: Tang Primer 20K on {port_name} "
-                f"(Status: 0x{st_byte:02X}, Weights: {len(WEIGHTS_BLOB)}B loaded at 0x{WEIGHT_BASE_ADDR:X})"
-            )
-        ser.close()
-        return f"CONNECTED: Tang Primer 20K on {port_name} (Warning: weights.bin missing)"
-    except Exception as e:
-        return f"FAILED: {e}"
+            if WEIGHTS_BLOB is not None:
+                upload_memory_bytes(ser, WEIGHT_BASE_ADDR, WEIGHTS_BLOB)
+                _WEIGHTS_LOADED_PORT = port_name
+                return (
+                    f"CONNECTED & READY: Tang Primer 20K on {port_name} "
+                    f"(Status: 0x{st_byte:02X}, Weights: {len(WEIGHTS_BLOB)}B loaded at 0x{WEIGHT_BASE_ADDR:X})"
+                )
+            return f"CONNECTED: Tang Primer 20K on {port_name} (Warning: weights.bin missing)"
+        except Exception as e:
+            _close_serial_locked()
+            return f"FAILED: {e}"
 
 
 CUSTOM_CSS = """
@@ -567,7 +632,7 @@ def create_demo():
 
 
 def main():
-    global RUNTIME_PORT
+    global RUNTIME_PORT, DEFAULT_BAUD
     parser = argparse.ArgumentParser(
         description="SpinalML MNIST demo: Tang Primer 20K hardware vs NumPy reference."
     )
@@ -577,9 +642,19 @@ def main():
                         help="Skip the terminal baseline entirely")
     parser.add_argument("--port", default=None,
                         help=f"UART port for the baseline and the UI default (default: {DEFAULT_PORT})")
+    parser.add_argument("--baud", type=int, default=None,
+                        help=f"Override UART baudrate from {CONFIG_FILE.name} (default: {DEFAULT_BAUD})")
     parser.add_argument("--save-results", default=None, metavar="JSON",
                         help="Write baseline logits/predictions to JSON")
+    parser.add_argument("--128", dest="axi_128", action="store_true",
+                        help="Use 128-bit AXI4 communication/weight alignment (tang-primer-20k-ddr3)")
     args = parser.parse_args()
+
+    if args.baud is not None:
+        DEFAULT_BAUD = args.baud
+
+    if args.axi_128 or AXI_BYTES == 16:
+        enable_128bit_mode()
 
     baseline_port = None
     if args.selftest_only or not args.no_selftest:

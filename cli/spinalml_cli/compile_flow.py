@@ -103,7 +103,8 @@ def resolve_target(opts: dict) -> dict:
     content_text = opts["file"].read_text(encoding="utf-8", errors="ignore")
     has_axi_cfg_param = bool(re.search(r'(?:case\s+)?class\s+\w+\s*\([^)]*\baxiConfig\b', content_text, re.DOTALL))
 
-    final_clk = parse_frequency(opts["clk"]) if opts["clk"] else board_cfg["clk_freq"]
+    final_in_clk = board_cfg["clk_freq"]
+    final_clk = parse_frequency(opts["clk"]) if opts["clk"] else board_cfg.get("soc_clk_freq", final_in_clk)
     final_baud = opts["baud"] if opts["baud"] is not None else board_cfg["baud_rate"]
     final_out_count = opts["out_count"] if opts["out_count"] is not None else model_params.get("out_count", 10)
     if opts["word_width"] is not None:
@@ -118,11 +119,16 @@ def resolve_target(opts: dict) -> dict:
     typer.echo(f"Target Board   : {board_cfg['name']} ({board_cfg.get('fpga', 'FPGA')})")
     typer.echo(f"DSP Policy     : {dsp_status}")
     typer.echo(f"Rounding       : {rounding_label}")
-    typer.echo(f"Hardware Clock : {final_clk / 1e6:.2f} MHz | UART: {final_baud} baud (CLK_PER_BIT = {final_clk // final_baud})")
+    clk_desc = (
+        f"{final_clk / 1e6:.2f} MHz (from {final_in_clk / 1e6:.2f} MHz via PLL)"
+        if final_clk != final_in_clk else f"{final_clk / 1e6:.2f} MHz"
+    )
+    typer.echo(f"Hardware Clock : {clk_desc} | UART: {final_baud} baud (CLK_PER_BIT = {final_clk // final_baud})")
     typer.echo(f"Model Protocol : {final_out_count} output bytes | {final_word_width}-bit AXI | {final_bram_words} words BRAM")
 
     return {
         "board_cfg": board_cfg,
+        "final_in_clk": final_in_clk,
         "final_clk": final_clk,
         "final_baud": final_baud,
         "final_out_count": final_out_count,
@@ -225,24 +231,28 @@ def build_autorunner(opts: dict, tgt: dict, entry: dict, workspace_src: Path) ->
                 typer.echo(f"[Notice] --engine {eng_opt} requested, but {comp_name} does not expose engineConfig; using model default.", err=True)
         acc_ctor_args = ", ".join(ctor_args)
         if ddr_cfg.get("present") and top_module == "TangPrimer20kDdr3SoC":
+            final_in_clk = tgt["final_in_clk"]
             soc_snippet = f"""
   println(s"[AutoRunner] Generating complete turnkey TangPrimer20kDdr3SoC top-level in '{target_dir}'...")
   val cfg = spinal.lib.bus.amba4.axi.Axi4Config(addressWidth = 32, dataWidth = {final_word_width}, idWidth = 4)
   spinalConfig.generateVerilog(new spinalML.io.TangPrimer20kDdr3SoC(
     acceleratorFactory = () => new {comp_name}({acc_ctor_args}),
-    clkFreq = BigInt({final_clk}),
+    clkFreq = BigInt({final_in_clk}),
+    socClkFreq = BigInt({final_clk}),
     baudRate = BigInt({final_baud}),
     axiConfig = cfg,
     outCount = {final_out_count}
   ))
 """
         else:
+            final_in_clk = tgt["final_in_clk"]
+            pll_arg = f"\n    pllInClkFreq = Some(BigInt({final_in_clk}))," if final_clk != final_in_clk else ""
             soc_snippet = f"""
   println(s"[AutoRunner] Generating complete turnkey UartSoC top-level in '{target_dir}'...")
   val cfg = spinal.lib.bus.amba4.axi.Axi4Config(addressWidth = 32, dataWidth = {final_word_width}, idWidth = 4)
   spinalConfig.generateVerilog(new spinalML.io.UartSoC(
     acceleratorFactory = () => new {comp_name}({acc_ctor_args}),
-    clkFreq = BigInt({final_clk}),
+    clkFreq = BigInt({final_clk}),{pll_arg}
     baudRate = BigInt({final_baud}),
     axiConfig = cfg,
     memoryWords = {final_bram_words},

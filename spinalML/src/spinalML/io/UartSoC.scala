@@ -37,7 +37,10 @@ class UartSoC[T <: Data](
   val outCount: Int   = 10,
   val version: Int    = 0x01,
   val target: Target  = Target.FPGA(),
-  val externalDram: Boolean = false
+  val externalDram: Boolean = false,
+  val enableDiagProbes: Boolean = false,
+  val pllInClkFreq: Option[BigInt] = None,
+  val pllDevice: String = "GW2A-18C"
 ) extends Component {
   val io = new Bundle {
     val resetN = in(Bool())
@@ -46,9 +49,18 @@ class UartSoC[T <: Data](
     val ddrMaster = externalDram generate master(Axi4(axiConfig))
   }
 
+  // Optional host PLL when running standalone FPGA builds above the board crystal frequency.
+  val useHostPll = !target.isAsic && pllInClkFreq.exists(_ != clkFreq)
+  val hostPll = if (useHostPll) {
+    val pll = new GowinHostPll(inHz = pllInClkFreq.get, outHz = clkFreq, device = pllDevice)
+    pll.io.clkin := ClockDomain.current.readClockWire
+    pll
+  } else null
+  val socClock = if (useHostPll) hostPll.io.clkout else clockDomain.clock
+
   // Power-On Reset: on FPGA, bitstream boot initialization without creating any external reset port.
   // On ASIC, resetKind = BOOT does not exist; external active-low reset directly drives the chip.
-  val reset = if (!target.isAsic) {
+  val rawReset = if (!target.isAsic) {
     val bootClockDomain = ClockDomain(
       clock = clockDomain.clock,
       config = ClockDomainConfig(resetKind = BOOT)
@@ -60,13 +72,20 @@ class UartSoC[T <: Data](
         counter := counter + 1
       }
     }.active
-    porActive || !io.resetN
+    val pllUnlock = if (useHostPll) !hostPll.io.lock else False
+    porActive || !io.resetN || pllUnlock
   } else {
     !io.resetN
   }
 
+  val reset = if (useHostPll) {
+    PllResetSync(socClock = socClock, rawReset = rawReset).syncReset
+  } else {
+    rawReset
+  }
+
   val cd = ClockDomain(
-    clock = clockDomain.clock,
+    clock = socClock,
     reset = reset,
     config = ClockDomainConfig(resetKind = SYNC, resetActiveLevel = HIGH)
   )
@@ -96,7 +115,7 @@ class UartSoC[T <: Data](
     if (externalDram) {
       mem match {
         case d: spinalML.memory.DdrAdapter =>
-          io.ddrMaster <> d.extIo.ddrMaster
+          UartSoC.quiesceAxiMasterWhenReset(d.extIo.ddrMaster, io.ddrMaster, reset)
         case _ =>
           throw new IllegalArgumentException(
             "UartSoC(externalDram = true) requires memoryAdapterFactory to return a DdrAdapter"
@@ -113,83 +132,86 @@ class UartSoC[T <: Data](
     // Control bus: bridge (master) <-> accelerator AXI-lite slave
     bridge.io.csr <> acc.io.ctrlBus
 
-    // Temporary diagnostic probes (read via 'D' at 0xF000_0000..0xF000_0020)
-    val probeStartPulse = bridge.io.csr.aw.fire && (bridge.io.csr.aw.payload.addr === 0)
-    val pArFireCnt      = Reg(UInt(16 bits)) init 0
-    val pRFireCnt       = Reg(UInt(16 bits)) init 0
-    val pRLastCnt       = Reg(UInt(16 bits)) init 0
-    val pExpBeats       = Reg(UInt(16 bits)) init 0
-    val pAccOutCnt      = Reg(UInt(8 bits))  init 0
-    val pBridgeOutCnt   = Reg(UInt(8 bits))  init 0
-    val pBusyCycles     = Reg(UInt(16 bits)) init 0
-    val pRDataHash      = Reg(Bits(64 bits)) init 0
-    val pLastRData      = Reg(Bits(64 bits)) init 0
-    val pAccOutByte0    = Reg(Bits(8 bits))  init 0
-    val pAccOutByte1    = Reg(Bits(8 bits))  init 0
-    val pBridgeByte0    = Reg(Bits(8 bits))  init 0
-    val pBridgeByte1    = Reg(Bits(8 bits))  init 0
-    val pFirstAr        = Reg(Bits(32 bits)) init 0
-    val pLastAr         = Reg(Bits(32 bits)) init 0
-    val pFirstArSeen    = RegInit(False)
+    // Temporary diagnostic probes (read via 'D' at 0xF000_0000..0xF000_0020).
+    // Disabled by default: tapping acc.io.axiMaster.ar adds carry + routing onto io_pclk.
+    val diagProbes = enableDiagProbes generate new Area {
+      val probeStartPulse = bridge.io.csr.aw.fire && (bridge.io.csr.aw.payload.addr === 0)
+      val pArFireCnt      = Reg(UInt(16 bits)) init 0
+      val pRFireCnt       = Reg(UInt(16 bits)) init 0
+      val pRLastCnt       = Reg(UInt(16 bits)) init 0
+      val pExpBeats       = Reg(UInt(16 bits)) init 0
+      val pAccOutCnt      = Reg(UInt(8 bits))  init 0
+      val pBridgeOutCnt   = Reg(UInt(8 bits))  init 0
+      val pBusyCycles     = Reg(UInt(16 bits)) init 0
+      val pRDataHash      = Reg(Bits(64 bits)) init 0
+      val pLastRData      = Reg(Bits(64 bits)) init 0
+      val pAccOutByte0    = Reg(Bits(8 bits))  init 0
+      val pAccOutByte1    = Reg(Bits(8 bits))  init 0
+      val pBridgeByte0    = Reg(Bits(8 bits))  init 0
+      val pBridgeByte1    = Reg(Bits(8 bits))  init 0
+      val pFirstAr        = Reg(Bits(32 bits)) init 0
+      val pLastAr         = Reg(Bits(32 bits)) init 0
+      val pFirstArSeen    = RegInit(False)
 
-    when(probeStartPulse) {
-      pArFireCnt    := 0
-      pRFireCnt     := 0
-      pRLastCnt     := 0
-      pExpBeats     := 0
-      pAccOutCnt    := 0
-      pBridgeOutCnt := 0
-      pBusyCycles   := 0
-      pRDataHash    := 0
-      pLastRData    := 0
-      pAccOutByte0  := 0
-      pAccOutByte1  := 0
-      pBridgeByte0  := 0
-      pBridgeByte1  := 0
-      pFirstAr      := 0
-      pLastAr       := 0
-      pFirstArSeen  := False
-    } otherwise {
-      when(acc.io.busy && pBusyCycles =/= 0xFFFF) {
-        pBusyCycles := pBusyCycles + 1
-      }
-      when(acc.io.axiMaster.ar.fire) {
-        pArFireCnt := pArFireCnt + 1
-        pExpBeats  := pExpBeats + (acc.io.axiMaster.ar.payload.len.resize(16) + 1)
-        val packedAr = acc.io.axiMaster.ar.payload.addr(23 downto 0).asBits ## acc.io.axiMaster.ar.payload.len.asBits
-        when(!pFirstArSeen) {
-          pFirstAr     := packedAr
-          pFirstArSeen := True
+      when(probeStartPulse) {
+        pArFireCnt    := 0
+        pRFireCnt     := 0
+        pRLastCnt     := 0
+        pExpBeats     := 0
+        pAccOutCnt    := 0
+        pBridgeOutCnt := 0
+        pBusyCycles   := 0
+        pRDataHash    := 0
+        pLastRData    := 0
+        pAccOutByte0  := 0
+        pAccOutByte1  := 0
+        pBridgeByte0  := 0
+        pBridgeByte1  := 0
+        pFirstAr      := 0
+        pLastAr       := 0
+        pFirstArSeen  := False
+      } otherwise {
+        when(acc.io.busy && pBusyCycles =/= 0xFFFF) {
+          pBusyCycles := pBusyCycles + 1
         }
-        pLastAr := packedAr
-      }
-      when(acc.io.axiMaster.r.fire) {
-        pRFireCnt := pRFireCnt + 1
-        when(acc.io.axiMaster.r.payload.last) {
-          pRLastCnt := pRLastCnt + 1
+        when(acc.io.axiMaster.ar.fire) {
+          pArFireCnt := pArFireCnt + 1
+          pExpBeats  := pExpBeats + (acc.io.axiMaster.ar.payload.len.resize(16) + 1)
+          val packedAr = acc.io.axiMaster.ar.payload.addr(23 downto 0).asBits ## acc.io.axiMaster.ar.payload.len.asBits
+          when(!pFirstArSeen) {
+            pFirstAr     := packedAr
+            pFirstArSeen := True
+          }
+          pLastAr := packedAr
         }
-        val rData64 = acc.io.axiMaster.r.payload.data.resize(64)
-        pRDataHash := pRDataHash.rotateLeft(1) ^ rData64
-        pLastRData := rData64
+        when(acc.io.axiMaster.r.fire) {
+          pRFireCnt := pRFireCnt + 1
+          when(acc.io.axiMaster.r.payload.last) {
+            pRLastCnt := pRLastCnt + 1
+          }
+          val rData64 = acc.io.axiMaster.r.payload.data.resize(64)
+          pRDataHash := pRDataHash.rotateLeft(1) ^ rData64
+          pLastRData := rData64
+        }
+        when(acc.io.outStream.stream.fire) {
+          pAccOutCnt := pAccOutCnt + 1
+          val b0 = acc.io.outStream.stream.payload(0).asBits.resize(8)
+          when(pAccOutCnt === 0) { pAccOutByte0 := b0 }
+          when(pAccOutCnt === 1) { pAccOutByte1 := b0 }
+        }
+        when(bridge.io.outStream.fire) {
+          pBridgeOutCnt := pBridgeOutCnt + 1
+          when(pBridgeOutCnt === 0) { pBridgeByte0 := bridge.io.outStream.payload }
+          when(pBridgeOutCnt === 1) { pBridgeByte1 := bridge.io.outStream.payload }
+        }
       }
-      when(acc.io.outStream.stream.fire) {
-        pAccOutCnt := pAccOutCnt + 1
-        val b0 = acc.io.outStream.stream.payload(0).asBits.resize(8)
-        when(pAccOutCnt === 0) { pAccOutByte0 := b0 }
-        when(pAccOutCnt === 1) { pAccOutByte1 := b0 }
-      }
-      when(bridge.io.outStream.fire) {
-        pBridgeOutCnt := pBridgeOutCnt + 1
-        when(pBridgeOutCnt === 0) { pBridgeByte0 := bridge.io.outStream.payload }
-        when(pBridgeOutCnt === 1) { pBridgeByte1 := bridge.io.outStream.payload }
-      }
+
+      val probeWord0 = pBridgeOutCnt.asBits ## pAccOutCnt.asBits ## pRLastCnt.asBits ## pRFireCnt.asBits ## pArFireCnt.asBits
+      val probeWord1 = pRDataHash
+      val probeWord2 = pBusyCycles.asBits ## pExpBeats.asBits ## pBridgeByte1 ## pBridgeByte0 ## pAccOutByte1 ## pAccOutByte0
+      val probeWord3 = pLastRData
+      val probeWord4 = pLastAr ## pFirstAr
     }
-
-    val probeWord0 = pBridgeOutCnt.asBits ## pAccOutCnt.asBits ## pRLastCnt.asBits ## pRFireCnt.asBits ## pArFireCnt.asBits
-    val probeWord1 = pRDataHash
-    val probeWord2 = pBusyCycles.asBits ## pExpBeats.asBits ## pBridgeByte1 ## pBridgeByte0 ## pAccOutByte1 ## pAccOutByte0
-    val probeWord3 = pLastRData
-    val probeWord4 = pLastAr ## pFirstAr
 
     // AXI master: accelerator <-> internal memory (read path + write-back)
     if (externalDram) {
@@ -208,13 +230,17 @@ class UartSoC[T <: Data](
       when(bridge.io.dbgMemReq.fire) {
         when(isProbeAddr) {
           probeRspValid := True
-          switch(bridge.io.dbgMemReq.payload(7 downto 3)) {
-            is(0) { probeRspData := probeWord0 }
-            is(1) { probeRspData := probeWord1 }
-            is(2) { probeRspData := probeWord2 }
-            is(3) { probeRspData := probeWord3 }
-            is(4) { probeRspData := probeWord4 }
-            default { probeRspData := B"64'hDEAD_BEEF_CAFE_BABE" }
+          if (enableDiagProbes) {
+            switch(bridge.io.dbgMemReq.payload(7 downto 3)) {
+              is(0) { probeRspData := diagProbes.probeWord0 }
+              is(1) { probeRspData := diagProbes.probeWord1 }
+              is(2) { probeRspData := diagProbes.probeWord2 }
+              is(3) { probeRspData := diagProbes.probeWord3 }
+              is(4) { probeRspData := diagProbes.probeWord4 }
+              default { probeRspData := B"64'hDEAD_BEEF_CAFE_BABE" }
+            }
+          } else {
+            probeRspData := B"64'hDEAD_BEEF_CAFE_BABE"
           }
         } otherwise {
           dbgReadActive := True
@@ -304,5 +330,27 @@ class UartSoC[T <: Data](
     bridge.io.statusRValid  := acc.io.axiMaster.r.valid
     bridge.io.accBusy := acc.io.busy
     bridge.io.accDone := acc.io.done
+  }
+}
+
+object UartSoC {
+  /**
+   * Connects an internal `Axi4` master in a synchronous-reset domain to an external
+   * `Axi4` port and quiesces every valid/ready handshake while `reset` is asserted.
+   */
+  def quiesceAxiMasterWhenReset(inner: Axi4, outer: Axi4, reset: Bool): Unit = {
+    outer <> inner
+    when(reset) {
+      outer.aw.valid := False
+      outer.w.valid  := False
+      outer.ar.valid := False
+      outer.b.ready  := False
+      outer.r.ready  := False
+      inner.aw.ready := False
+      inner.w.ready  := False
+      inner.ar.ready := False
+      inner.b.valid  := False
+      inner.r.valid  := False
+    }
   }
 }

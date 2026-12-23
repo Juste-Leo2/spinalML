@@ -18,7 +18,7 @@
   },
   "uart": {
     "protocol_version": 1,
-    "baudrate": 115200
+    "baudrate": 1500000
   },
   "io": {
     "input": {
