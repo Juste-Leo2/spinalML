@@ -28,7 +28,8 @@
     "pnr_tool": "nextpnr-himbaechel",
     "pnr_args": [
       "--device", "GW2A-LV18PG256C8/I7",
-      "--vopt", "family=GW2A-18C"
+      "--vopt", "family=GW2A-18C",
+      "--router", "router2"
     ],
     "default_cst": "boards/constraints/tang-primer-20k.cst",
     "pack_tool": "gowin_pack",
