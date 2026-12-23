@@ -96,7 +96,23 @@ class UartSoC[T <: Data](
     if (externalDram) {
       mem match {
         case d: spinalML.memory.DdrAdapter =>
+          // UartSoC runs on a synchronous reset domain (porActive || !io.resetN);
+          // quiesce the external AXI master while reset is asserted so downstream
+          // async-reset DDR bridges never sample pre-reset flop states before
+          // the first synchronous clock edge (or while UartSoC waits for init_done).
           io.ddrMaster <> d.extIo.ddrMaster
+          when(reset) {
+            io.ddrMaster.aw.valid       := False
+            io.ddrMaster.w.valid        := False
+            io.ddrMaster.ar.valid       := False
+            io.ddrMaster.b.ready        := False
+            io.ddrMaster.r.ready        := False
+            d.extIo.ddrMaster.aw.ready  := False
+            d.extIo.ddrMaster.w.ready   := False
+            d.extIo.ddrMaster.ar.ready  := False
+            d.extIo.ddrMaster.b.valid   := False
+            d.extIo.ddrMaster.r.valid   := False
+          }
         case _ =>
           throw new IllegalArgumentException(
             "UartSoC(externalDram = true) requires memoryAdapterFactory to return a DdrAdapter"
