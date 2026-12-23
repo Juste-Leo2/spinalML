@@ -216,8 +216,11 @@ def extract_pnr_resources(pnr_report_path: Path) -> Tuple[Dict[str, int], Option
             fmax_dict = rep_data.get("fmax", {})
             for clk_name, clk_data in fmax_dict.items():
                 if isinstance(clk_data, dict) and "achieved" in clk_data:
-                    fmax = float(clk_data["achieved"])
-                    break
+                    is_host_out = ("hostPll.io_clkout" in clk_name) or (clk_name == "host_clk")
+                    if fmax is None or is_host_out:
+                        fmax = float(clk_data["achieved"])
+                        if is_host_out:
+                            break
     except Exception:
         pass
 
@@ -517,14 +520,19 @@ def _prepare_sources_and_constraints(
 
     actual_top, ports = detect_top_module(v_files, top_name or board_cfg.get("build", {}).get("top_module"))
 
-    final_clk_hz = parse_frequency(clk_override) if clk_override else board_cfg["clk_freq"]
+    in_clk_hz = board_cfg["clk_freq"]
+    final_clk_hz = parse_frequency(clk_override) if clk_override else board_cfg.get("soc_clk_freq", in_clk_hz)
     final_clk_mhz = final_clk_hz / 1_000_000.0
+    clk_label = (
+        f"{final_clk_mhz:.2f} MHz (from {in_clk_hz / 1_000_000.0:.2f} MHz via PLL)"
+        if final_clk_hz != in_clk_hz else f"{final_clk_mhz:.2f} MHz"
+    )
 
     console.print(Panel(
         f"[bold]Target Board :[/bold] {board_cfg['name']} ({board_cfg['fpga']})\n"
         f"[bold]Source RTL   :[/bold] {src_p.relative_to(project_root) if src_p.is_relative_to(project_root) else src_p} ({len(v_files)} Verilog file(s), top: [cyan]{actual_top}[/cyan])\n"
         f"[bold]Output Dir   :[/bold] {hw_build_dir.relative_to(project_root) if hw_build_dir.is_relative_to(project_root) else hw_build_dir}\n"
-        f"[bold]Clock Target :[/bold] {final_clk_mhz:.2f} MHz",
+        f"[bold]Clock Target :[/bold] {clk_label}",
         title="[bold cyan]spinalML Hardware Builder[/bold cyan]",
         border_style="cyan"
     ))
@@ -633,6 +641,31 @@ def _execute_yosys_synthesis(
     return 0, resources, duration_synth
 
 
+def _prepare_sdc_constraints(default_sdc: Path, hw_build_dir: Path, in_clk_hz: int, soc_clk_hz: int) -> Path:
+    """Renders an out-dir .sdc matching the active host PLL target frequency (or omits host_clk when bypassed)."""
+    lines = default_sdc.read_text(encoding="utf-8").splitlines()
+    out_lines: List[str] = []
+    need_host_clk = soc_clk_hz != in_clk_hz
+    soc_period_ns = 1000.0 / (soc_clk_hz / 1_000_000.0)
+    host_clk_line = f"create_clock -name host_clk -period {soc_period_ns:.3f} [get_nets hostPll.io_clkout]"
+    replaced = False
+
+    for line in lines:
+        if "host_clk" in line:
+            if need_host_clk and not replaced:
+                out_lines.append(host_clk_line)
+                replaced = True
+            continue
+        out_lines.append(line)
+
+    if need_host_clk and not replaced:
+        out_lines.append(host_clk_line)
+
+    target_sdc = hw_build_dir / "constraints.sdc"
+    target_sdc.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+    return target_sdc
+
+
 def _execute_nextpnr(
     board_cfg: Dict[str, Any],
     synth_json: Path,
@@ -658,7 +691,13 @@ def _execute_nextpnr(
         "--report", str(pnr_report_path),
     ]
     if default_sdc and Path(default_sdc).exists() and "--sdc" not in extra_pnr_args:
-        pnr_args.extend(["--sdc", str(default_sdc)])
+        prepared_sdc = _prepare_sdc_constraints(
+            Path(default_sdc),
+            hw_build_dir,
+            int(board_cfg["clk_freq"]),
+            int(round(final_clk_mhz * 1_000_000.0)),
+        )
+        pnr_args.extend(["--sdc", str(prepared_sdc)])
     else:
         pnr_args.extend(["--freq", str(final_clk_mhz)])
     pnr_args.extend(extra_pnr_args)
@@ -822,7 +861,7 @@ def run_build(
         return 1
 
     # 2. Resolve clock frequency & output directories
-    final_clk_hz = parse_frequency(clk_override) if clk_override else board_cfg["clk_freq"]
+    final_clk_hz = parse_frequency(clk_override) if clk_override else board_cfg.get("soc_clk_freq", board_cfg["clk_freq"])
     final_clk_mhz = final_clk_hz / 1_000_000.0
 
     board_slug = board_cfg["file_path"].stem

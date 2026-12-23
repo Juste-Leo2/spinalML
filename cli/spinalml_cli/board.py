@@ -121,6 +121,7 @@ def load_board_config(board_name_or_path: str) -> Dict[str, Any]:
         "family": data.get("family", ""),
         "fpga": data.get("fpga", ""),
         "clk_freq": parse_frequency(data.get("clk_freq", 27000000)),
+        "soc_clk_freq": parse_frequency(data.get("soc_clk_freq", data.get("clk_freq", 27000000))),
         "baud_rate": int(data.get("baud_rate", 115200)),
         "bram_words": int(data.get("bram_words", 4096)),
         "description": data.get("description", ""),

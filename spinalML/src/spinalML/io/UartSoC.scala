@@ -38,7 +38,9 @@ class UartSoC[T <: Data](
   val version: Int    = 0x01,
   val target: Target  = Target.FPGA(),
   val externalDram: Boolean = false,
-  val enableDiagProbes: Boolean = false
+  val enableDiagProbes: Boolean = false,
+  val pllInClkFreq: Option[BigInt] = None,
+  val pllDevice: String = "GW2A-18C"
 ) extends Component {
   val io = new Bundle {
     val resetN = in(Bool())
@@ -47,9 +49,18 @@ class UartSoC[T <: Data](
     val ddrMaster = externalDram generate master(Axi4(axiConfig))
   }
 
+  // Optional host PLL when running standalone FPGA builds above the board crystal frequency.
+  val useHostPll = !target.isAsic && pllInClkFreq.exists(_ != clkFreq)
+  val hostPll = if (useHostPll) {
+    val pll = new GowinHostPll(inHz = pllInClkFreq.get, outHz = clkFreq, device = pllDevice)
+    pll.io.clkin := ClockDomain.current.readClockWire
+    pll
+  } else null
+  val socClock = if (useHostPll) hostPll.io.clkout else clockDomain.clock
+
   // Power-On Reset: on FPGA, bitstream boot initialization without creating any external reset port.
   // On ASIC, resetKind = BOOT does not exist; external active-low reset directly drives the chip.
-  val reset = if (!target.isAsic) {
+  val rawReset = if (!target.isAsic) {
     val bootClockDomain = ClockDomain(
       clock = clockDomain.clock,
       config = ClockDomainConfig(resetKind = BOOT)
@@ -61,13 +72,20 @@ class UartSoC[T <: Data](
         counter := counter + 1
       }
     }.active
-    porActive || !io.resetN
+    val pllUnlock = if (useHostPll) !hostPll.io.lock else False
+    porActive || !io.resetN || pllUnlock
   } else {
     !io.resetN
   }
 
+  val reset = if (useHostPll) {
+    PllResetSync(socClock = socClock, rawReset = rawReset).syncReset
+  } else {
+    rawReset
+  }
+
   val cd = ClockDomain(
-    clock = clockDomain.clock,
+    clock = socClock,
     reset = reset,
     config = ClockDomainConfig(resetKind = SYNC, resetActiveLevel = HIGH)
   )
@@ -97,23 +115,7 @@ class UartSoC[T <: Data](
     if (externalDram) {
       mem match {
         case d: spinalML.memory.DdrAdapter =>
-          // UartSoC runs on a synchronous reset domain (porActive || !io.resetN);
-          // quiesce the external AXI master while reset is asserted so downstream
-          // async-reset DDR bridges never sample pre-reset flop states before
-          // the first synchronous clock edge (or while UartSoC waits for init_done).
-          io.ddrMaster <> d.extIo.ddrMaster
-          when(reset) {
-            io.ddrMaster.aw.valid       := False
-            io.ddrMaster.w.valid        := False
-            io.ddrMaster.ar.valid       := False
-            io.ddrMaster.b.ready        := False
-            io.ddrMaster.r.ready        := False
-            d.extIo.ddrMaster.aw.ready  := False
-            d.extIo.ddrMaster.w.ready   := False
-            d.extIo.ddrMaster.ar.ready  := False
-            d.extIo.ddrMaster.b.valid   := False
-            d.extIo.ddrMaster.r.valid   := False
-          }
+          UartSoC.quiesceAxiMasterWhenReset(d.extIo.ddrMaster, io.ddrMaster, reset)
         case _ =>
           throw new IllegalArgumentException(
             "UartSoC(externalDram = true) requires memoryAdapterFactory to return a DdrAdapter"
@@ -328,5 +330,27 @@ class UartSoC[T <: Data](
     bridge.io.statusRValid  := acc.io.axiMaster.r.valid
     bridge.io.accBusy := acc.io.busy
     bridge.io.accDone := acc.io.done
+  }
+}
+
+object UartSoC {
+  /**
+   * Connects an internal `Axi4` master in a synchronous-reset domain to an external
+   * `Axi4` port and quiesces every valid/ready handshake while `reset` is asserted.
+   */
+  def quiesceAxiMasterWhenReset(inner: Axi4, outer: Axi4, reset: Bool): Unit = {
+    outer <> inner
+    when(reset) {
+      outer.aw.valid := False
+      outer.w.valid  := False
+      outer.ar.valid := False
+      outer.b.ready  := False
+      outer.r.ready  := False
+      inner.aw.ready := False
+      inner.w.ready  := False
+      inner.ar.ready := False
+      inner.b.valid  := False
+      inner.r.valid  := False
+    }
   }
 }
