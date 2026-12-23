@@ -3,7 +3,7 @@
 This example demonstrates a complete, end-to-end Machine Learning accelerator for handwritten digit recognition (**MNIST**) synthesized and deployed on the **Sipeed Tang Primer 20K** FPGA (Gowin GW2A-18C) without external DDR3.
 
 It features:
-1. A **hardware neural network accelerator in Scala** ([`Model.scala`](Model.scala)) using the bounded-area `GemmFolded` engine (`EngineConfig.tang20kCompact`).
+1. A **hardware neural network accelerator in Scala** ([`Model.scala`](Model.scala)) using the bounded-area `GemmFolded` engine (`EngineConfig.GemmFolded.tang20kCompact`).
 2. A **pre-compiled no-DDR bitstream** ([`top.fs`](top.fs)) and runtime bundle ([`config.json`](config.json) + [`weights.bin`](weights.bin), 6,304 bytes) ready to flash directly to your Tang Primer 20K board.
 3. A **Gradio web interface with Canvas** ([`inference.py`](inference.py)) to draw digits with a mouse or stylus in real time (plus a deterministic `--selftest-only` CLI check).
 4. A **real-time UART host client** streaming drawings to on-chip FPGA BRAM and running a bit-exact side-by-side comparison against a local NumPy W4A8 RNE replica.

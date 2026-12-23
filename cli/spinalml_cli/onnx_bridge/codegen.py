@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .ir import SpinalIrGraph, SpinalIrNode
 
@@ -34,6 +34,57 @@ class CodegenResult:
     warnings: List[str] = field(default_factory=list)
 
 
+@dataclass
+class _CodegenState:
+    ir: SpinalIrGraph
+    weights: Optional[Dict[str, Any]]
+    np_mod: Any
+    dtype: str
+    is_ncl_model: bool
+    init_names: set
+    env_var: Dict[str, str]
+    env_shape: Dict[str, List[int]]
+    pending_flat_chw: Dict[str, Tuple[int, ...]] = field(default_factory=dict)
+    lines: List[str] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)
+    layer_weights: Dict[int, Dict[str, Any]] = field(default_factory=dict)
+    layer_output_tensors: Dict[int, str] = field(default_factory=dict)
+    layer_idx: int = 0
+    last_var: str = "x"
+
+    def emit(self, var_name: str, expr: str) -> None:
+        self.lines.append(f"    val {var_name} = {expr}")
+        self.last_var = var_name
+
+
+_DTYPE_CTORS = {
+    "I8": "I8()",
+    "INT8": "I8()",
+    "I16": "I16()",
+    "INT16": "I16()",
+    "BF16": "BF16()",
+    "BFLOAT16": "BF16()",
+    "I4": "I4()",
+    "INT4": "I4()",
+}
+
+_ENGINE_CTORS = {
+    "folded-fast": "EngineConfig.GemmFolded.tang20kFast",
+    "fast": "EngineConfig.GemmFolded.tang20kFast",
+    "dataflow": "EngineConfig.dataflow",
+}
+
+_UNARY_METHODS = {
+    "Relu": "relu",
+    "LeakyRelu": "leakyReLU",
+    "Sigmoid": "sigmoid",
+    "Tanh": "tanh",
+    "Softmax": "softmax",
+    "BatchNormalization": "batchNorm1d",
+    "LayerNormalization": "layerNorm1d",
+}
+
+
 def _sanitize_ident(raw: str, fallback: str) -> str:
     s = re.sub(r"[^A-Za-z0-9_]+", "_", raw).strip("_")
     if not s or s[0].isdigit():
@@ -49,35 +100,262 @@ def _onnx_to_spinal_shape(shape: List[int]) -> List[int]:
     if len(dims) >= 2 and dims[0] == 1:
         dims = dims[1:]
     if len(dims) == 3:
-        # [C, H, W] -> [H, W, C]
         return [dims[1], dims[2], dims[0]]
-    if len(dims) == 2:
-        # Ambiguous between [C, L] (1D conv) and [M, K] (2D linear): keep as-is;
-        # callers inspecting Conv1D handle [C, L] -> [L, C].
-        return dims
     return dims
 
 
 def _dtype_ctor(dtype: str) -> str:
-    d = dtype.strip().upper()
-    if d in ("I8", "INT8"):
-        return "I8()"
-    if d in ("I16", "INT16"):
-        return "I16()"
-    if d in ("BF16", "BFLOAT16"):
-        return "BF16()"
-    if d in ("I4", "INT4"):
-        return "I4()"
-    return "I8()"
+    return _DTYPE_CTORS.get(dtype.strip().upper(), "I8()")
 
 
 def _engine_ctor(engine: str) -> str:
-    e = engine.strip().lower()
-    if e in ("folded-fast", "fast"):
-        return "EngineConfig.tang20kFast"
-    if e in ("dataflow",):
-        return "EngineConfig.dataflow"
-    return "EngineConfig.tang20kCompact"
+    return _ENGINE_CTORS.get(engine.strip().lower(), "EngineConfig.GemmFolded.tang20kCompact")
+
+
+def _record_weight_entry(
+    state: _CodegenState,
+    w_name: str,
+    b_name: str,
+    has_bias: bool,
+    layout: str,
+    transform: Callable[[Any], Any],
+) -> None:
+    if state.weights is None or state.np_mod is None or w_name not in state.weights:
+        return
+    entry: Dict[str, Any] = {"w": transform(state.weights[w_name]).copy(), "layout": layout}
+    if has_bias and b_name in state.weights:
+        entry["b"] = state.weights[b_name].copy()
+    state.layer_weights[state.layer_idx] = entry
+
+
+def _conv2d_pad_args(node: SpinalIrNode) -> Tuple[int, int, int, int, str]:
+    pads = node.attrs.get("pads", [0, 0, 0, 0])
+    if len(pads) == 4:
+        p_top, p_left, p_bot, p_right = [int(p) for p in pads]
+    else:
+        p_top = p_left = p_bot = p_right = 0
+    if p_top == p_left == p_bot == p_right:
+        pad_arg = f", padding = {p_top}" if p_top != 0 else ""
+    else:
+        pad_arg = f", pads = Some(({p_top}, {p_left}, {p_bot}, {p_right}))"
+    return p_top, p_left, p_bot, p_right, pad_arg
+
+
+def _lower_conv(state: _CodegenState, node: SpinalIrNode, in0: str, in_var: str, in_sh: List[int], v: str) -> List[int]:
+    w_name = node.inputs[1]
+    has_bias = len(node.inputs) >= 3 and bool(node.inputs[2])
+    b_name = node.inputs[2] if has_bias else ""
+    bias_arg = "" if has_bias else ", hasBias = false"
+    w_shape = state.ir.value_shapes.get(w_name, [])
+
+    if len(w_shape) == 4:
+        out_c, _, kh, kw = w_shape
+        if kh != kw:
+            raise ValueError(f"Conv2D ({node.name}) requires square kernel, got ({kh}, {kw})")
+        p_top, p_left, p_bot, p_right, pad_arg = _conv2d_pad_args(node)
+        strides = node.attrs.get("strides", [1, 1])
+        if any(s != 1 for s in strides):
+            state.warnings.append(f"Conv2D ({node.name}) strides={strides} ignored (LayerSpec Conv2D uses stride=1)")
+        state.emit(v, f"{in_var}.conv2d(outChannels = {out_c}, kernelSize = {kh}{bias_arg}{pad_arg})")
+        out_sh = [in_sh[0] + p_top + p_bot - kh + 1, in_sh[1] + p_left + p_right - kw + 1, out_c]
+        _record_weight_entry(
+            state, w_name, b_name, has_bias, "O_kH_kW_I",
+            lambda w: state.np_mod.transpose(w, (0, 2, 3, 1)),
+        )
+    elif len(w_shape) == 3:
+        out_c, _, kl = w_shape
+        state.emit(v, f"{in_var}.conv1d(outChannels = {out_c}, kernelSize = {kl}{bias_arg})")
+        out_sh = [in_sh[0] - kl + 1, out_c]
+        _record_weight_entry(
+            state, w_name, b_name, has_bias, "O_kL_I",
+            lambda w: state.np_mod.transpose(w, (0, 2, 1)),
+        )
+    else:
+        raise ValueError(f"Conv ({node.name}) expects 3D or 4D weights, got {w_shape}")
+
+    state.layer_output_tensors[state.layer_idx] = node.outputs[0]
+    state.layer_idx += 1
+    return out_sh
+
+
+def _permute_flat_weights(w_mat: Any, out_n: int, chw: Tuple[int, ...]) -> Any:
+    if len(chw) == 3:
+        c, h, w = chw
+        return w_mat.reshape(out_n, c, h, w).transpose(0, 2, 3, 1).reshape(out_n, c * h * w)
+    if len(chw) == 2:
+        c, length = chw
+        return w_mat.reshape(out_n, c, length).transpose(0, 2, 1).reshape(out_n, c * length)
+    return w_mat
+
+
+def _lower_linear(state: _CodegenState, node: SpinalIrNode, in0: str, in_var: str, in_sh: List[int], v: str) -> List[int]:
+    op = node.op
+    w_name = node.inputs[1]
+    if w_name not in state.init_names:
+        raise ValueError(f"{op} ({node.name or node.id}) RHS '{w_name}' is not an initializer (activation MatMul unsupported)")
+    has_bias = op == "Gemm" and len(node.inputs) >= 3 and bool(node.inputs[2])
+    b_name = node.inputs[2] if has_bias else ""
+    trans_b = int(node.attrs.get("transB", 0)) if op == "Gemm" else 0
+    w_shape = state.ir.value_shapes.get(w_name, [])
+    if len(w_shape) != 2:
+        raise ValueError(f"{op} ({node.name}) expects 2D weight matrix, got {w_shape}")
+
+    out_n = w_shape[0] if trans_b else w_shape[1]
+    bias_arg = "" if has_bias else ", hasBias = false"
+    state.emit(v, f"{in_var}.linear(outFeatures = {out_n}{bias_arg})")
+    out_sh = in_sh[:-1] + [out_n] if len(in_sh) > 1 else [out_n]
+
+    def _xform(w: Any) -> Any:
+        w_mat = w if trans_b else state.np_mod.transpose(w, (1, 0))
+        if in0 in state.pending_flat_chw:
+            w_mat = _permute_flat_weights(w_mat, out_n, state.pending_flat_chw[in0])
+        return w_mat
+
+    _record_weight_entry(state, w_name, b_name, has_bias, "O_I", _xform)
+    state.layer_output_tensors[state.layer_idx] = node.outputs[0]
+    state.layer_idx += 1
+    return out_sh
+
+
+def _lower_pool(state: _CodegenState, node: SpinalIrNode, in0: str, in_var: str, in_sh: List[int], v: str) -> List[int]:
+    ks = node.attrs.get("kernel_shape", [2, 2])
+    st = node.attrs.get("strides", ks)
+    is_max = node.op == "MaxPool"
+    if len(ks) == 2:
+        fn = "maxPool2d" if is_max else "avgPool2d"
+        state.emit(v, f"{in_var}.{fn}(poolSize = {ks[0]}, stride = {st[0]})")
+        out_sh = [(in_sh[0] - ks[0]) // st[0] + 1, (in_sh[1] - ks[1]) // st[1] + 1, in_sh[2]]
+    elif len(ks) == 1:
+        fn = "maxPool1d" if is_max else "avgPool1d"
+        state.emit(v, f"{in_var}.{fn}(poolSize = {ks[0]}, stride = {st[0]})")
+        out_sh = [(in_sh[0] - ks[0]) // st[0] + 1, in_sh[1]]
+    else:
+        raise ValueError(f"{node.op} ({node.name}) supports 1D/2D only, got kernel_shape={ks}")
+    state.layer_idx += 1
+    return out_sh
+
+
+def _lower_global_pool(state: _CodegenState, node: SpinalIrNode, in0: str, in_var: str, in_sh: List[int], v: str) -> List[int]:
+    is_avg = node.op == "GlobalAveragePool"
+    if len(in_sh) == 3:
+        fn = "avgPool2d" if is_avg else "maxPool2d"
+        state.emit(v, f"{in_var}.{fn}(poolSize = {in_sh[0]}, stride = {in_sh[0]})")
+        out_sh = [1, 1, in_sh[2]]
+    elif len(in_sh) == 2:
+        fn = "avgPool1d" if is_avg else "maxPool1d"
+        state.emit(v, f"{in_var}.{fn}(poolSize = {in_sh[0]}, stride = {in_sh[0]})")
+        out_sh = [1, in_sh[1]]
+    else:
+        raise ValueError(f"{node.op} ({node.name}) unsupported input shape {in_sh}")
+    state.layer_idx += 1
+    return out_sh
+
+
+def _lower_flatten(state: _CodegenState, node: SpinalIrNode, in0: str, in_var: str, in_sh: List[int], v: str) -> List[int]:
+    state.emit(v, f"{in_var}.flatten()")
+    if len(in_sh) == 3:
+        state.pending_flat_chw[node.outputs[0]] = (in_sh[2], in_sh[0], in_sh[1])
+    elif len(in_sh) == 2 and state.is_ncl_model:
+        state.pending_flat_chw[node.outputs[0]] = (in_sh[1], in_sh[0])
+    prod = 1
+    for d in in_sh:
+        prod *= d
+    state.layer_idx += 1
+    return [prod]
+
+
+def _lower_cast(state: _CodegenState, node: SpinalIrNode, in0: str, in_var: str, in_sh: List[int], v: str) -> List[int]:
+    state.emit(v, f"{in_var}.cast(targetType = {_dtype_ctor(state.dtype)})")
+    state.layer_idx += 1
+    return list(in_sh)
+
+
+def _lower_add(state: _CodegenState, node: SpinalIrNode, in0: str, in_var: str, in_sh: List[int], v: str) -> List[int]:
+    in1 = node.inputs[1]
+    if in1 not in state.env_var:
+        raise ValueError(f"Add ({node.name or node.id}) references unknown tensor '{in1}'")
+    state.emit(v, f"{in_var} + {state.env_var[in1]}")
+    state.layer_idx += 1
+    return list(in_sh)
+
+
+def _lower_concat(state: _CodegenState, node: SpinalIrNode, in0: str, in_var: str, in_sh: List[int], v: str) -> List[int]:
+    if len(node.inputs) != 2:
+        raise ValueError(f"Concat ({node.name or node.id}) currently expects exactly 2 inputs (got {len(node.inputs)})")
+    in1 = node.inputs[1]
+    if in1 not in state.env_var:
+        raise ValueError(f"Concat ({node.name or node.id}) references unknown tensor '{in1}'")
+    raw_axis = int(node.attrs.get("axis", 0))
+    onnx_in_sh = state.ir.value_shapes.get(in0, [])
+    rank = len(onnx_in_sh)
+    eff_axis = rank + raw_axis if (rank > 0 and raw_axis < 0) else raw_axis
+    if rank in (2, 3, 4) and eff_axis == 1:
+        scala_axis = -1
+        out_sh = list(in_sh[:-1]) + [in_sh[-1] + state.env_shape[in1][-1]]
+    elif eff_axis == 0:
+        scala_axis = 0
+        out_sh = [in_sh[0] + state.env_shape[in1][0]] + list(in_sh[1:])
+    else:
+        raise ValueError(f"Concat ({node.name or node.id}) unsupported axis={raw_axis} for shape {onnx_in_sh}")
+    state.emit(v, f"{in_var}.concat({state.env_var[in1]}, axis = {scala_axis})")
+    state.layer_idx += 1
+    return out_sh
+
+
+_OP_HANDLERS: Dict[str, Callable[..., List[int]]] = {
+    "Conv": _lower_conv,
+    "Gemm": _lower_linear,
+    "MatMul": _lower_linear,
+    "MaxPool": _lower_pool,
+    "AveragePool": _lower_pool,
+    "GlobalAveragePool": _lower_global_pool,
+    "GlobalMaxPool": _lower_global_pool,
+    "Flatten": _lower_flatten,
+    "Cast": _lower_cast,
+    "Add": _lower_add,
+    "Concat": _lower_concat,
+}
+
+
+def _bind_passthrough(state: _CodegenState, node: SpinalIrNode, src_name: str) -> None:
+    out_name = node.outputs[0]
+    state.env_var[out_name] = state.env_var[src_name]
+    state.env_shape[out_name] = list(state.env_shape[src_name])
+    if src_name in state.pending_flat_chw:
+        state.pending_flat_chw[out_name] = state.pending_flat_chw[src_name]
+
+
+def _lower_node(state: _CodegenState, node: SpinalIrNode) -> None:
+    op = node.op
+    if op in ("Identity", "Dropout"):
+        _bind_passthrough(state, node, node.inputs[0])
+        return
+    if op == "Constant":
+        return
+    if op in ("QuantizeLinear", "DequantizeLinear"):
+        state.warnings.append(f"{op} ({node.name or node.id}) treated as pass-through in structural Model.scala")
+        _bind_passthrough(state, node, node.inputs[0])
+        return
+
+    in0 = node.inputs[0]
+    if in0 not in state.env_var:
+        raise ValueError(f"Node {op} ({node.name or node.id}) references unknown tensor '{in0}'")
+    in_var = state.env_var[in0]
+    in_sh = state.env_shape[in0]
+    v = f"n{node.id}_{_sanitize_ident(op.lower(), 'op')}"
+
+    if op in _UNARY_METHODS:
+        state.emit(v, f"{in_var}.{_UNARY_METHODS[op]}()")
+        out_sh = list(in_sh)
+        state.layer_idx += 1
+    elif op in _OP_HANDLERS:
+        out_sh = _OP_HANDLERS[op](state, node, in0, in_var, in_sh, v)
+    else:
+        raise ValueError(f"Codegen does not yet lower ONNX op '{op}' (node '{node.name or node.id}')")
+
+    out_name = node.outputs[0]
+    state.env_var[out_name] = v
+    state.env_shape[out_name] = out_sh
 
 
 def generate_model_scala(
@@ -102,269 +380,31 @@ def generate_model_scala(
     raw_in_shape = ir.inputs[0].shape
     is_ncl_model = len(raw_in_shape) == 3 and any(n.op in ("Conv", "MaxPool", "AveragePool") for n in ir.nodes)
     if is_ncl_model:
-        # [N, C, L] -> [L, C]
         dims = raw_in_shape[1:] if raw_in_shape[0] == 1 else raw_in_shape
         input_shape = [dims[1], dims[0]]
     else:
         input_shape = _onnx_to_spinal_shape(raw_in_shape)
 
-    init_names = {t.name for t in ir.initializers}
-    env_var: Dict[str, str] = {ir.inputs[0].name: "x"}
-    env_shape: Dict[str, List[int]] = {ir.inputs[0].name: list(input_shape)}
-    # Track NCHW/NCL spatial shape for tensors emitted by Flatten so the next Linear/Gemm
-    # permutes its input columns from [C, H, W] (ONNX) to [H, W, C] (SpinalML).
-    pending_flat_chw: Dict[str, Tuple[int, ...]] = {}
-
-    lines: List[str] = []
-    warnings: List[str] = []
-    layer_weights: Dict[int, Dict[str, Any]] = {}
-    layer_output_tensors: Dict[int, str] = {}
-    layer_idx = 0
-    last_var = "x"
-
-    def _new_var(node: SpinalIrNode) -> str:
-        return f"n{node.id}_{_sanitize_ident(node.op.lower(), 'op')}"
-
-    def _bind_passthrough(node: SpinalIrNode, src_name: str) -> None:
-        env_var[node.outputs[0]] = env_var[src_name]
-        env_shape[node.outputs[0]] = list(env_shape[src_name])
-        if src_name in pending_flat_chw:
-            pending_flat_chw[node.outputs[0]] = pending_flat_chw[src_name]
-
-    def _emit_line(var_name: str, expr: str) -> None:
-        nonlocal last_var
-        lines.append(f"    val {var_name} = {expr}")
-        last_var = var_name
-
+    state = _CodegenState(
+        ir=ir,
+        weights=weights,
+        np_mod=np_mod,
+        dtype=dtype,
+        is_ncl_model=is_ncl_model,
+        init_names={t.name for t in ir.initializers},
+        env_var={ir.inputs[0].name: "x"},
+        env_shape={ir.inputs[0].name: list(input_shape)},
+    )
     for node in ir.nodes:
-        op = node.op
-        if op in ("Identity", "Dropout"):
-            _bind_passthrough(node, node.inputs[0])
-            continue
-        if op == "Constant":
-            continue
-
-        if op in ("QuantizeLinear", "DequantizeLinear"):
-            warnings.append(f"{op} ({node.name or node.id}) treated as pass-through in structural Model.scala")
-            _bind_passthrough(node, node.inputs[0])
-            continue
-
-        in0 = node.inputs[0]
-        if in0 not in env_var:
-            raise ValueError(f"Node {node.op} ({node.name or node.id}) references unknown tensor '{in0}'")
-        in_var = env_var[in0]
-        in_sh = env_shape[in0]
-        out_name = node.outputs[0]
-        v = _new_var(node)
-
-        if op == "Conv":
-            w_name = node.inputs[1]
-            has_bias = len(node.inputs) >= 3 and bool(node.inputs[2])
-            b_name = node.inputs[2] if has_bias else ""
-            w_shape = ir.value_shapes.get(w_name, [])
-            if len(w_shape) == 4:
-                out_c, in_c, kh, kw = w_shape
-                if kh != kw:
-                    raise ValueError(f"Conv2D ({node.name}) requires square kernel, got ({kh}, {kw})")
-                pads = node.attrs.get("pads", [0, 0, 0, 0])
-                if len(pads) == 4:
-                    p_top, p_left, p_bot, p_right = [int(v) for v in pads]
-                else:
-                    p_top = p_left = p_bot = p_right = 0
-                if p_top == p_left == p_bot == p_right:
-                    pad_arg = f", padding = {p_top}" if p_top != 0 else ""
-                else:
-                    pad_arg = f", pads = Some(({p_top}, {p_left}, {p_bot}, {p_right}))"
-                strides = node.attrs.get("strides", [1, 1])
-                if any(s != 1 for s in strides):
-                    warnings.append(f"Conv2D ({node.name}) strides={strides} ignored (LayerSpec Conv2D uses stride=1)")
-                bias_arg = "" if has_bias else ", hasBias = false"
-                _emit_line(v, f"{in_var}.conv2d(outChannels = {out_c}, kernelSize = {kh}{bias_arg}{pad_arg})")
-                out_sh = [in_sh[0] + p_top + p_bot - kh + 1, in_sh[1] + p_left + p_right - kw + 1, out_c]
-                if weights is not None and np_mod is not None and w_name in weights:
-                    w_hwc = np_mod.transpose(weights[w_name], (0, 2, 3, 1)).copy()
-                    entry: Dict[str, Any] = {"w": w_hwc, "layout": "O_kH_kW_I"}
-                    if has_bias and b_name in weights:
-                        entry["b"] = weights[b_name].copy()
-                    layer_weights[layer_idx] = entry
-            elif len(w_shape) == 3:
-                out_c, in_c, kl = w_shape
-                bias_arg = "" if has_bias else ", hasBias = false"
-                _emit_line(v, f"{in_var}.conv1d(outChannels = {out_c}, kernelSize = {kl}{bias_arg})")
-                out_sh = [in_sh[0] - kl + 1, out_c]
-                if weights is not None and np_mod is not None and w_name in weights:
-                    w_lc = np_mod.transpose(weights[w_name], (0, 2, 1)).copy()
-                    entry = {"w": w_lc, "layout": "O_kL_I"}
-                    if has_bias and b_name in weights:
-                        entry["b"] = weights[b_name].copy()
-                    layer_weights[layer_idx] = entry
-            else:
-                raise ValueError(f"Conv ({node.name}) expects 3D or 4D weights, got {w_shape}")
-            layer_output_tensors[layer_idx] = out_name
-            layer_idx += 1
-
-        elif op in ("Gemm", "MatMul"):
-            w_name = node.inputs[1]
-            if w_name not in init_names:
-                raise ValueError(f"{op} ({node.name or node.id}) RHS '{w_name}' is not an initializer (activation MatMul unsupported)")
-            has_bias = op == "Gemm" and len(node.inputs) >= 3 and bool(node.inputs[2])
-            b_name = node.inputs[2] if has_bias else ""
-            trans_b = int(node.attrs.get("transB", 0)) if op == "Gemm" else 0
-            w_shape = ir.value_shapes.get(w_name, [])
-            if len(w_shape) != 2:
-                raise ValueError(f"{op} ({node.name}) expects 2D weight matrix, got {w_shape}")
-            out_n = w_shape[0] if trans_b else w_shape[1]
-            bias_arg = "" if has_bias else ", hasBias = false"
-            _emit_line(v, f"{in_var}.linear(outFeatures = {out_n}{bias_arg})")
-            out_sh = in_sh[:-1] + [out_n] if len(in_sh) > 1 else [out_n]
-
-            if weights is not None and np_mod is not None and w_name in weights:
-                w_mat = weights[w_name]
-                if not trans_b:
-                    w_mat = np_mod.transpose(w_mat, (1, 0))
-                if in0 in pending_flat_chw:
-                    chw = pending_flat_chw[in0]
-                    if len(chw) == 3:
-                        c, h, w = chw
-                        # ONNX Flatten outputs [C, H, W]; SpinalML Flatten outputs [H, W, C].
-                        w_mat = w_mat.reshape(out_n, c, h, w).transpose(0, 2, 3, 1).reshape(out_n, c * h * w)
-                    elif len(chw) == 2:
-                        c, l = chw
-                        w_mat = w_mat.reshape(out_n, c, l).transpose(0, 2, 1).reshape(out_n, c * l)
-                entry = {"w": w_mat.copy(), "layout": "O_I"}
-                if has_bias and b_name in weights:
-                    entry["b"] = weights[b_name].copy()
-                layer_weights[layer_idx] = entry
-            layer_output_tensors[layer_idx] = out_name
-            layer_idx += 1
-
-        elif op == "Relu":
-            _emit_line(v, f"{in_var}.relu()")
-            out_sh = list(in_sh)
-            layer_idx += 1
-
-        elif op == "LeakyRelu":
-            _emit_line(v, f"{in_var}.leakyReLU()")
-            out_sh = list(in_sh)
-            layer_idx += 1
-
-        elif op == "Sigmoid":
-            _emit_line(v, f"{in_var}.sigmoid()")
-            out_sh = list(in_sh)
-            layer_idx += 1
-
-        elif op == "Tanh":
-            _emit_line(v, f"{in_var}.tanh()")
-            out_sh = list(in_sh)
-            layer_idx += 1
-
-        elif op == "Softmax":
-            _emit_line(v, f"{in_var}.softmax()")
-            out_sh = list(in_sh)
-            layer_idx += 1
-
-        elif op in ("MaxPool", "AveragePool"):
-            ks = node.attrs.get("kernel_shape", [2, 2])
-            st = node.attrs.get("strides", ks)
-            if len(ks) == 2:
-                fn = "maxPool2d" if op == "MaxPool" else "avgPool2d"
-                _emit_line(v, f"{in_var}.{fn}(poolSize = {ks[0]}, stride = {st[0]})")
-                out_sh = [
-                    (in_sh[0] - ks[0]) // st[0] + 1,
-                    (in_sh[1] - ks[1]) // st[1] + 1,
-                    in_sh[2],
-                ]
-            elif len(ks) == 1:
-                fn = "maxPool1d" if op == "MaxPool" else "avgPool1d"
-                _emit_line(v, f"{in_var}.{fn}(poolSize = {ks[0]}, stride = {st[0]})")
-                out_sh = [(in_sh[0] - ks[0]) // st[0] + 1, in_sh[1]]
-            else:
-                raise ValueError(f"{op} ({node.name}) supports 1D/2D only, got kernel_shape={ks}")
-            layer_idx += 1
-
-        elif op in ("GlobalAveragePool", "GlobalMaxPool"):
-            fn = "avgPool2d" if op == "GlobalAveragePool" else "maxPool2d"
-            if len(in_sh) == 3:
-                _emit_line(v, f"{in_var}.{fn}(poolSize = {in_sh[0]}, stride = {in_sh[0]})")
-                out_sh = [1, 1, in_sh[2]]
-            elif len(in_sh) == 2:
-                fn1 = "avgPool1d" if op == "GlobalAveragePool" else "maxPool1d"
-                _emit_line(v, f"{in_var}.{fn1}(poolSize = {in_sh[0]}, stride = {in_sh[0]})")
-                out_sh = [1, in_sh[1]]
-            else:
-                raise ValueError(f"{op} ({node.name}) unsupported input shape {in_sh}")
-            layer_idx += 1
-
-        elif op == "BatchNormalization":
-            _emit_line(v, f"{in_var}.batchNorm1d()")
-            out_sh = list(in_sh)
-            layer_idx += 1
-
-        elif op == "LayerNormalization":
-            _emit_line(v, f"{in_var}.layerNorm1d()")
-            out_sh = list(in_sh)
-            layer_idx += 1
-
-        elif op == "Flatten":
-            _emit_line(v, f"{in_var}.flatten()")
-            if len(in_sh) == 3:
-                # HWC -> record CHW equivalent so next Linear permutes columns identically to ONNX
-                pending_flat_chw[out_name] = (in_sh[2], in_sh[0], in_sh[1])
-            elif len(in_sh) == 2 and is_ncl_model:
-                pending_flat_chw[out_name] = (in_sh[1], in_sh[0])
-            prod = 1
-            for d in in_sh:
-                prod *= d
-            out_sh = [prod]
-            layer_idx += 1
-
-        elif op == "Cast":
-            _emit_line(v, f"{in_var}.cast(targetType = {_dtype_ctor(dtype)})")
-            out_sh = list(in_sh)
-            layer_idx += 1
-
-        elif op == "Add":
-            in1 = node.inputs[1]
-            if in1 not in env_var:
-                raise ValueError(f"Add ({node.name or node.id}) references unknown tensor '{in1}'")
-            _emit_line(v, f"{in_var} + {env_var[in1]}")
-            out_sh = list(in_sh)
-            layer_idx += 1
-
-        elif op == "Concat":
-            if len(node.inputs) != 2:
-                raise ValueError(f"Concat ({node.name or node.id}) currently expects exactly 2 inputs (got {len(node.inputs)})")
-            in1 = node.inputs[1]
-            if in1 not in env_var:
-                raise ValueError(f"Concat ({node.name or node.id}) references unknown tensor '{in1}'")
-            raw_axis = int(node.attrs.get("axis", 0))
-            onnx_in_sh = ir.value_shapes.get(in0, [])
-            rank = len(onnx_in_sh)
-            eff_axis = rank + raw_axis if (rank > 0 and raw_axis < 0) else raw_axis
-            if (rank in (3, 4) and eff_axis == 1) or (rank == 2 and eff_axis == 1):
-                scala_axis = -1
-                out_sh = list(in_sh[:-1]) + [in_sh[-1] + env_shape[in1][-1]]
-            elif eff_axis == 0:
-                scala_axis = 0
-                out_sh = [in_sh[0] + env_shape[in1][0]] + list(in_sh[1:])
-            else:
-                raise ValueError(f"Concat ({node.name or node.id}) unsupported axis={raw_axis} for shape {onnx_in_sh}")
-            _emit_line(v, f"{in_var}.concat({env_var[in1]}, axis = {scala_axis})")
-            layer_idx += 1
-
-        else:
-            raise ValueError(f"Codegen does not yet lower ONNX op '{op}' (node '{node.name or node.id}')")
-
-        env_var[out_name] = v
-        env_shape[out_name] = out_sh
+        _lower_node(state, node)
 
     out_tensor_name = ir.outputs[0].name
-    final_var = env_var.get(out_tensor_name, last_var)
-    out_shape = env_shape.get(out_tensor_name, [])
-    lines.append(f"    {final_var}")
+    final_var = state.env_var.get(out_tensor_name, state.last_var)
+    out_shape = state.env_shape.get(out_tensor_name, [])
+    state.lines.append(f"    {final_var}")
 
     in_shape_scala = ", ".join(str(d) for d in input_shape)
-    body = "\n".join(lines)
+    body = "\n".join(state.lines)
     scala_code = f"""// Auto-generated by spinalML ONNX bridge from '{ir.name}'
 // Package: {package_name} | Engine: {engine} | Dtype: {dtype}
 
@@ -401,8 +441,8 @@ object {class_name} {{
         scala_code=scala_code,
         input_shape=input_shape,
         output_shape=out_shape,
-        layer_count=layer_idx,
-        layer_weights=layer_weights,
-        layer_output_tensors=layer_output_tensors,
-        warnings=warnings,
+        layer_count=state.layer_idx,
+        layer_weights=state.layer_weights,
+        layer_output_tensors=state.layer_output_tensors,
+        warnings=state.warnings,
     )

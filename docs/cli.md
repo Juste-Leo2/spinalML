@@ -23,31 +23,17 @@ It manages external EDA dependencies (Mill, Verilator, SymbiYosys, Yosys, nextpn
 
 ## 1. Environment Setup
 
-SpinalML uses [**uv**](https://docs.astral.sh/uv/) for high-speed Python dependency management.
+SpinalML uses [**uv**](https://docs.astral.sh/uv/) to manage a single unified Python 3.12 environment at `~/.spinalml_tools/.venv`.
 
-### Installation
-- **Linux / macOS**:
-  ```bash
-  curl -LsSf https://astral.sh/uv/install.sh | sh
-  ```
-- **Windows (PowerShell)**:
-  ```powershell
-  powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
-  ```
+You do not need to create a virtualenv manually—running `python cli/main.py` from any system Python automatically bootstraps `uv` and `~/.spinalml_tools/.venv` on first run, and running any hardware command (`compile`, `test`, `build`, `flash`, `import`, ...) automatically provisions the EDA toolchain if missing:
 
-### Virtual Environment & Dependencies
 ```bash
 # Clone the repository
 git clone https://github.com/Juste-Leo2/spinalML.git
 cd spinalML
 
-# Create CLI virtualenv and install the CLI runtime
-uv venv -p 3.12 --clear .venv
-# Windows: .\.venv\Scripts\Activate.ps1 | Linux/macOS: source .venv/bin/activate
-uv pip install -r requirements.txt
-
-# Provision EDA tools (Mill, Verilator, Yosys, nextpnr, openFPGALoader) + managed Python envs
-python cli/main.py setup --dev
+# Optional explicit pre-setup (Mill, Verilator, Yosys, nextpnr, openFPGALoader + pytest/numpy/onnx)
+python cli/main.py setup
 ```
 
 ---
@@ -131,8 +117,8 @@ python cli/main.py test-all
 # 2. Run formal verification proofs (SymbiYosys + Z3 k-induction)
 python cli/main.py test-all-formal
 
-# 3. Run Python/Cocotb co-simulations against NumPy golden models
-python cli/main.py test-all-python
+# 3. Run PyTorch CPU oracle verification
+python cli/main.py test-all-oracle
 ```
 
 ---

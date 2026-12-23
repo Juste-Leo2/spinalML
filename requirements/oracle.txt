@@ -1,4 +1,0 @@
---extra-index-url https://download.pytorch.org/whl/cpu
-pytest==8.0.0
-numpy==2.5.5
-torch==2.11.0

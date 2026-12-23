@@ -1,72 +1,44 @@
-# Python environments (uv-managed)
+# Python environment (uv-managed)
 
-> Single source of truth for pins: `requirements/` + `/requirements.txt`.
-> Humans never hand-install beyond bootstrapping the CLI: `spinalml setup [--dev]`.
+> Single source of truth for pins: `cli/config.json` (`python_packages`) + `/requirements.txt`.
+> No manual virtualenv setup is required: `python cli/main.py` auto-bootstraps `~/.spinalml_tools/.venv`.
 
-## 1. Layout — 2 envs, no more
+## 1. Layout — 1 unified env (`~/.spinalml_tools/.venv`)
 
-| Env | Path | Content | Created by |
-| --- | ---- | ------- | ---------- |
-| CLI | `<root>/.venv` | `/requirements.txt` (typer, requests, rich) | Dev bootstrap (`uv venv` + `uv pip install`) |
-| managed | `~/.spinalml_tools/.venv` | base + dram (LiteDRAM), + dev extras with `--dev` | `setup` / `setup --dev` |
+| Group | Source | Packages | Installed… |
+| ----- | ------ | -------- | ---------- |
+| `cli` | `/requirements.txt` / `config.json` | typer, requests, rich | …on first `python cli/main.py` launch |
+| `base` | `config.json` | pytest, numpy, onnx (`==`) | …by `setup` (or auto-setup on work commands) |
+| `oracle` | `config.json` | torch CPU (`==`) | …on demand by `test-all-oracle` |
+| `calib` | `config.json` | onnxruntime (`==`) | …on demand by `import --calib` |
 
-Requirement sets (`requirements/`):
+`/requirements.txt` (repo root) holds the minimal CLI set (`typer`, `requests`, `rich`) used by PyInstaller standalone binary builds (`release-binaries.yml`) and the first-run bootstrap.
 
-| File | Packages | Installed… |
-| ---- | -------- | ---------- |
-| `base.txt` | pytest, pytest-cov, numpy (`==`) | …by plain `setup` |
-| `dram.txt` | migen, litex, litedram (`==`, PyPI) | …by plain `setup` (pure Python, cheap) |
-| `dev.txt` | cocotb, cocotb-test, cocotbext-axi (`==`, `sys_platform != 'win32'`) | …by `setup --dev` only |
-
-`/requirements.txt` (repo root) is the CLI set only. It keeps the universal
-`pip install -r requirements.txt` reflex working with a safe, minimal result.
-
-**Single-runtime rule.** Test and generation flows (`test-all-python`,
-future `dram-gen`) ALWAYS spawn the managed env python by absolute path —
-from sources and frozen alike. The root `.venv` runs the CLI only and can
-never run tests. Shell activated on `.venv` + `pytest` by hand does not work:
-use `spinalml test-all-python`. This is on purpose.
+**Single-runtime rule.** From sources, `cli/main.py` automatically re-executes inside `~/.spinalml_tools/.venv` (Python 3.12) once bootstrapped. All Python subprocesses (`test-all-oracle`, `import`) spawn `~/.spinalml_tools/.venv` by absolute path—from sources and frozen binary alike.
 
 ## 2. Flows
 
 ```bash
-# Bootstrap from a fresh clone (uv auto-provisions Python 3.12, explicit -p, no magic file)
-uv venv -p 3.12 --clear .venv
-source .venv/bin/activate            # or .venv\Scripts\activate on Windows
-uv pip install -r requirements.txt   # CLI only
+# Clone and run directly with any system Python (auto-bootstraps uv + ~/.spinalml_tools/.venv)
+python cli/main.py --help            # lightweight: installs CLI deps only
+python cli/main.py setup             # tools + base env (pytest, numpy, onnx)
 
-python cli/main.py setup             # tools + managed env (base + dram / LiteDRAM ready)
-python cli/main.py setup --dev       # + cocotb (co-simulation)
-
-python cli/main.py doctor            # health: interpreter, pins, leaks
-python cli/main.py pylibs            # pinned vs installed per env
-python cli/main.py uv --version      # managed uv (0.12.18 pinné)
+python cli/main.py doctor            # health: interpreter, modules, process
+python cli/main.py pylibs            # pinned vs installed packages
+python cli/main.py uv --version      # managed uv (0.12.18 pinned)
 ```
 
-`setup` is **stateless for the managed env**: plain `setup` always reinstalls the managed env
-WITHOUT dev extras (it `--clear`s, cocotb included). There is no sticky flag:
-pass `--dev` every time you need co-sim. CI therefore runs `setup --dev`
-uniformly in every job — a plain `setup` interleaved between jobs sharing one
-runner would wipe cocotb for the next job. `setup` does NOT `--clear` the root `.venv`,
-avoiding executable locking errors on Windows and ensuring clean separation.
+Work commands (`compile`, `test`, `import`, `build`, `flash`, `test-all*`) check if the toolchain + base env are present and automatically run `setup` on first use if missing.
 
 ## 3. Adding a dependency
 
-1. Add the pin to the right file (`base` / `dram` / `dev.txt`; `==`, never `>=`,
-   except the CLI set which intentionally uses ranges).
-2. Re-run `setup` / `setup --dev` (venvs are `--clear`ed: exactness guaranteed).
-3. Check `spinalml pylibs` (must be all OK) and `spinalml doctor`.
+1. Add the pin to `cli/config.json` under `python_packages` (`==` for managed groups).
+2. Re-run `python cli/main.py setup` (or let the on-demand group install it).
+3. Check `python cli/main.py pylibs` and `python cli/main.py doctor`.
 
 ## 4. Platform policy
 
-- cocotb is excluded on native Windows by markers (`sys_platform != 'win32'`,
-  kept as-is): `--dev` degrades gracefully there, no special code. Co-sim runs
-  on Linux / WSL (see the `test-all-python` notice).
-- The LiteX stack (`migen`, `litex`, `litedram`) is pure Python: same risk class as typer, installs everywhere.
-- The PyInstaller exe is CLI-only (typer/rich/requests). Heavy sets (LiteDRAM, pytest) live in
-  the managed env (`~/.spinalml_tools/.venv`), never in the exe — that is what keeps the binary small,
-  avoids embedding complex dependencies, and ensures the end-user only needs the standalone binary
-  and the single managed environment created by `spinalml setup`.
+- The PyInstaller exe is CLI-only (`typer`/`rich`/`requests`). Heavy sets (`pytest`, `numpy`, `onnx`, `torch`, `onnxruntime`) live in `~/.spinalml_tools/.venv`, never in the exe — keeping the standalone binary ~15 MB while sharing the same `cli/config.json` pins.
 
 ## 5. Hygiene rules (never break these)
 

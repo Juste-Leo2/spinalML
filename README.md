@@ -82,8 +82,8 @@ spinalml test examples/Mnist/Model.scala
 SpinalML provides standalone, single-file executables for **Windows**, **Linux (x64 & ARM64)**, and **macOS** with zero Python dependencies required.
 
 > [!NOTE]
-> **Disk Space Requirement:**
-> Please ensure you have **2 to 3 GB** of free disk space. Running `spinalml setup` automatically provisions the full open-source FPGA toolchain (OSS CAD Suite, Mill, Verilator, Yosys, nextpnr, openFPGALoader) into `~/.spinalml_tools`.
+> **First-Run Auto-Setup & Disk Space:**
+> Ensure you have **2 to 3 GB** of free disk space. On your first `test`, `compile`, `build`, or `flash` command, SpinalML automatically provisions the open-source FPGA toolchain (OSS CAD Suite, Mill, Verilator, Yosys, nextpnr, openFPGALoader) into `~/.spinalml_tools`.
 
 1. **Download the precompiled binary** for your operating system from the latest [**GitHub Releases**](https://github.com/Juste-Leo2/spinalML/releases).
 
@@ -101,12 +101,7 @@ SpinalML provides standalone, single-file executables for **Windows**, **Linux (
      $env:Path += ";$PWD"
      ```
 
-3. **Initialize the toolchain:**
-   ```bash
-   spinalml setup
-   ```
-
-4. **Verify, compile & simulate a sample model directly (no git clone required):**
+3. **Verify, compile & simulate a sample model directly (no git clone required):**
    Download the self-contained sample component [`Universal1DDemo.scala`](https://raw.githubusercontent.com/Juste-Leo2/spinalML/main/tests/universal/Universal1DDemo.scala):
    ```bash
    # Download standalone sample model
@@ -124,13 +119,25 @@ SpinalML provides standalone, single-file executables for **Windows**, **Linux (
 
 ---
 
-### Option B: Developer Environment from Source (with Python Co-Simulations)
+### Option B: Developer Environment from Source
 
-If you are developing SpinalML or running **Python Cocotb co-simulations**, clone the repository and follow:
+If you are developing SpinalML, clone the repository and run `python cli/main.py` directly—no manual virtualenv or `pip install` required (`cli/main.py` auto-bootstraps `uv` + `~/.spinalml_tools/.venv`, and provisions the toolchain on first run):
 
-**[Guide: Setting up SpinalML from Source & Running All Tests](docs/building_from_source.md)**
+```bash
+git clone https://github.com/Juste-Leo2/spinalML.git
+cd spinalML
 
-*(Includes the essential Python 3.12 global interpreter requirement for Cocotb VPI on Ubuntu / WSL 2, and `uv` bootstrap instructions).*
+# Run ScalaTest dynamic simulations
+python cli/main.py test-all -v
+
+# Run SymbiYosys formal verification proofs
+python cli/main.py test-all-formal -v
+
+# Run PyTorch CPU oracle verification
+python cli/main.py test-all-oracle -v
+```
+
+*(Prerequisite: **Python 3** — Mill automatically manages its own JVM; see [`docs/python-env.md`](docs/python-env.md) and [`cli/README.md`](cli/README.md) for details.)*
 
 ---
 

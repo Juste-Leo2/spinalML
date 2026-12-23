@@ -4,34 +4,67 @@ import subprocess
 import sys
 import time
 import typer
+import typer.core
 from typing import List, Optional
 from pathlib import Path
 
 from .config import load_config, get_bin_path, get_project_root, get_active_framework_root
-from .installer import setup_tools
+from .installer import ensure_initial_setup, setup_tools
 from .compile_flow import resolve_rounding as _resolve_rounding
 
+class _SpinalMLGroup(typer.core.TyperGroup):
+    """Hide completion options from default --help; reveal them with --help-all."""
+
+    def get_params(self, ctx):
+        params = super().get_params(ctx)
+        show_all = bool(ctx.params.get("help_all", False))
+        for p in params:
+            if p.name in ("install_completion", "show_completion"):
+                p.hidden = not show_all
+        return params
+
+
 app = typer.Typer(
+    cls=_SpinalMLGroup,
     help="SpinalML CLI - Wrapper for FPGA Tools",
-    context_settings={"help_option_names": ["-h", "--help"]}
+    context_settings={"help_option_names": ["-h", "--help"]},
 )
 
-@app.command()
+
+@app.callback(invoke_without_command=True)
+def _main_callback(
+    ctx: typer.Context,
+    help_all: bool = typer.Option(
+        False,
+        "-a",
+        "--help-all",
+        is_eager=True,
+        help="Show all commands (including Dev verification & Toolchain wrappers) and exit.",
+    ),
+):
+    if help_all:
+        for cmd in ctx.command.commands.values():
+            cmd.hidden = False
+        typer.echo(ctx.get_help())
+        raise typer.Exit()
+    if ctx.invoked_subcommand is None:
+        typer.echo(ctx.get_help())
+        raise typer.Exit()
+
+@app.command(rich_help_panel="Toolchain & Maintenance", hidden=True)
 def setup(
     debug: bool = typer.Option(False, "--debug", help="Show verbose raw logs"),
     force: bool = typer.Option(False, "-f", "--force", help="Force reinstallation of tools even if already up to date"),
     clean_cache: bool = typer.Option(False, "--clean-cache", help="Clean Coursier & Ivy caches before setup"),
-    dev: bool = typer.Option(False, "--dev", help="Also install co-simulation extras (cocotb) into the managed Python env")
 ):
     """
-    Download and extract all necessary tools (Mill, OSS CAD Suite, uv) to ~/.spinalml_tools,
-    then (re)create the uv-managed Python env (~/.spinalml_tools/.venv for tests and LiteDRAM).
-    Plain setup leaves cocotb out; --dev adds it.
+    Download and extract all necessary tools (Mill, OSS CAD Suite, w64devkit on Windows, uv) to ~/.spinalml_tools,
+    then ensure the unified uv-managed Python env (~/.spinalml_tools/.venv: CLI + pytest, numpy, onnx).
     """
     config = load_config()
-    setup_tools(config, debug=debug, force=force, clean_cache=clean_cache, dev=dev)
+    setup_tools(config, debug=debug, force=force, clean_cache=clean_cache)
 
-@app.command()
+@app.command(rich_help_panel="Toolchain & Maintenance", hidden=True)
 def doctor():
     """
     Check the health of the uv-managed Python envs (interpreter, pins, leaks).
@@ -42,7 +75,7 @@ def doctor():
     if not ok:
         raise typer.Exit(code=1)
 
-@app.command(name="pylibs")
+@app.command(name="pylibs", rich_help_panel="Toolchain & Maintenance", hidden=True)
 def pylibs():
     """
     Show pinned vs installed Python packages for each managed env.
@@ -53,7 +86,7 @@ def pylibs():
     if not ok:
         raise typer.Exit(code=1)
 
-@app.command(name="clean-cache")
+@app.command(name="clean-cache", rich_help_panel="Toolchain & Maintenance", hidden=True)
 def clean_cache(
     debug: bool = typer.Option(False, "--debug", help="Show verbose raw logs")
 ):
@@ -69,6 +102,8 @@ def clean_cache(
 
 def run_tool(tool_name: str, args: List[str], exit_on_error: bool = True) -> int:
     """Helper to run an installed tool and pass along arguments."""
+    if tool_name not in ("uv", "uvx"):
+        ensure_initial_setup()
     bin_path = get_bin_path(tool_name)
     
     if not bin_path.exists():
@@ -121,49 +156,49 @@ def run_tool(tool_name: str, args: List[str], exit_on_error: bool = True) -> int
             sys.exit(1)
         return 1
 
-@app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+@app.command(rich_help_panel="Toolchain & Maintenance", hidden=True, context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
 def mill(ctx: typer.Context):
     """
     Run Mill build tool
     """
     run_tool("mill", ctx.args)
 
-@app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+@app.command(rich_help_panel="Toolchain & Maintenance", hidden=True, context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
 def verilator(ctx: typer.Context):
     """
     Run Verilator
     """
     run_tool("verilator", ctx.args)
 
-@app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+@app.command(rich_help_panel="Toolchain & Maintenance", hidden=True, context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
 def uv(ctx: typer.Context):
     """
     Run uv (managed Python package manager)
     """
     run_tool("uv", ctx.args)
 
-@app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+@app.command(rich_help_panel="Toolchain & Maintenance", hidden=True, context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
 def sby(ctx: typer.Context):
     """
     Run SymbiYosys (sby)
     """
     run_tool("sby", ctx.args)
 
-@app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+@app.command(rich_help_panel="Toolchain & Maintenance", hidden=True, context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
 def nextpnr(ctx: typer.Context, arch: str = typer.Argument(..., help="Architecture (e.g. ice40, ecp5, himbaechel)")):
     """
     Run nextpnr. Use args to specify architecture (e.g. 'spinalml nextpnr ice40')
     """
     run_tool(f"nextpnr-{arch}", ctx.args)
     
-@app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+@app.command(rich_help_panel="Toolchain & Maintenance", hidden=True, context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
 def yosys(ctx: typer.Context):
     """
     Run Yosys
     """
     run_tool("yosys", ctx.args)
 
-@app.command(name="openfpgaloader", context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+@app.command(name="openfpgaloader", rich_help_panel="Toolchain & Maintenance", hidden=True, context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
 def open_fpga_loader(ctx: typer.Context):
     """
     Run openFPGALoader
@@ -192,6 +227,7 @@ def compile(
     AxiReadMem) into the output directory with FPGA board-specific settings.
     """
     from .compile_flow import run_compile
+    ensure_initial_setup()
     run_compile(file, out, chain, soc, board, clk, baud, out_count,
                 word_width, bram_words, no_dsp, rounding, run_tool, engine=engine)
 
@@ -302,7 +338,7 @@ def _run_single_test_file_once(
                 "      expectedLogits = Some(replicaLogits),\n"
                 "      imgBase = dutImgBase,\n"
                 "      weightBase = dutWeightBase,\n"
-                "      timeoutCycles = if (dutSpill) 200000 else 50000\n"
+                "      timeoutCycles = dutTimeout\n"
                 "    )"
             )
             if stress:
@@ -343,7 +379,7 @@ def _run_single_test_file_once(
                     "      expectedLogits = Some(replicaLogits),\n"
                     "      imgBase = dutImgBase,\n"
                     "      weightBase = dutWeightBase,\n"
-                    "      timeoutCycles = if (dutSpill) 200000 else 50000,\n"
+                    "      timeoutCycles = dutTimeout,\n"
                     f"      tag = \"{comp_name}-stress-{stress_level}-{stress_seed}\"\n"
                     "    )"
                 )
@@ -356,7 +392,7 @@ import spinal.lib._
 import spinal.lib.bus.amba4.axi.{{Axi4Config, Axi4}}
 import spinal.lib.bus.amba4.axilite.AxiLite4
 import spinalML.harness.{{MemoryHarness, UniversalTestHarness, ChaosDut, DramChaosConfig, DramChaosInterposer}}
-import spinalML.replica.{{HWArithmetic, WeightMemoryLayout, ModelReplica}}
+import spinalML.replica.{{HWArithmetic, WeightMemoryLayout, ModelReplica, FoldedReplica}}
 import spinalML.nn.{{Accelerator, Linear, MemorySpec}}
 {import_stmt}
 
@@ -374,8 +410,17 @@ import spinalML.nn.{{Accelerator, Linear, MemorySpec}}
     var dutImgBase: Long = 0x10000L
     var dutWeightBase: Long = 0x20000L
     var dutSpill: Boolean = false
+    var dutTimeout: Int = 50000
 
-{compile_open}      val (layers, layerInputs) = dut match {{
+{compile_open}      val isGemmFolded = dut match {{
+        case a: Accelerator[_] => a.engineConfig.mode == spinalML.engine.EngineMode.GemmFolded
+        case _ => false
+      }}
+      val dutAxiCfg = dut match {{
+        case a: Accelerator[_] => a.axiConfig
+        case _ => axiConfig
+      }}
+      val (layers, layerInputs) = dut match {{
         case a: Accelerator[_] => (a.graph.layers, a.graph.layerInputs)
         case _ => (dut.modelSpec, Nil)
       }}
@@ -387,11 +432,38 @@ import spinalML.nn.{{Accelerator, Linear, MemorySpec}}
       }}
       dutImgBase = memSpec.imgBase
       dutWeightBase = memSpec.weightBase
-      dutSpill = layers.exists {{ case l: Linear if l.spilling => true; case _ => false }}
-      
+      dutSpill = if (isGemmFolded) {{
+        dut.asInstanceOf[Accelerator[_]].foldedBackend.plan.totalSpillBytes > 0
+      }} else {{
+        layers.exists {{ case l: Linear if l.spilling => true; case _ => false }}
+      }}
+      dutTimeout = if (isGemmFolded) {{
+        val blobBytes = dut.asInstanceOf[Accelerator[_]].foldedBackend.plan.totalBlobBytes
+        (if (dutSpill) 200000 else 50000) max (blobBytes * 2)
+      }} else {{
+        if (dutSpill) 200000 else 50000
+      }}
+
       // 1. Build deterministic test weights packed to AXI beats
-      val packed = WeightMemoryLayout.buildDeterministicWeights(layers, pipelineDtype, axiConfig, layerInputs = layerInputs)
-      packedWords = packed.words
+      val packedDataflow = if (!isGemmFolded) {{
+        val p = WeightMemoryLayout.buildDeterministicWeights(layers, pipelineDtype, dutAxiCfg, layerInputs = layerInputs)
+        packedWords = p.words
+        Some(p)
+      }} else None
+
+      val foldedParamsMap = if (isGemmFolded) {{
+        val acc = dut.asInstanceOf[Accelerator[_]]
+        val prof = acc.foldedBackend.plan.hwProfile
+        val fp = FoldedReplica.buildDeterministicParams(
+          layers, inputShape, isFloat = prof.isFloat, expBits = prof.expBits, mantBits = prof.mantBits,
+          layerInputs = layerInputs, existing = acc.foldedParams
+        )
+        val blob = acc.foldedBackend.plan.buildWeightBlob(fp, dutAxiCfg.dataWidth)
+        packedWords = blob.grouped(8).map {{ g =>
+          g.zipWithIndex.foldLeft(BigInt(0)) {{ case (w, (b, bi)) => w | (BigInt(b & 0xFF) << (bi * 8)) }}
+        }}.toSeq
+        Some(fp)
+      }} else None
       
       // 2. Build deterministic input tensor
       val inElems = inputShape.product
@@ -402,7 +474,11 @@ import spinalML.nn.{{Accelerator, Linear, MemorySpec}}
           if (inData.isInstanceOf[UInt]) (((idx * 7 + 3) % 15)).toLong
           else (((idx * 7 + 3) % 15) - 7).toLong
         }}
-        imgWords = MemoryHarness.packBytes(inInts.map(_.toInt))
+        imgWords = if (inData.getBitsWidth == 16) {{
+          inInts.grouped(4).map(g => MemoryHarness.word(g.map(_.toInt).padTo(4, 0))).toSeq
+        }} else {{
+          MemoryHarness.packBytes(inInts.map(_.toInt))
+        }}
         ModelReplica.IntTensor(inputShape, inInts, inData.getBitsWidth)
       }} else {{
         val (eW: Int, mW: Int) = inData match {{
@@ -429,7 +505,12 @@ import spinalML.nn.{{Accelerator, Linear, MemorySpec}}
       }}
       
       // 3. Compute software oracle with intermediate activation previews
-      val replicaResult = ModelReplica.forwardWithTrace(layers, inputShape, inputTensor, packed, layerInputs)
+      val replicaResult = if (isGemmFolded) {{
+        val acc = dut.asInstanceOf[Accelerator[_]]
+        FoldedReplica.forwardWithTrace(layers, inputShape, inputTensor, foldedParamsMap.get, acc.engineConfig, layerInputs)
+      }} else {{
+        ModelReplica.forwardWithTrace(layers, inputShape, inputTensor, packedDataflow.get, layerInputs)
+      }}
       replicaLogits = replicaResult.logits
 {compile_close}
     
@@ -482,6 +563,7 @@ def test(
     Run hardware simulation tests (bit-exact, streaming, tiling, memory verification).
     Supports single Scala files or directories containing test circuits.
     """
+    ensure_initial_setup()
     if not file.exists():
         typer.echo(f"Error: Path {file} does not exist.", err=True)
         raise typer.Exit(code=1)
@@ -516,7 +598,7 @@ def test(
     if rc != 0:
         raise typer.Exit(code=rc)
 
-@app.command(name="test-all", hidden=True)
+@app.command(name="test-all", rich_help_panel="Dev", hidden=True)
 def test_all(
     filter: Optional[str] = typer.Option(None, "-k", "--filter", help="Filter tests by name pattern (regex or substring)"),
     fail_fast: bool = typer.Option(False, "-x", "--fail-fast", help="Stop execution immediately on first failure"),
@@ -531,11 +613,12 @@ def test_all(
     Captures failure traces into individual log files under out/test_reports/.
     """
     from .test_runner import run_all_tests
+    ensure_initial_setup()
     code = run_all_tests(filter_pattern=filter, fail_fast=fail_fast, log_dir=log_dir, dry_run=dry_run, verbose=verbose, ci_sleep=ci_sleep, retries=retry)
     if code != 0:
         raise typer.Exit(code=code)
 
-@app.command(name="test-all-formal", hidden=True)
+@app.command(name="test-all-formal", rich_help_panel="Dev", hidden=True)
 def test_all_formal(
     filter: Optional[str] = typer.Option(None, "-k", "--filter", help="Filter formal tests by name pattern (regex or substring)"),
     fail_fast: bool = typer.Option(False, "-x", "--fail-fast", help="Stop execution immediately on first failure"),
@@ -551,78 +634,12 @@ def test_all_formal(
     Discovers all *Formal.scala specs under symbolicTest/ and executes them via SMT-BMC.
     """
     from .formal_runner import run_all_formal_tests
+    ensure_initial_setup()
     code = run_all_formal_tests(filter_pattern=filter, fail_fast=fail_fast, log_dir=log_dir, dry_run=dry_run, timeout=timeout, verbose=verbose, ci_sleep=ci_sleep, retries=retry)
     if code != 0:
         raise typer.Exit(code=code)
 
-@app.command(name="test-all-python", hidden=True, context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
-def test_all_python(
-
-    ctx: typer.Context,
-    filter: Optional[str] = typer.Option(None, "-k", "--filter", help="Filter tests by name pattern (regex or substring)"),
-    fail_fast: bool = typer.Option(False, "-x", "--fail-fast", help="Stop execution immediately on first failure"),
-    verbose: bool = typer.Option(False, "-v", "--verbose", help="Print failure logs and error traces directly to the terminal"),
-    log_dir: Optional[Path] = typer.Option(None, "--log-dir", help="Directory to store failure logs (default: out/python_reports)"),
-    dry_run: bool = typer.Option(False, "--dry-run", help="List discovered Python test files without running them"),
-    debug_math: bool = typer.Option(False, "--debug-math", help="Generate true_math_errors.log with detailed precision errors"),
-    ci_sleep: float = typer.Option(0.0, "--ci", help="Pause in seconds between test file sequences (0 = disabled; use e.g. --ci 3 on slow-SD/self-hosted runners)"),
-):
-    """
-    Run Python Cocotb/Pytest hardware co-simulations sequentially (file-by-file) with Verilator.
-    Requires Linux (or Windows via WSL) due to Cocotb VPI bridge architecture.
-    """
-    if sys.platform == "win32":
-        typer.secho(
-            "\n[Notice] Cocotb + Verilator hardware co-simulations require a Linux environment (Linux, Radxa ARM64, or Windows via WSL).\n"
-            "Cocotb's official VPI bridge does not support Verilator on native Windows.\n\n"
-            "To run Python co-simulations on Windows, please run inside WSL:\n"
-            "  wsl python cli/main.py test-all-python\n\n"
-            "Note: Native Windows fully supports Scala dynamic simulations and formal proofs:\n"
-            "  python cli/main.py test-all\n"
-            "  python cli/main.py test-all-formal\n",
-            fg=typer.colors.YELLOW,
-            bold=True
-        )
-        raise typer.Exit(code=1)
-
-    from .python_runner import run_all_python_tests
-    code = run_all_python_tests(
-        filter_pattern=filter,
-        fail_fast=fail_fast,
-        log_dir=log_dir,
-        dry_run=dry_run,
-        verbose=verbose,
-        ci_sleep=ci_sleep,
-        debug_math=debug_math,
-        extra_args=ctx.args if ctx.args else None
-    )
-    if code != 0:
-        raise typer.Exit(code=code)
-
-@app.command(name="test-python", hidden=True, context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
-def test_python_alias(
-    ctx: typer.Context,
-    filter: Optional[str] = typer.Option(None, "-k", "--filter", help="Filter tests by name pattern (regex or substring)"),
-    fail_fast: bool = typer.Option(False, "-x", "--fail-fast", help="Stop execution immediately on first failure"),
-    verbose: bool = typer.Option(False, "-v", "--verbose", help="Show verbose output (-s, -v)"),
-    log_dir: Optional[Path] = typer.Option(None, "--log-dir", help="Directory to store failure logs (default: out/python_reports)"),
-    dry_run: bool = typer.Option(False, "--dry-run", help="List discovered Python test files without running them"),
-    debug_math: bool = typer.Option(False, "--debug-math", help="Generate true_math_errors.log with detailed precision errors"),
-    ci_sleep: float = typer.Option(0.0, "--ci", help="Pause in seconds between test file sequences (0 = disabled)"),
-):
-    """Alias for test-all-python."""
-    test_all_python(
-        ctx=ctx,
-        filter=filter,
-        fail_fast=fail_fast,
-        verbose=verbose,
-        log_dir=log_dir,
-        dry_run=dry_run,
-        debug_math=debug_math,
-        ci_sleep=ci_sleep
-    )
-
-@app.command(name="test-all-oracle", context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+@app.command(name="test-all-oracle", rich_help_panel="Dev", hidden=True, context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
 def test_all_oracle(
     ctx: typer.Context,
     filter: Optional[str] = typer.Option(None, "-k", "--filter", help="Filter oracle ops/cases by name pattern"),
@@ -636,9 +653,10 @@ def test_all_oracle(
 ):
     """
     Run RTL simulation traces via `mill -j 1` and verify them against PyTorch CPU oracles.
-    Works natively across Windows, Linux, and ARM64 without cocotb.
+    Works natively across Windows, Linux, and ARM64.
     """
     from .runners.oracle import run_all_oracle_tests
+    ensure_initial_setup()
     code = run_all_oracle_tests(
         filter_pattern=filter,
         seed=seed,
@@ -675,6 +693,7 @@ def import_onnx(
     and optionally pack weights.bin + config.json via Scala FoldedWeightPacker (--pack).
     """
     from .runners.onnx_import import run_onnx_import
+    ensure_initial_setup()
     code = run_onnx_import(
         model_path=model,
         check_only=check,
@@ -714,6 +733,7 @@ def build(
     """
     from .build_runner import run_build
     import os as _os
+    ensure_initial_setup()
     rounding_value, rounding_label = _resolve_rounding(rounding)
     if rounding_value is not None:
         _os.environ["SPINALML_ROUNDING"] = rounding_value
@@ -746,6 +766,7 @@ def flash(
     Auto-detects the latest bitstream in hw_build/<board>/ or takes an explicit bitstream path.
     """
     from .flash_runner import run_flash
+    ensure_initial_setup()
     code = run_flash(
         bitstream=bitstream,
         board=board,

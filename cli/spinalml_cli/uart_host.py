@@ -3,8 +3,8 @@
 """UART bridge L2 protocol (host side).
 
 This class only encodes/decodes the protocol: the actual byte transport is
-provided by subclasses (serial port on Radxa/PC, or the cocotb simulator in
-tests/python/test_uart*.py).
+provided by subclasses (e.g. serial port on Radxa/PC, or a mock transport in
+tests/cli/test_uart_host.py).
 """
 
 import struct

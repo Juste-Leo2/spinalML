@@ -21,5 +21,26 @@
       "darwin-arm64": "https://releases.astral.sh/github/uv/releases/download/0.12.18/uv-aarch64-apple-darwin.tar.gz",
       "darwin-x64": "https://releases.astral.sh/github/uv/releases/download/0.12.18/uv-x86_64-apple-darwin.tar.gz"
     }
+  },
+  "python_packages": {
+    "cli": [
+      "typer>=0.9.0",
+      "requests>=2.31.0",
+      "rich>=13.0.0"
+    ],
+    "base": [
+      "pytest==8.0.0",
+      "numpy==2.5.5",
+      "onnx==1.23.2"
+    ],
+    "oracle": {
+      "extra_index_url": "https://download.pytorch.org/whl/cpu",
+      "packages": [
+        "torch==2.11.0"
+      ]
+    },
+    "calib": [
+      "onnxruntime==1.32.0"
+    ]
   }
 }

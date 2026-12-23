@@ -50,14 +50,11 @@ Follow the quick setup guide to configure your Python environment and open-sourc
 git clone https://github.com/<your-username>/spinalML.git
 cd spinalML
 
-# 2. Setup CLI virtual environment with uv (uv auto-provisions Python 3.12)
-uv venv -p 3.12 --clear .venv
-# Windows: .\.venv\Scripts\Activate.ps1 | Linux/macOS: source .venv/bin/activate
-uv pip install -r requirements.txt
-
-# 3. Provision the hardware EDA toolchain (Mill, Verilator, Yosys, nextpnr)
-#    + uv-managed Python envs (pytest, numpy, LiteX; +cocotb for co-simulation)
-python cli/main.py setup --dev
+# 2. Provision the unified uv-managed Python env (~/.spinalml_tools/.venv)
+#    and hardware EDA toolchain (Mill, Verilator, Yosys, nextpnr, w64devkit on Windows).
+#    `cli/main.py` auto-bootstraps `uv` and the minimal CLI runtime on first run;
+#    work commands (`compile`, `test`, `build`, `flash`, ...) also trigger `setup` automatically if missing.
+python cli/main.py setup
 ```
 
 ---
@@ -90,8 +87,8 @@ Hardware changes must always be verified before submission:
 # Run ScalaTest unit and integration tests
 python cli/main.py test-all
 
-# Run Python / Cocotb / Verilator co-simulations
-python cli/main.py test-all-python
+# Run PyTorch CPU oracle verification
+python cli/main.py test-all-oracle
 
 # Run formal verification (SymbiYosys) if applicable
 python cli/main.py test-all-formal

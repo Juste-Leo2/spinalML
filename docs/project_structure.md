@@ -48,8 +48,7 @@ spinalML/
 ├── CONTRIBUTING.md             # Contribution guidelines & development conventions
 ├── LICENSE                     # MIT License
 ├── CITATION.cff                # Citation metadata
-├── requirements.txt           # CLI runtime only (typer, rich, requests); full envs are uv-managed
-├── requirements/              # Managed env pins for `spinalml setup` (base, dram, dev)
+├── requirements.txt           # Minimal CLI runtime (typer, rich, requests); tool pins live in cli/config.json
 │
 ├── boards/                     # Hardware target definitions
 │   ├── tang-primer-20k.json    # Sipeed Tang Primer 20K (Gowin GW2A-18) configuration
@@ -85,7 +84,7 @@ spinalML/
 │   │   ├── Mnist_weights.npz   # Trained quantized model weights
 │   │   └── top.fs              # Pre-compiled bitstream
 │   └── MnistFolded/            # Bounded-area W4A8 MNIST on Tang Primer 20K DDR3 (`GemmFolded`)
-│       └── Model.scala         # `EngineConfig.tang20kCompact` folded accelerator description
+│       └── Model.scala         # `EngineConfig.GemmFolded.tang20kCompact` folded accelerator description
 │
 ├── scripts/                    # Hardware host utilities
 │   └── test_hardware_1d.py     # Host script for UART physical FPGA inference
@@ -143,6 +142,6 @@ SpinalML combines three independent verification layers to guarantee correctness
    - High-speed C++ simulation compiling the complete generated Verilog RTL with AXI4 memory models.
    - Executed through Mill test suites: `python cli/main.py test-all`
 
-3. **Universal Test Engine & Bit-Exact Software Oracles (`ModelReplica` & Cocotb)**:
+3. **Universal Test Engine & Bit-Exact Software Oracles (`ModelReplica` & PyTorch Oracle)**:
    - The CLI test command (`python cli/main.py test <model.scala>`) automatically generates an SoC simulation harness, loads deterministic weights, streams inputs, and verifies that hardware output matches the software oracle with zero numerical deviation (`deviation = 0.000`).
-   - Python co-simulations cross-check mathematical operations against NumPy references: `python cli/main.py test-all-python`
+   - PyTorch CPU oracle verification cross-checks RTL traces against PyTorch references: `python cli/main.py test-all-oracle`

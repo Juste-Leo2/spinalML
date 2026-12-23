@@ -12,7 +12,7 @@ Synthetic I8 benchmark (~264 KiB of weights in DDR3, compact Tang Primer 20K pro
 > Note: no .fs bitstream is tracked in this directory. It is regenerated locally in hw_build/tang-primer-20k-ddr3/top.fs (~7.1 MiB).
 
 ## Files
-- Model.scala: model definition (EngineConfig.tang20kCompact, I8, input 8x8x4, output 16).
+- Model.scala: model definition (EngineConfig.GemmFolded.tang20kCompact, I8, input 8x8x4, output 16).
 - test_fpga.py: bit-exact NumPy replica (RNE shift, clamp_i8, wrap_i8) and UART host client (V, W, C, S, R commands).
 - weights.bin (270,208 bytes): tiled weight blob packed by FoldedWeightPacker (16-byte aligned), also unpacked directly by test_fpga.py for the NumPy replica.
 - config.json: runtime metadata, DDR3 addresses, layer geometries, biases, multipliers/shifts, test input, and Scala golden outputs.

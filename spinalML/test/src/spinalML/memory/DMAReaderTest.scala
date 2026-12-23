@@ -11,7 +11,7 @@ import spinalML.dtypes.I8
 import spinalML.tensors.Tensor
 import org.scalatest.funsuite.AnyFunSuite
 
-// Wrapper to expose full Axi4 for the simulator and Python Cocotb
+// Wrapper to expose full Axi4 for the simulator
 case class DMAReaderTestWrapper() extends Component {
   val axiDataWidth = 64
   val outLanes = 2
@@ -89,14 +89,6 @@ class DMAReaderTest extends AnyFunSuite {
       }
       
       assert(validCount == 8, s"Expected 8 valid outputs, got $validCount")
-    }
-  }
-
-  test("Generate Verilog for Python Cocotb") {
-    SpinalConfig().generateVerilog {
-      val dut = DMAReaderTestWrapper()
-      dut.setDefinitionName("DMAReaderTestComp")
-      dut
     }
   }
 }

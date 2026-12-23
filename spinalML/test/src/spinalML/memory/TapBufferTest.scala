@@ -103,8 +103,4 @@ class TapBufferTest extends AnyFunSuite {
     SpinalConfig().generateVerilog(TapBufferTestComp(I8(), 32, 2))
     SpinalConfig().generateVerilog(TapBuffer(I8(), 64, 4))
   }
-
-  test("TapBuffer cocotb verilog generation") {
-    SpinalConfig().generateVerilog(TapBufferTestComp(I8(), 32, 4))
-  }
 }

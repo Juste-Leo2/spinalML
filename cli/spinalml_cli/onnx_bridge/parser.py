@@ -20,7 +20,7 @@ def _require_onnx():
     except ImportError as exc:
         raise RuntimeError(
             "Python package 'onnx' is not installed in this environment. "
-            "Install it with: uv pip install -r requirements/onnx.txt"
+            "Run 'spinalml setup' to provision the unified Python environment."
         ) from exc
 
 

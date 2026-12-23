@@ -14,8 +14,7 @@ def setup_tool_env() -> dict:
 
     Sanitizes PYTHONHOME: the oss-cad-suite `environment` script sets it to the
     suite's vendored python, which would hijack stdlib resolution of every
-    subprocess python (the cocotb env bug class). Managed venvs must resolve
-    their own stdlib.
+    subprocess python. Managed venvs must resolve their own stdlib.
     """
     env = os.environ.copy()
     env.pop("PYTHONHOME", None)

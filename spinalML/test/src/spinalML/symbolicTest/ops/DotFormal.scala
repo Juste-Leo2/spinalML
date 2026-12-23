@@ -23,7 +23,7 @@ case class DotTestCompFormal() extends Component {
 // This spec validates the *flow* of the dot operation (wraps matmul M=1, N=1):
 // inputs are consumed as expected, the scalar output is produced exactly once
 // per frame, with no deadlock. The numeric correctness is covered by the
-// Python/Cocotb co-simulation against the golden models instead.
+// Scala/Verilator simulation instead.
 class DotFormal extends Component {
   val dut = FormalDut(DotTestCompFormal())
 

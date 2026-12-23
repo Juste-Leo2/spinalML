@@ -139,7 +139,7 @@ class FoldedMultiTopologyTest extends AnyFunSuite {
 
   test("GemmFolded: multi-channel Conv2D (inC=6 > macK, outC=6 > macN) + AvgPool2D + CompactFlatten + Linear (I8)") {
     val axiCfg = Axi4Config(addressWidth = 32, dataWidth = 128, idWidth = 4)
-    val engCfg = EngineConfig.tang20kCompact
+    val engCfg = EngineConfig.GemmFolded.tang20kCompact
     val spec: Seq[LayerSpec] = Seq(
       Conv2D(inChannels = 6, outChannels = 6, kernelSize = 3, customWeightType = Some(I4())),
       ReLU(),
@@ -207,7 +207,7 @@ class FoldedMultiTopologyTest extends AnyFunSuite {
 
   test("GemmFolded(BF16): Conv2D(1x1) -> LayerNorm1D -> Linear -> Softmax executes end-to-end") {
     val axiCfg = Axi4Config(addressWidth = 32, dataWidth = 128, idWidth = 4)
-    val engCfg = EngineConfig.tang20kFast // macN=4, macK=8, vecLanes=2
+    val engCfg = EngineConfig.GemmFolded.tang20kFast // macN=4, macK=8, vecLanes=2
     val spec: Seq[LayerSpec] = Seq(
       Conv2D(inChannels = 4, outChannels = 4, kernelSize = 1),
       LayerNorm1D(features = 4),
@@ -279,7 +279,7 @@ class FoldedMultiTopologyTest extends AnyFunSuite {
       SpinalConfig(targetDirectory = "out/tmp-artifact-folded").generateVerilog {
         foldedAcc = new Accelerator(
           dataType = I8(), inputShape = Seq(6, 6, 1), modelSpec = foldedSpec,
-          axiConfig = axiCfg, engineConfig = EngineConfig.tang20kCompact, foldedParams = fParams
+          axiConfig = axiCfg, engineConfig = EngineConfig.GemmFolded.tang20kCompact, foldedParams = fParams
         )
         foldedAcc
       }
@@ -318,7 +318,7 @@ class FoldedMultiTopologyTest extends AnyFunSuite {
 
   test("GemmFolded: diverging multi-branch DagGraph (shared Linear feeding ReLU and Linear without unsound ReLU fusion)") {
     val axiCfg = Axi4Config(addressWidth = 32, dataWidth = 128, idWidth = 4)
-    val engCfg = EngineConfig.tang20kCompact
+    val engCfg = EngineConfig.GemmFolded.tang20kCompact
     // Layer 0 (node 1): h = x.linear(8) — shared by ReLU (layer 1) AND Linear (layer 2).
     // ReLU must NOT fuse into layer 0 because layer 2 needs un-ReLU'd negative values from h.
     val graph = DagGraph(Seq(4, 8)) { x =>
@@ -379,7 +379,7 @@ class FoldedMultiTopologyTest extends AnyFunSuite {
 
   test("GemmFolded: Concat(axis=0) merges two parallel Linear branches bit-exact (I8)") {
     val axiCfg = Axi4Config(addressWidth = 32, dataWidth = 128, idWidth = 4)
-    val engCfg = EngineConfig.tang20kCompact
+    val engCfg = EngineConfig.GemmFolded.tang20kCompact
     val graph = DagGraph(Seq(3, 8)) { x =>
       val a = x.linear(8)
       val b = x.linear(8)
@@ -427,7 +427,7 @@ class FoldedMultiTopologyTest extends AnyFunSuite {
 
   test("GemmFolded: Concat(axis=-1) interleaves unaligned NHWC channels (3 + 5 = 8 on macK=4) bit-exact (I8)") {
     val axiCfg = Axi4Config(addressWidth = 32, dataWidth = 128, idWidth = 4)
-    val engCfg = EngineConfig.tang20kCompact
+    val engCfg = EngineConfig.GemmFolded.tang20kCompact
     val graph = DagGraph(Seq(4, 4, 3)) { x =>
       val a = x.conv2d(outChannels = 3, kernelSize = 3)
       val b = x.conv2d(outChannels = 5, kernelSize = 3)
@@ -484,7 +484,7 @@ class FoldedMultiTopologyTest extends AnyFunSuite {
 
   test("GemmFolded: Conv2D symmetric padding=2 (5x5 SAME) and asymmetric pads=(1,1,2,2) bit-exact (I8)") {
     val axiCfg = Axi4Config(addressWidth = 32, dataWidth = 128, idWidth = 4)
-    val engCfg = EngineConfig.tang20kCompact
+    val engCfg = EngineConfig.GemmFolded.tang20kCompact
 
     def runPaddedCase(kSize: Int, outC: Int, pTop: Int, pLeft: Int, pBot: Int, pRight: Int, seed: Long): Unit = {
       val hIn = 4; val wIn = 4; val inC = 2

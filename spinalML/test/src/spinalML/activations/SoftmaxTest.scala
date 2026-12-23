@@ -20,7 +20,7 @@ case class SoftmaxTestComp[T <: Data](dataType: HardType[T]) extends Component {
   io.y <> comp.io.y
 }
 
-// Non-power-of-2 channel softmax (Python/Cocotb toplevel for the 10-channel golden).
+// Non-power-of-2 channel softmax (10-channel toplevel).
 case class SoftmaxChannelsTestComp[T <: Data](dataType: HardType[T]) extends Component {
   val io = new Bundle {
     val x = slave(Tensor(dataType, Seq(4, 10), lanes = 10))

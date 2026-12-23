@@ -1,8 +1,8 @@
-# SpinalML CLI runtime only (typer, rich, requests).
-# This is the ONLY requirements file at the repo root, on purpose:
-# full dev/test envs (pytest, cocotb, numpy, LiteX stack) are uv-managed,
-# run `python cli/main.py setup` (or `setup --dev` for co-simulation).
-# Advanced users (IDE, custom envs) can hand-install requirements/{base,dram,dev}.txt.
+# SpinalML CLI runtime dependencies (typer, requests, rich).
+# Used for PyInstaller standalone binary builds and as the minimal bootstrap
+# installed automatically into ~/.spinalml_tools/.venv by `python cli/main.py`.
+# Additional Python tool dependencies (pytest, numpy, onnx, torch, onnxruntime)
+# are pinned in cli/config.json and managed automatically in ~/.spinalml_tools/.venv.
 typer>=0.9.0
 requests>=2.31.0
 rich>=13.0.0

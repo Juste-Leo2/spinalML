@@ -113,7 +113,7 @@ class FoldedAcceleratorTest extends AnyFunSuite {
 
   test("Accelerator(GemmFolded): UniversalTestHarness bit-exact + DramChaos stress on MNIST W4A8") {
     val axiCfg = Axi4Config(addressWidth = 32, dataWidth = 128, idWidth = 4)
-    val engCfg = EngineConfig.tang20kCompact
+    val engCfg = EngineConfig.GemmFolded.tang20kCompact
     val (spec, paramsMap, _, blob, convW, convB, fcW, fcB) = buildMnistCase(axiCfg, engCfg)
 
     val rng = new Random(0xC0DE)
@@ -348,7 +348,7 @@ class FoldedAcceleratorTest extends AnyFunSuite {
 
   test("TangPrimer20kDdr3SoC(GemmFolded): complete board SoC elaborates cleanly to Verilog") {
     val axiCfg = Axi4Config(addressWidth = 32, dataWidth = 128, idWidth = 4)
-    val engCfg = EngineConfig.tang20kCompact
+    val engCfg = EngineConfig.GemmFolded.tang20kCompact
     val (spec, paramsMap, _, _, _, _, _, _) = buildMnistCase(axiCfg, engCfg)
 
     val report = SpinalConfig(targetDirectory = "out/tmp-folded-soc").generateVerilog(
@@ -370,7 +370,7 @@ class FoldedAcceleratorTest extends AnyFunSuite {
 
   test("Accelerator(GemmFolded): empty foldedParams + runtime shift switch via weights.bin + hasBias=false") {
     val axiCfg = Axi4Config(addressWidth = 32, dataWidth = 64, idWidth = 4)
-    val engCfg = EngineConfig.tang20kCompact
+    val engCfg = EngineConfig.GemmFolded.tang20kCompact
     val (spec, paramsMapA, plan, blobA, convW, convB, fcW, fcB) = buildMnistCase(axiCfg, engCfg)
     val paramsMapB = Map(
       0 -> paramsMapA(0).copy(shift = 8),

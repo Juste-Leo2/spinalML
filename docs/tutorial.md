@@ -4,19 +4,9 @@ Welcome to the **SpinalML** quick tutorial. This guide explains how to compile, 
 
 ---
 
-## 1. Prerequisites & Setup
+## 1. Prerequisites
 
-SpinalML automates its entire environment provisioning (Mill, Verilator, Yosys, nextpnr). You only need Python and [`uv`](https://docs.astral.sh/uv/):
-
-```bash
-# Setup CLI Python environment (uv provisions Python 3.12 automatically)
-uv venv -p 3.12 --clear .venv
-# Windows: .\.venv\Scripts\Activate.ps1 | Linux/macOS: source .venv/bin/activate
-uv pip install -r requirements.txt
-
-# Provision all hardware tools (Mill, Verilator, etc.) + managed Python envs
-python cli/main.py setup --dev
-```
+SpinalML automates its entire environment provisioning (`uv`, `~/.spinalml_tools/.venv`, Mill, Verilator, Yosys, nextpnr) on first run. You only need **Python 3** (Mill automatically manages its own JVM).
 
 ---
 
