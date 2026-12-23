@@ -41,6 +41,7 @@ IMG_BASE_ADDR    = 0x10000
 WEIGHT_BASE_ADDR = 0x20000
 NUM_CLASSES      = 10
 OUT_SCALE        = 0.25
+AXI_BYTES        = 8
 WEIGHTS_BLOB     = None
 
 # Quantization parameters matching exported weights.bin for the NumPy golden replica
@@ -93,6 +94,7 @@ def _load_artifacts():
         DEFAULT_BAUD = int(uart.get("baudrate", DEFAULT_BAUD))
         NUM_CLASSES = int(np.prod(out_io.get("shape", [NUM_CLASSES])))
         OUT_SCALE = float(out_io.get("scale", OUT_SCALE))
+        AXI_BYTES = max(1, int(mem.get("axi_data_bits", 64)) // 8)
         weights_bin_name = arts.get("weights", weights_bin_name)
 
     weights_bin_path = ROOT_DIR / weights_bin_name
@@ -202,8 +204,36 @@ def preprocess_canvas_image(image_input):
     return canvas_28, canvas_28.tobytes()
 
 
+def _realign_weights_64_to_128(blob: bytes) -> bytes:
+    """Re-aligns 64-bit Mnist weights.bin (6304B) to 128-bit DDR3 AXI beats (6448B)."""
+    if len(blob) != 6304:
+        return blob
+    out = bytearray()
+    for t in range(18):
+        base = t * 232
+        # kTile0 (144B) + kTile1 weights (72B -> pad +8B to 80B) + kTile1 bias/scale (16B)
+        out.extend(blob[base : base + 216])
+        out.extend(b"\x00" * 8)
+        out.extend(blob[base + 216 : base + 232])
+    out.extend(blob[4176:])
+    return bytes(out)
+
+
+def enable_128bit_mode():
+    """Switches UART memory alignment and Mnist weights.bin to 128-bit AXI4 mode."""
+    global AXI_BYTES, WEIGHTS_BLOB, _WEIGHTS_LOADED_PORT
+    AXI_BYTES = 16
+    if WEIGHTS_BLOB is not None:
+        WEIGHTS_BLOB = _realign_weights_64_to_128(WEIGHTS_BLOB)
+    _WEIGHTS_LOADED_PORT = None
+    w_len = len(WEIGHTS_BLOB) if WEIGHTS_BLOB is not None else 0
+    print(f"[INFO] 128-bit AXI4 mode enabled (axi_bytes=16, weights.bin={w_len}B)")
+
+
 def upload_memory_bytes(ser, base_addr: int, data: bytes):
     """Writes data into FPGA memory over UART 'W' command in 256-byte chunks."""
+    if AXI_BYTES > 1 and (len(data) % AXI_BYTES) != 0:
+        data = data + (b"\x00" * (AXI_BYTES - (len(data) % AXI_BYTES)))
     length = len(data)
     header = bytes([CMD_MEM_WRITE]) + struct.pack("<II", base_addr, length)
     ser.write(header)
@@ -579,7 +609,12 @@ def main():
                         help=f"UART port for the baseline and the UI default (default: {DEFAULT_PORT})")
     parser.add_argument("--save-results", default=None, metavar="JSON",
                         help="Write baseline logits/predictions to JSON")
+    parser.add_argument("--128", dest="axi_128", action="store_true",
+                        help="Use 128-bit AXI4 communication/weight alignment (tang-primer-20k-ddr3)")
     args = parser.parse_args()
+
+    if args.axi_128 or AXI_BYTES == 16:
+        enable_128bit_mode()
 
     baseline_port = None
     if args.selftest_only or not args.no_selftest:
