@@ -152,8 +152,8 @@ case class AddrGen2D[T <: Data](
   val linRowAddrReg     = Reg(UInt(addrW bits)) init (0)
   val nextLinRowAddrReg = Reg(UInt(addrW bits)) init (0)
 
-  // Effective row & tap state (1 mux step only, zero multipliers)
-  val isNextRow = active && (io.aPort.row =/= latchedRow)
+  // Effective row & tap state (GemmEngine advances row monotonically by +1, so LSB XOR == !=)
+  val isNextRow = active && (io.aPort.row(0) =/= latchedRow(0))
   val kIsZero   = io.aPort.kChunk === 0
 
   val effX           = Mux(isNextRow, nextXOutReg, xOutReg)
@@ -180,9 +180,19 @@ case class AddrGen2D[T <: Data](
     (ixSigned < 0) ||
     (ixSigned >= cmdReg.wIn.resize(coordW - 1).intoSInt)
 
-  // Multiplier-free address calculation (1 adder each for Conv2D and Linear)
-  val convAddr   = (effXyBaseAddr + effKAddrOff).resize(addrW)
-  val linearAddr = (effLinRowAddr + io.aPort.kChunk.resize(addrW)).resize(addrW)
+  // Multiplier-free address calculation: compute candidate sums in parallel with isNextRow/kIsZero mux selects
+  val convSumCurCur   = (xyBaseAddrReg + kAddrOffReg).resize(addrW)
+  val convSumCurZero  = (xyBaseAddrReg + kStartOffReg).resize(addrW)
+  val convSumNextCur  = (nextXyBaseAddrReg + kAddrOffReg).resize(addrW)
+  val convSumNextZero = (nextXyBaseAddrReg + kStartOffReg).resize(addrW)
+  val convAddr = Mux(
+    isNextRow,
+    Mux(kIsZero, convSumNextZero, convSumNextCur),
+    Mux(kIsZero, convSumCurZero, convSumCurCur)
+  )
+  val linSumCur  = (linRowAddrReg + io.aPort.kChunk.resize(addrW)).resize(addrW)
+  val linSumNext = (nextLinRowAddrReg + io.aPort.kChunk.resize(addrW)).resize(addrW)
+  val linearAddr = Mux(isNextRow, linSumNext, linSumCur)
 
   val effOob  = !cmdReg.isLinear && convOob
   val effAddr = Mux(cmdReg.isLinear, linearAddr, convAddr)
