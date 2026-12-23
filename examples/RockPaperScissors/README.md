@@ -24,12 +24,27 @@ Bundle: tang-primer-20k-ddr3, 1,500,000 baud, weights.bin = 648,832 B, DDR3 spil
 
 ## Quick Start
 
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -r examples/RockPaperScissors/requirements.txt
+Create and activate a virtual environment, then install dependencies:
 
+```bash
+python -m venv .venv
+```
+
+```bash
+source .venv/bin/activate  # Windows PowerShell: .\.venv\Scripts\Activate.ps1
+```
+
+```bash
+pip install -r examples/RockPaperScissors/requirements.txt
+```
+
+Flash the pre-compiled bitstream and run the live camera demo:
+
+```bash
 python cli/main.py flash examples/RockPaperScissors/top.fs --board tang-primer-20k-ddr3
+```
+
+```bash
 python examples/RockPaperScissors/live_webcam.py --fpga COM4 --camera 0
 ```
 
@@ -37,17 +52,32 @@ Press `R` (or pass `--record-mp4`) to record `demo.mp4`. Omit `--fpga COM4` to r
 
 ## Rebuild From `rps_int8.onnx`
 
-```powershell
+```bash
 python cli/main.py import examples/RockPaperScissors/rps_int8.onnx -o out/rps --calib calib_rps.npy --pack --package examples.RockPaperScissors --board tang-primer-20k-ddr3
+```
+
+```bash
 python cli/main.py build out/rps/Model.scala --board tang-primer-20k-ddr3 -o out/rps/hw
+```
+
+```bash
 python cli/main.py flash out/rps/hw/top.fs --board tang-primer-20k-ddr3
+```
+
+```bash
 python examples/RockPaperScissors/live_webcam.py --fpga COM4 --bundle out/rps --camera 0
 ```
 
 ## Retrain From Scratch (Optional)
 
-```powershell
+```bash
 python examples/RockPaperScissors/capture_rps.py --camera 0
+```
+
+```bash
 python examples/RockPaperScissors/train_rps.py
+```
+
+```bash
 python examples/RockPaperScissors/quantize_onnx.py
 ```
