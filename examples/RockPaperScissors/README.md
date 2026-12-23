@@ -6,14 +6,21 @@ Real-time hand gesture recognition (`empty`, `rock`, `paper`, `scissors`) and bo
 
 ## Model & Hardware Stats
 
-- Input: `64x64` grayscale (`I8`, `4,096 B`)
-- Network: 6 `Conv2d` (`4 -> 12 -> 16 -> 48 -> 64 -> 64`) + `MaxPool2d` + `Linear(1024 -> 128 -> 8)`
-- Output: `8` `I8` values (`[0..3]` class logits, `[4..7]` `[cx, cy, w, h] * 10`)
-- Bitstream (`tang-primer-20k-ddr3`, `27 MHz`, `1,500,000` baud):
-  - `12,823` LUT4 (`61.8%`), `6,528` FF (`42.0%`), `28` BSRAM (`60.9%`), `23` DSP (`47.9%`)
-  - Clocks: `48.71 MHz` SoC (`27 MHz`), `97.16 MHz` `io_pclk` (`75.94 MHz`), `623.83 MHz` `io_fclk` (`303.77 MHz`)
-  - Runtime bundle: `weights.bin` (`648,832 B`), `spill_bytes = 0`
-- Hardware test (`COM4`, 37 validation frames vs ORT `rps_int8.onnx`): `37/37` (`100%`), `75.6 ms` RTT (`13.2 FPS`)
+Input: 64x64 grayscale I8 (4,096 B) -> 6 Conv2d (4, 12, 16, 48, 64, 64) + MaxPool2d + Linear (1024 -> 128 -> 8) -> 8 I8 outputs (4 classes, 4 box * 10).  
+Bundle: tang-primer-20k-ddr3, 1,500,000 baud, weights.bin = 648,832 B, DDR3 spill = 0 B, hardware test (37 val frames): 37/37 (100%), 75.6 ms RTT (13.2 FPS).
+
+| Resource | Used | Capacity | Utilization |
+| :--- | :---: | :---: | :---: |
+| Logic (LUT4) | 12,823 | 20,736 | 61.8% |
+| Registers (FF) | 6,528 | 15,552 | 42.0% |
+| Block RAM (BSRAM) | 28 | 46 | 60.9% |
+| DSP (MULT) | 23 | 48 | 47.9% |
+
+| Clock Domain | Target | Max (nextpnr) | Margin |
+| :--- | :---: | :---: | :---: |
+| SoC (io_sys_clk) | 27.00 MHz | 48.71 MHz | +21.71 MHz |
+| DDR3 Bridge (io_pclk) | 75.94 MHz | 97.16 MHz | +21.22 MHz |
+| DDR3 PHY (io_fclk) | 303.77 MHz | 623.83 MHz | +320.06 MHz |
 
 ## Quick Start
 
