@@ -65,7 +65,7 @@ Source of truth: the `memory` block of each `boards/<slug>.json`
 table. Conventions: `onchip_words` (64-bit words) + `onchip_addr`
 (`imgBase`/`weightBase`, default `0x10000`/`0x20000`, cf. `nn/MemorySpec`),
 `ddr.present = false` until the external DRAM is pinned (`.cst`/`.xdc`),
-constrained and calibrated on silicon (see `docs/ddr_impl.md` Phase 5b).
+constrained and calibrated on silicon (see `archive/docs/ddr_impl.md` Phase 5b).
 
 | Board | On-chip | External DRAM |
 | :--- | :--- | :--- |
@@ -76,6 +76,6 @@ The same block is the future source for the resource planner: once
 `limits.bram` is expressed in usable bytes and `memory.ddr` carries effective
 bandwidth/latency, `spinalml build --board X` will derive the per-layer tiling
 from the board budget and fail fast on infeasible models — see
-[**tiling_resource_scaling.md**](tiling_resource_scaling.md) §9-10.
+[`tiling_resource_scaling.md`](../archive/docs/tiling_resource_scaling.md) §9-10.
 
 If you have verified SpinalML on a new board, please open a pull request with your board profile and reproduction steps!

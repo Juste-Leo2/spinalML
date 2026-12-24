@@ -5,7 +5,7 @@ This document outlines the strategic development milestones for **SpinalML**.
 SpinalML aims to enable efficient, cycle-accurate neural network execution on resource-constrained edge FPGAs and custom ASICs through high-level Scala/SpinalHDL descriptions.
 
 > [!NOTE]
-> For the exhaustive low-level engineering backlog and historical implementation log, refer to [**full_roadmap.md**](full_roadmap.md).
+> For historical low-level backlogs and implementation logs, see [`archive/docs/full_roadmap.md`](../archive/docs/full_roadmap.md).
 
 ---
 
@@ -87,4 +87,4 @@ flowchart TD
   - [ ] R1 — unified `Tiling` API on `Linear`/`MatmulOp` + `TilingPolicy`.
   - [ ] R2 — N then M axis implementation (bit-exact e2e, replica + formal).
   - [ ] R3 — board-driven planner: budget -> per-layer tiling, fail-fast, report.
-- See [**tiling_resource_scaling.md**](tiling_resource_scaling.md) for the vocabulary, the decomposition constraints (buffers, bandwidth, numeric order, framing) and the full phased plan.
+- See [`tiling_resource_scaling.md`](../archive/docs/tiling_resource_scaling.md) for the archived vocabulary, decomposition constraints, and phased plan.

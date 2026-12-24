@@ -218,7 +218,6 @@ Explore detailed guides in the [`docs/`](docs/) directory:
 - [**CLI Reference**](docs/cli.md): Commands for compilation, simulation, synthesis, formal verification, and flashing.
 - [**Project Structure & Architecture**](docs/project_structure.md): Repository layout, 3-layer hardware sandwich architecture, and verification framework.
 - [**Project Roadmap**](docs/roadmap.md): High-level architectural roadmap, ONNX ingestion, and edge SLM goals.
-- [**Full Technical Roadmap**](docs/full_roadmap.md): Complete phase-by-phase implementation plan and detailed checklist.
 - [**FPGA Board Roadmap**](docs/roadmap_board.md): Hardware compatibility matrix and community board support guidelines.
 - [**UART Bridge & Protocol**](docs/uart_bridge.md): Specifications for physical UART host communication and CSR bridges.
 - [**Application Examples**](examples/): Silicon-validated hardware projects, including the [Tang Primer 20K MNIST Accelerator](examples/Mnist/README.md).

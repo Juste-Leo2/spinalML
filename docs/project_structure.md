@@ -73,9 +73,7 @@ spinalML/
 │   ├── uart_bridge.md          # UART CSR protocol and packet framing
 │   ├── project_structure.md    # Repository layout and architecture (this file)
 │   ├── roadmap.md              # High-level strategic roadmap & milestones
-│   ├── full_roadmap.md         # Exhaustive engineering backlog and tracking
-│   ├── roadmap_board.md        # Hardware board compatibility matrix
-│   └── bugs/                   # Hardware post-mortems and bug reports
+│   └── roadmap_board.md        # Hardware board compatibility matrix
 │
 ├── examples/                   # End-to-end applications
 │   ├── Mnist/                  # Mixed-precision W4A8 CNN (Dataflow + unified Folded/Dataflow client)
