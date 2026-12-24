@@ -131,6 +131,54 @@ def _rule_const_fold_reshape(
     return False, []
 
 
+def _rule_const_fold_dequantize(
+    graph: SpinalIrGraph,
+    weights: Dict[str, np.ndarray],
+) -> Tuple[bool, List[str]]:
+    inits = _init_names(graph)
+    for i, node in enumerate(graph.nodes):
+        if node.op != "DequantizeLinear" or len(node.inputs) < 2:
+            continue
+        x_name, scale_name = node.inputs[0], node.inputs[1]
+        zp_name = node.inputs[2] if len(node.inputs) >= 3 and node.inputs[2] else None
+        if x_name not in inits or scale_name not in inits:
+            continue
+        if x_name not in weights or scale_name not in weights:
+            continue
+        if zp_name is not None and (zp_name not in inits or zp_name not in weights):
+            continue
+
+        arr = weights[x_name].astype(np.float32)
+        scale = weights[scale_name].astype(np.float32)
+        zp = weights[zp_name].astype(np.float32) if zp_name is not None else np.zeros((), dtype=np.float32)
+        if scale.size == 1:
+            scale = scale.reshape(())
+        elif scale.ndim == 1 and arr.ndim > 1:
+            axis = int(node.attrs.get("axis", 1))
+            if axis < 0:
+                axis += arr.ndim
+            bshape = [1] * arr.ndim
+            bshape[axis] = int(scale.shape[0])
+            scale = scale.reshape(bshape)
+        if zp.size == 1:
+            zp = zp.reshape(())
+        elif zp.ndim == 1 and arr.ndim > 1:
+            axis = int(node.attrs.get("axis", 1))
+            if axis < 0:
+                axis += arr.ndim
+            bshape = [1] * arr.ndim
+            bshape[axis] = int(zp.shape[0])
+            zp = zp.reshape(bshape)
+
+        folded = ((arr - zp) * scale).astype(np.float32)
+        out_name = node.outputs[0]
+        _set_initializer(graph, weights, out_name, folded, "FLOAT")
+        graph.nodes.pop(i)
+        _renumber_nodes(graph)
+        return True, [f"const_fold_dequantize: {node.name or out_name} -> initializer {list(folded.shape)}"]
+    return False, []
+
+
 # ---------------------------------------------------------------------------
 # Family 2: Static no-ops / shape normalization
 # ---------------------------------------------------------------------------
@@ -368,6 +416,14 @@ def _rule_normalize_conv_auto_pad(
 # ---------------------------------------------------------------------------
 
 CANONICALIZE_RULES: List[CanonicalizeRule] = [
+    CanonicalizeRule(
+        name="const_fold_dequantize",
+        family="constant_folding",
+        source_ops=("DequantizeLinear",),
+        target="initializer",
+        preconditions="Quantized tensor, scale, and optional zero_point are static initializers",
+        apply=_rule_const_fold_dequantize,
+    ),
     CanonicalizeRule(
         name="const_fold_reshape",
         family="constant_folding",

@@ -1,0 +1,10 @@
+numpy
+opencv-python
+pillow
+pyserial
+onnxruntime
+# Optional (for dataset capture / PyTorch retraining):
+# torch
+# mediapipe
+# onnx
+# onnxscript

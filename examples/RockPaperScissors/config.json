@@ -1,0 +1,43 @@
+{
+  "format": "spinalml/v1",
+  "generator": "spinalML",
+  "model_name": "rps_int8",
+  "engine": "gemm_folded",
+  "target": "tang-primer-20k-ddr3",
+  "artifacts": {
+    "bitstream": "rps_int8.fs",
+    "weights": "weights.bin"
+  },
+  "memory": {
+    "axi_data_bits": 128,
+    "img_base_addr": "0x00010000",
+    "weight_base_addr": "0x00020000",
+    "weight_bytes": 648832,
+    "spill_base_addr": "0x00000000",
+    "spill_bytes": 0
+  },
+  "uart": {
+    "protocol_version": 1,
+    "baudrate": 1500000
+  },
+  "io": {
+    "input": {
+      "shape": [64, 64, 1],
+      "layout": "HWC",
+      "dtype": "I8",
+      "scale": 1.0,
+      "zero_point": 0,
+      "bytes": 4096
+    },
+    "output": {
+      "shape": [1, 8],
+      "dtype": "I8",
+      "scale": 0.08723655460387703,
+      "zero_point": 0,
+      "bytes": 8
+    }
+  },
+  "csr_init": {
+    "dequant_scale_0x30": null
+  }
+}
