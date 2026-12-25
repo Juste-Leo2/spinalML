@@ -157,7 +157,7 @@ def extract_yosys_resources(synth_json_path: Path, top_module: str) -> Dict[str,
 
         for _, c_info in cells.items():
             ctype = c_info.get("type", "")
-            if ctype in ("LUT1", "LUT2", "LUT3", "LUT4", "SB_LUT4") or ctype.startswith("LUT"):
+            if ctype in ("LUT1", "LUT2", "LUT3", "LUT4", "SB_LUT4") or ctype.startswith("LUT") or ctype == "ALU":
                 res["LUT4"] += 1
             elif ctype.startswith("DFF") or ctype.startswith("FD") or ctype.startswith("SB_DFF"):
                 res["FF"] += 1
@@ -166,7 +166,7 @@ def extract_yosys_resources(synth_json_path: Path, top_module: str) -> Dict[str,
             elif "MULT" in ctype or "DSP" in ctype:
                 res["DSP"] += 0.5 if ctype == "MULT9X9" else 1
 
-        res["DSP"] = int(res["DSP"])
+        res["DSP"] = int(round(res["DSP"]))
     except Exception:
         pass
 
@@ -356,17 +356,17 @@ def render_resource_table(title: str, board_cfg: Dict[str, Any], resources: Dict
         ("DSP (MULT)", resources.get("DSP", resources.get("MULT", 0)), limits.get("dsp", 0)),
     ]
 
-    table = Table(title=title, show_header=True, header_style="bold magenta")
-    table.add_column("Resource", style="cyan", width=18)
-    table.add_column("Used", justify="right", width=10)
-    table.add_column("Capacity", justify="right", width=10)
-    table.add_column("Utilization", width=22)
-    table.add_column("Status", justify="center", width=8)
+    table = Table(title=title, show_header=True, header_style="bold magenta", padding=(0, 1))
+    table.add_column("Resource", style="cyan", no_wrap=True)
+    table.add_column("Used", justify="right", no_wrap=True)
+    table.add_column("Capacity", justify="right", no_wrap=True)
+    table.add_column("Utilization", no_wrap=True)
+    table.add_column("Status", justify="center", no_wrap=True)
 
     for name, used, cap in rows:
         if cap > 0:
             pct = (used / cap) * 100
-            bar = format_progress_bar(used, cap)
+            bar = format_progress_bar(used, cap, width=8)
             if pct > 100:
                 status = "[bold red]OVER[/bold red]"
             elif pct > 85:
@@ -410,12 +410,12 @@ def check_synth_limits(board_cfg: Dict[str, Any], resources: Dict[str, int], ign
 
 def render_clock_table(clocks: List[Dict[str, Any]], fallback_target_mhz: float) -> None:
     """Renders target vs achieved Fmax for every clock domain reported by nextpnr."""
-    clk_table = Table(title="Clock Timing Summary", show_header=True, header_style="bold blue")
-    clk_table.add_column("Clock", style="cyan")
-    clk_table.add_column("Target (MHz)", justify="right", width=14)
-    clk_table.add_column("Fmax (MHz)", justify="right", width=12)
-    clk_table.add_column("Slack (MHz)", justify="right", width=13)
-    clk_table.add_column("Status", justify="center", width=8)
+    clk_table = Table(title="Clock Timing Summary (MHz)", show_header=True, header_style="bold blue", padding=(0, 1))
+    clk_table.add_column("Clock", style="cyan", no_wrap=True)
+    clk_table.add_column("Target", justify="right", no_wrap=True)
+    clk_table.add_column("Fmax", justify="right", no_wrap=True)
+    clk_table.add_column("Slack", justify="right", no_wrap=True)
+    clk_table.add_column("Status", justify="center", no_wrap=True)
 
     for clk in clocks:
         target = clk.get("constraint")
@@ -745,24 +745,19 @@ def _execute_yosys_synthesis(
 
 
 def _prepare_sdc_constraints(default_sdc: Path, hw_build_dir: Path, in_clk_hz: int, soc_clk_hz: int) -> Path:
-    """Renders an out-dir .sdc matching the active host PLL target frequency (or omits host_clk when bypassed)."""
-    lines = default_sdc.read_text(encoding="utf-8").splitlines()
-    out_lines: List[str] = []
-    need_host_clk = soc_clk_hz != in_clk_hz
-    soc_period_ns = 1000.0 / (soc_clk_hz / 1_000_000.0)
-    host_clk_line = f"create_clock -name host_clk -period {soc_period_ns:.3f} [get_nets hostPll.io_clkout]"
-    replaced = False
+    """Renders an out-dir .sdc combining fixed board PLL clocks with sys_clk / host_clk from board JSON / --clk."""
+    in_period_ns = 1000.0 / (in_clk_hz / 1_000_000.0)
+    out_lines: List[str] = [
+        f"create_clock -name sys_clk -period {in_period_ns:.3f} [get_nets ddr3.io_sys_clk]",
+    ]
+    if soc_clk_hz != in_clk_hz:
+        soc_period_ns = 1000.0 / (soc_clk_hz / 1_000_000.0)
+        out_lines.append(f"create_clock -name host_clk -period {soc_period_ns:.3f} [get_nets hostPll.io_clkout]")
 
-    for line in lines:
-        if "host_clk" in line:
-            if need_host_clk and not replaced:
-                out_lines.append(host_clk_line)
-                replaced = True
+    for line in default_sdc.read_text(encoding="utf-8").splitlines():
+        if "create_clock" in line and ("-name sys_clk" in line or "-name host_clk" in line):
             continue
         out_lines.append(line)
-
-    if need_host_clk and not replaced:
-        out_lines.append(host_clk_line)
 
     target_sdc = hw_build_dir / "constraints.sdc"
     target_sdc.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
