@@ -31,7 +31,8 @@ object FoldedInstrCodec {
     val engineCfg = prof.engineCfg
     val addrCfg   = prof.addrCfg
     val sramAddrW = log2Up(prof.sramAWords max 2)
-    val ddrOffW   = log2Up((plan.totalBlobBytes max plan.totalSpillBytes max 64) + 1)
+    val inputBytes = if (plan.inputInDdr) plan.inputWords * ((engineCfg.macK * prof.elemBits) / 8) else 0
+    val ddrOffW   = log2Up((plan.totalBlobBytes max plan.totalSpillBytes max inputBytes max 64) + 1)
     val (mTotW, nTotW, totalChunksW, kTilesW) = gemmLoopWidths(plan)
 
     Seq(
@@ -220,6 +221,7 @@ object FoldedInstrCodec {
         defaults("cChunks")      = cf.cChunks
       case sp: DmaSpillPassDesc =>
         defaults("opcode")       = if (sp.isStore) FoldedOpcode.DMA_STORE_A else FoldedOpcode.DMA_LOAD_A
+        defaults("vpuSubOp")     = b(sp.usePrimaryDdr)
         defaults("aBaseWord")    = sp.sramBaseWord
         defaults("wDdrOffset")   = sp.ddrOffsetBytes
         defaults("totalWords")   = sp.numWords

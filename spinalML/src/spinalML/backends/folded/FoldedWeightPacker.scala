@@ -40,10 +40,13 @@ object FoldedWeightPacker {
     val blob     = new Array[Byte](totalBlobBytes max axiBytes)
     val writer   = new ByteWriter(blob)
 
+    val seenGemmOffsets = scala.collection.mutable.HashSet[Int]()
     for (pass <- passes) pass match {
       case g: GemmPassDesc =>
-        val p = paramsByLayer.getOrElse(g.srcLayerIdx, FoldedLayerParams())
-        packGemmPass(writer, g, p, hwProfile, axiBytes)
+        if (seenGemmOffsets.add(g.wDdrOffsetBytes)) {
+          val p = paramsByLayer.getOrElse(g.srcLayerIdx, FoldedLayerParams())
+          packGemmPass(writer, g, p, hwProfile, axiBytes)
+        }
       case rn: RowNormPassDesc if rn.isLayerNorm =>
         val p = paramsByLayer.getOrElse(rn.srcLayerIdx, FoldedLayerParams())
         packLayerNormPass(writer, rn, p, hwProfile, axiBytes)

@@ -731,13 +731,16 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
             inElemSub := 0; inChanCnt := 0; inSubK := 0; inElemDone := 0
             inWordBuf.foreach(_ := 0)
           }
-          goto(stateLoadInput)
+          if (plan.inputInDdr) goto(stateFetchInstr) else goto(stateLoadInput)
         }
       }
     }
 
     val stateLoadInput: State = new State {
       whenIsActive {
+        if (plan.inputInDdr) {
+          goto(stateFetchInstr)
+        } else {
         val targetWords = U(plan.inputWords, sramAddrW + 1 bits)
         when(!io.loadFromDdr) {
           io.inStream.ready := cntA < targetWords.resized
@@ -846,6 +849,7 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
               }
             }
           }
+        }
         }
       }
     }
@@ -1725,8 +1729,9 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
         val total32     = (targetWords * U(a32PerWord)).resize(20 bits)
         val totalBeats  = ((total32 +^ U(axiChunksPerBeat - 1)) / U(axiChunksPerBeat)).resize(17 bits)
         when(spillStorePhase === 0) {
+          val baseDdr = Mux(instrReg.vpuSubOp(0), io.outputDdrAddr, io.spillDdrAddr)
           axiWriter.io.cmd.valid         := True
-          axiWriter.io.cmd.payload.addr  := (io.spillDdrAddr + instrReg.wDdrOffset.resize(axiConfig.addressWidth))
+          axiWriter.io.cmd.payload.addr  := (baseDdr + instrReg.wDdrOffset.resize(axiConfig.addressWidth))
           axiWriter.io.cmd.payload.beats := totalBeats
           when(axiWriter.io.cmd.fire) { spillStorePhase := 1 }
         } elsewhen(spillStorePhase === 1) {
@@ -1796,8 +1801,9 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
         val total32    = (instrReg.totalWords * U(a32PerWord)).resize(20 bits)
         val totalBeats = ((total32 +^ U(axiChunksPerBeat - 1)) / U(axiChunksPerBeat)).resize(17 bits)
         when(spillLoadPhase === 0) {
+          val baseDdr = Mux(instrReg.vpuSubOp(0), io.inputDdrAddr, io.spillDdrAddr)
           axiReader.io.cmd.valid         := !rBufValid
-          axiReader.io.cmd.payload.addr  := (io.spillDdrAddr + instrReg.wDdrOffset.resize(axiConfig.addressWidth))
+          axiReader.io.cmd.payload.addr  := (baseDdr + instrReg.wDdrOffset.resize(axiConfig.addressWidth))
           axiReader.io.cmd.payload.beats := totalBeats
           when(axiReader.io.cmd.fire) { spillLoadPhase := 1 }
         } otherwise {
