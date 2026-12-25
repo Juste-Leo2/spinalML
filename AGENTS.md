@@ -1,82 +1,60 @@
 # AGENTS.md
 
-Practical instructions for AI coding agents working in **SpinalML**.
+Instructions for AI coding agents working on **SpinalML**.
 
----
+> This project is under active development: some existing areas do not yet strictly follow every rule below. Do not trigger unrequested global refactors outside your task scope.
 
-## 1. Environment & Commands
+## Behavior
 
-Always run commands from the **repository root** (`spinalML/`).
+- You may run `git commit` and `git push`.
+- **Never generate Pull Request descriptions from scratch.**
+  - You may suggest a fitting PR title and explain the changes made to the user (this restriction applies only to the description).
+  - The user writes the PR description in their native language; your role is only to translate and lightly rephrase it for clarity, keeping Markdown formatting minimal.
+- If a change is large or spans multiple areas of the codebase, recommend splitting it into smaller commits/PRs. The user has the final say.
+- Run regression tests covering the modified files (Scala, formal, and/or Python as appropriate).
+- Never report tests, builds, or hardware metrics as passing unless you actually ran them after your last edit and observed the output.
 
-- **Stack**: Scala `2.12.18` + SpinalHDL `1.15.0` via Mill `1.1.8` (`build.mill`); Python `3.12` managed automatically by `uv` at `~/.spinalml_tools/.venv`; custom OSS CAD Suite (Verilator `5.053`, Yosys, `nextpnr`, SymbiYosys, `openFPGALoader`) configured in [`cli/config.json`](cli/config.json).
-- **Never `pip install` into system Python.** `cli/main.py` auto-reexecs inside `~/.spinalml_tools/.venv`. For direct Python test runs (`pytest`), invoke `~/.spinalml_tools/.venv/Scripts/python.exe` (Windows) or `~/.spinalml_tools/.venv/bin/python` (Linux/macOS).
-- **Never inherit `PYTHONHOME`** into subprocesses running OSS CAD Suite scripts.
+## Coding Conventions
 
-### Choosing the Right Verification Command
-Run fast targeted checks first; only run heavy whole-repo suites when touching shared RTL:
+- Prefer reusable functions and classes over duplicated logic.
+- Keep comments minimal and avoid numbered step comments. Only comment on what the code itself does not show: overall intent, non-obvious links to other modules, or non-trivial data handling.
+- Keep code modular with low complexity, no cyclic dependencies, and no imports from `spinalML/test/**` inside `spinalML/src/**`. Running Sentrux is optional as long as these principles are respected.
+- For large RTL buffers, use `Mem` with synchronous reads (`readSync`, never `readAsync`) so FPGA tools infer BRAM instead of LUTRAM.
 
-- **ONNX bridge / CLI Python (`cli/`, `tests/onnx/`, `tests/cli/`)**:
-  ```bash
-  <managed-venv-python> -m pytest tests/onnx/ tests/cli/ -v
-  ```
-- **Single Scala model or test**:
-  ```bash
-  python cli/main.py test <path/to/ModelOrTest.scala>
-  ```
-- **Full verification suites** (slow — formal/tiling suites can take many minutes):
-  ```bash
-  python cli/main.py test-all          # ScalaTest + Verilator
-  python cli/main.py test-all-oracle   # PyTorch CPU oracle comparisons
-  python cli/main.py test-all-formal   # SymbiYosys formal proofs
-  ```
-- **Synthesis / PnR / Bitstream**:
-  ```bash
-  python cli/main.py build <Model.scala> --board tang-primer-20k [--synth-only | --pnr-only]
-  ```
-  *(Use `python cli/main.py -h` / `-a` for the full command list.)*
+## Environment & Commands
 
----
+Always run commands from the repository root (`spinalML/`).
 
-## 2. Architecture Boundaries (Hard Rules)
+- Prefer the CLI (`python cli/main.py`): Python 3 alone is enough; it automatically provisions the toolchain and manages `~/.spinalml_tools/.venv`.
+- You may install extra packages into `~/.spinalml_tools/.venv` using the `uv` binary inside `~/.spinalml_tools`. Do **not** modify the system Python or OSS CAD Suite's Python environment (unless strictly required by that environment).
 
-Respect the 3-layer separation described in [`docs/project_structure.md`](docs/project_structure.md):
+Common commands:
 
-1. **Layer 1 (`spinalML/src/spinalML/{nn,backends,ops,layers,activations,poolings,dtypes,attention,arithmetic,utils}`)**:
-   - Pure, vendor-agnostic SpinalHDL RTL. **Zero** vendor macros (no Gowin/Xilinx/Lattice blackboxes here).
-2. **Layer 2 (`spinalML/src/spinalML/memory/`)**:
-   - **DO NOT modify `spinalML/src/spinalML/memory/ddr3/`** unless explicitly asked by the user — it mirrors an external DDR3 IP instantiation contract.
-3. **Layer 3 (`spinalML/src/spinalML/io/`, `boards/`)**:
-   - SoC wrappers (`UartSoC`, `TangPrimer20kDdr3SoC`), host PLL, UART bridge, and board JSON/constraint profiles.
-4. **Sentrux Rules (`.sentrux/rules.toml`)**:
-   - Keep `max_cycles = 0`, `no_god_files = true`, cyclomatic complexity `<= 30`, and **never** import `spinalML/test/**` from `spinalML/src/**`.
-5. **Archive (`archive/`)**:
-   - Historical reference only. Do not treat `archive/` files as active specifications or APIs, and do not modify them during normal feature/bug work.
+```bash
+python cli/main.py -a                               # full command list
+python cli/main.py test <path/ModelOrTest.scala>    # targeted Verilator simulation
+python cli/main.py test-all -k "test-name"          # filtered ScalaTest suite
+python cli/main.py test-all-formal -k "test-name"   # SymbiYosys formal proofs
+python cli/main.py test-all-oracle -k "test-name"   # PyTorch CPU oracle comparison
+```
 
----
+For Python tests (`cli/`, `tests/onnx/`, `tests/cli/`), run `pytest` via `~/.spinalml_tools/.venv/Scripts/python.exe` (Windows) or `~/.spinalml_tools/.venv/bin/python` (Linux/macOS).
 
-## 3. Domain Rules & Common Pitfalls
+## Project Layout
 
-- **BRAM inference**: large tensor/tile buffers MUST use `Mem` with synchronous reads (`readSync`). Using `readAsync` forces distributed LUTRAM and destroys Fmax.
-- **`GemmFolded` vs `Dataflow`**:
-  - `backends/folded/` (`GemmFoldedEngine`, `FoldedPlanner.scala`) time-multiplexes layers.
-  - Even with DDR3 active, intermediate layer inputs/outputs currently pass through on-chip `sramA` (BSRAM) via a non-compacting first-fit `SramArena`. Watch the `46` BSRAM limit on GW2A-18C (see [`docs/rps_64x64_limits_feedback_2026-12-23.md`](docs/rps_64x64_limits_feedback_2026-12-23.md)).
-- **Rounding & Numerics**:
-  - Default rounding is Round-Nearest-Even (RNE; see [`docs/rounding_policy.md`](docs/rounding_policy.md)).
-  - Keep Scala RTL bit-exact with `ModelReplica` / software goldens for integer/W4A8 pipelines.
-- **ONNX Bridge (`cli/spinalml_cli/onnx_bridge/`)**:
-  - Static QDQ weight/bias `DequantizeLinear` nodes are constant-folded in `canonicalize.py`; quantized per-channel ORT QDQ models require opset `>= 13`.
-  - Keep real regression coverage in [`tests/onnx/test_onnx_bridge.py`](tests/onnx/test_onnx_bridge.py) (fixture `tests/onnx/fixtures/mnist-12.onnx`) passing.
-- **Board Profiles (`boards/*.json`)**:
-  - `tang-primer-20k.json` targets `40.5 MHz` (`GowinHostPll`) and `1.5 Mbaud` UART; `tang-primer-20k-ddr3.json` targets `27 MHz` host + `75.94 MHz` DDR3 `pclk` with `--placer-heap-timingweight 4 --placer-heap-critexp 1 --router router2 --seed 1`.
-  - Do not change board clocks, baud rates, or `nextpnr` placer/router tuning without full P&R timing verification and hardware re-validation.
-- **Bitstreams & Weights**:
-  - `.gitignore` keeps `!examples/**/weights.bin` tracked.
-  - Never overwrite checked-in `examples/*/top.fs` with untested builds; when hardware-flashing Tang Primer 20K SRAM during validation, flash twice to eliminate stale SRAM configuration issues.
-
----
-
-## 4. Truthfulness & Change Hygiene
-
-- Keep edits minimal, modular, and scoped to the task.
-- Never report tests, P&R utilization, Fmax, or hardware runs as passing unless you ran them after your final edit and observed the exact numbers in tool output (`pnr_report.json`, pytest/Mill logs, serial output).
-- Do not fabricate metrics, skip failing assertions, or modify `.sentrux/` rules to bypass checks.
+- **Generic core (portable across FPGAs/ASICs)**:
+  `spinalML/src/spinalML/{nn, backends, ops, layers, activations, poolings, dtypes, attention, arithmetic, utils}/`
+  Corresponding tests live in `spinalML/test/` and formal specs in `spinalML/test/symbolicTest/`.
+- **Memory**:
+  `spinalML/src/spinalML/memory/` holds generic memory blocks and adapters (`BramAdapter`, `DdrAdapter`, `DMAReader`, etc.).
+  Exception: `spinalML/src/spinalML/memory/ddr3/` is the Tang Primer 20K (Gowin GW2A) DDR3 controller/PHY — do not modify it unless explicitly asked.
+- **SoC integration & vendor primitives**:
+  `spinalML/src/spinalML/io/` (`UartSoC`, `TangPrimer20kDdr3SoC`, UART bridge, host PLL) and `spinalML/src/spinalML/primitives/`.
+- **Board profiles & constraints**:
+  `boards/` holds one JSON profile per configuration (typically one without DRAM and one with DRAM), preconfigured for AI inference. Do not alter clocks, baud rates, or `nextpnr` flags without P&R and hardware re-validation.
+  `boards/constraints/` holds physical pin/timing constraints (format depends on the FPGA: `.cst`, `.sdc`, `.xdc`, `.lpf`, etc.).
+- **Other directories**:
+  - `tests/`: `cli/`, `onnx/`, `oracle/`, and `universal/` tests (used by `python cli/main.py test <file.scala>`).
+  - `cli/`: Python CLI implementation (`onnx_bridge`, build/flash/test runners).
+  - `examples/`: validated end-to-end demos (do not overwrite `examples/*/top.fs` with untested builds).
+  - `archive/`: historical development files — do not treat them as active specs or modify them.
