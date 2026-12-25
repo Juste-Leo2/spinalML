@@ -6,7 +6,7 @@ Thanks for wanting to contribute! SpinalML is an experimental project under acti
 
 ## 1. Before You Start (Avoid Duplicate Work)
 
-The most useful contributions fix a **real bug** or address a **concrete gap** (see [`docs/roadmap.md`](docs/roadmap.md) and [`docs/roadmap_board.md`](docs/roadmap_board.md)).
+The most useful contributions fix a **real bug** or address a **concrete gap** (see [`docs/roadmap.md`](docs/roadmap.md) and [`docs/roadmap_board.md`](docs/roadmap_board.md)). Right now development focus is on the **`GemmFolded` engine** (`backends/folded/`) rather than the spatial dataflow engine (`backends/dataflow/`), due to FPGA resource limits.
 
 - **Open an issue first** for anything beyond a tiny targeted fix (typos, docs tweaks, or ~5-10 lines): check existing issues and open a short one explaining what you plan to work on, so we don't accidentally implement the same thing twice.
 - **Keep the issue simple and human**: write it in your own words to explain the goal clearly. AI translation or light rephrasing is fine, as long as Markdown formatting stays minimal.

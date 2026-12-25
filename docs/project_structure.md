@@ -67,7 +67,6 @@ spinalML/
 │
 ├── docs/                       # Technical documentation
 │   ├── getting_started.md      # Beginner guide: tensors, streams, basic layers
-│   ├── HighLevelTutorial.md    # PyTorch-like API, quantization, and DAG topologies
 │   ├── opsDocs.md              # Operations and LayerSpec API reference
 │   ├── uart_bridge.md          # UART CSR protocol and packet framing
 │   ├── project_structure.md    # Repository layout and architecture (this file)

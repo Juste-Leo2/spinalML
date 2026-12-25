@@ -54,7 +54,7 @@ flowchart LR
 
 ### Option A: Standalone CLI Binary (Recommended)
 
-Single-file executables for **Windows**, **Linux (x64 & ARM64)**, and **macOS** are available on [**GitHub Releases**](https://github.com/Juste-Leo2/spinalML/releases) (requires ~2–3 GB free disk space; tools are auto-provisioned into `~/.spinalml_tools` on first run).
+Single-file executables for **Windows**, **Linux (x64 & ARM64)**, and **macOS** are available on [**GitHub Releases**](https://github.com/Juste-Leo2/spinalML/releases) (requires ~2-3 GB free disk space; tools are auto-provisioned into `~/.spinalml_tools` on first run).
 
 ```bash
 # Download a sample model (no git clone required)
@@ -75,7 +75,7 @@ spinalml flash --board tang-primer-20k
 
 ### Option B: From Source (Development)
 
-Requires **Python 3** — `cli/main.py` automatically bootstraps `uv`, Mill, and the open-source EDA toolchain on first run. Run `python cli/main.py -h` (or `spinalml -h`) for all commands and options.
+Requires **Python 3** - `cli/main.py` automatically bootstraps `uv`, Mill, and the open-source EDA toolchain on first run. Run `python cli/main.py -h` (or `spinalml -h`) for all commands and options.
 
 ```bash
 git clone https://github.com/Juste-Leo2/spinalML.git
@@ -113,18 +113,17 @@ SpinalML generates vendor-agnostic RTL. Adding a new board only requires a JSON 
 
 Core guides in [`docs/`](docs/):
 
-- [**Getting Started**](docs/getting_started.md) — Core concepts, tensors, streams, and first hardware layers.
-- [**High-Level Tutorial**](docs/HighLevelTutorial.md) — PyTorch-like `Accelerator` API, quantization, and DAG topologies.
-- [**Operations Reference**](docs/opsDocs.md) — Supported hardware operations and layers.
-- [**Project Structure**](docs/project_structure.md) — Repository layout and 3-layer hardware architecture.
-- [**UART Bridge Protocol**](docs/uart_bridge.md) — Physical UART framing and CSR map.
-- [**Project Roadmap**](docs/roadmap.md) & [**Board Roadmap**](docs/roadmap_board.md) — Upcoming milestones and board targets.
+- [**Getting Started**](docs/getting_started.md) - Core concepts, tensors, streams, and first hardware layers.
+- [**Operations Reference**](docs/opsDocs.md) - Supported hardware operations and layers.
+- [**Project Structure**](docs/project_structure.md) - Repository layout and 3-layer hardware architecture.
+- [**UART Bridge Protocol**](docs/uart_bridge.md) - Physical UART framing and CSR map.
+- [**Project Roadmap**](docs/roadmap.md) & [**Board Roadmap**](docs/roadmap_board.md) - Upcoming milestones and board targets.
 
 ---
 
 ## Contributing
 
-Board ports, hardware operators, toolchain improvements, demos, and doc fixes are all welcome — check [**CONTRIBUTING.md**](CONTRIBUTING.md).
+Board ports, hardware operators, toolchain improvements, demos, and doc fixes are all welcome - check [**CONTRIBUTING.md**](CONTRIBUTING.md).
 
 ---
 
