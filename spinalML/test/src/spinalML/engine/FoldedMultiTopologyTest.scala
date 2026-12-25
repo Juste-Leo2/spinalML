@@ -89,8 +89,8 @@ class FoldedMultiTopologyTest extends AnyFunSuite {
     val plan = FoldedPlanner.planGraph(I8(), graph, paramsMap, engCfg, axiCfg.dataWidth)
     assert(plan.hwProfile.needSpillDma, "Expected SRAM_A spill to trigger")
     assert(plan.totalSpillBytes > 0, s"Expected positive totalSpillBytes, got ${plan.totalSpillBytes}")
-    assert(plan.passes.exists { case DmaSpillPassDesc(true, _, _, _) => true; case _ => false }, "Missing spill store pass")
-    assert(plan.passes.exists { case DmaSpillPassDesc(false, _, _, _) => true; case _ => false }, "Missing spill reload pass")
+    assert(plan.passes.exists { case DmaSpillPassDesc(true, _, _, _, _) => true; case _ => false }, "Missing spill store pass")
+    assert(plan.passes.exists { case DmaSpillPassDesc(false, _, _, _, _) => true; case _ => false }, "Missing spill reload pass")
 
     val blob    = plan.buildWeightBlob(paramsMap, axiCfg.dataWidth)
     val memSpec = MemorySpec(capacityBytes = Some(1L << 20), spillBase = Some(0x80000L))

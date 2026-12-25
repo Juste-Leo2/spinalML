@@ -32,7 +32,8 @@ case class EngineConfig(
   numEngines: Int = 1,
   pruneUnusedOps: Boolean = true,
   rounding: RoundingMode = RoundingConfig.current,
-  dspConfig: DspConfig = DspConfig.default
+  dspConfig: DspConfig = DspConfig.default,
+  spatialTiling: Boolean = false
 ) {
   require(macN >= 1, s"EngineConfig: macN=$macN must be >= 1")
   require(macK >= 1 && isPow2(macK), s"EngineConfig: macK=$macK must be a power of 2")
@@ -76,7 +77,8 @@ object EngineConfig {
       numEngines: Int = 1,
       pruneUnusedOps: Boolean = true,
       rounding: RoundingMode = RoundingConfig.current,
-      dspConfig: DspConfig = DspConfig.default
+      dspConfig: DspConfig = DspConfig.default,
+      spatialTiling: Boolean = false
     ): EngineConfig = EngineConfig(
       mode = EngineMode.GemmFolded,
       macN = macN,
@@ -87,7 +89,8 @@ object EngineConfig {
       numEngines = numEngines,
       pruneUnusedOps = pruneUnusedOps,
       rounding = rounding,
-      dspConfig = dspConfig
+      dspConfig = dspConfig,
+      spatialTiling = spatialTiling
     )
 
     /** Minimal GW2A-18 (Tang Primer 20K) preset: 16 MACs/cycle, 24 KiB on-chip SRAM. */

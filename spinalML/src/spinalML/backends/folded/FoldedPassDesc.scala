@@ -110,7 +110,8 @@ case class DmaSpillPassDesc(
   isStore: Boolean, // true: SRAM_A -> DDR; false: DDR -> SRAM_A
   sramBaseWord: Int,
   ddrOffsetBytes: Int,
-  numWords: Int
+  numWords: Int,
+  usePrimaryDdr: Boolean = false // false: spillDdrAddr; true: inputDdrAddr (load) / outputDdrAddr (store)
 ) extends FoldedPassDesc
 
 case class ConcatPassDesc(
