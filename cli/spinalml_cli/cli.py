@@ -728,7 +728,8 @@ def build(
     baud: Optional[int] = typer.Option(None, "--baud", help="UART baudrate override when compiling .scala (default: from board or 115200)"),
     no_dsp: bool = typer.Option(False, "--no-dsp", help="Disable hardware DSP block inference in synthesis (forces all arithmetic to LUTs)"),
     rounding: Optional[str] = typer.Option(None, "--rounding", help="Narrowing rounding policy for elaboration: 'rne' (default, unbiased) or 'trunc' (legacy bit-exact). If omitted, SPINALML_ROUNDING is kept, then RNE"),
-    engine: Optional[str] = typer.Option(None, "--engine", help="Engine execution mode override ('dataflow', 'folded-compact', 'folded-fast')")
+    engine: Optional[str] = typer.Option(None, "--engine", help="Engine execution mode override ('dataflow', 'folded-compact', 'folded-fast')"),
+    ignore_limits: bool = typer.Option(False, "--ignore-limits", help="Proceed to nextpnr even if Yosys BRAM/DSP estimates exceed board capacity")
 ):
     """
     Synthesize, place & route and package FPGA bitstream (Yosys -> nextpnr -> gowin_pack).
@@ -753,7 +754,8 @@ def build(
         baud_override=baud,
         no_dsp=no_dsp,
         rounding=rounding,
-        engine=engine
+        engine=engine,
+        ignore_limits=ignore_limits
     )
     if code != 0:
         raise typer.Exit(code=code)

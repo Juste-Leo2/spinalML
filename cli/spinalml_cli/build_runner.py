@@ -130,6 +130,14 @@ def filter_unique_verilog_files(v_files: List[Path], top_module: str) -> List[Pa
 
     return selected if selected else v_files
 
+BRAM_CELL_TYPES = frozenset({
+    "DP", "DPB", "DPX9", "DPX9B",
+    "SP", "SPX9", "SPX9B",
+    "SDP", "SDPB", "SDPX9", "SDPX9B",
+    "pROM", "pROMX9", "BSRAM",
+    "SB_RAM40_4K", "DP16KD", "RAMB18E1", "RAMB36E1",
+})
+
 def extract_yosys_resources(synth_json_path: Path, top_module: str) -> Dict[str, int]:
     """
     Extracts cell utilization from Yosys JSON netlist (synth.json).
@@ -147,26 +155,16 @@ def extract_yosys_resources(synth_json_path: Path, top_module: str) -> Dict[str,
         top_data = modules.get(top_module) or modules.get(f"\\{top_module}") or (list(modules.values())[0] if modules else {})
         cells = top_data.get("cells", {})
 
-        for c_name, c_info in cells.items():
+        for _, c_info in cells.items():
             ctype = c_info.get("type", "")
-            # LUTs
             if ctype in ("LUT1", "LUT2", "LUT3", "LUT4", "SB_LUT4") or ctype.startswith("LUT"):
                 res["LUT4"] += 1
-            # FFs (DFF, DFFE, DFFR, DFFRE, DFFS, DFFSE, etc.)
             elif ctype.startswith("DFF") or ctype.startswith("FD") or ctype.startswith("SB_DFF"):
                 res["FF"] += 1
-            # BRAMs (DPB, SP, SDPB, BSRAM, etc.)
-            elif ctype in ("DPB", "SP", "SDPB", "BSRAM", "RAM16SDP4") or "RAM" in ctype:
-                if ctype in ("DPB", "SP", "SDPB", "BSRAM"):
-                    res["BRAM"] += 1
-            # DSPs (MULT18X18, MULT9X9, DSP, etc.)
+            elif ctype in BRAM_CELL_TYPES:
+                res["BRAM"] += 2 if ctype == "RAMB36E1" else 1
             elif "MULT" in ctype or "DSP" in ctype:
-                if ctype == "MULT18X18":
-                    res["DSP"] += 1
-                elif ctype == "MULT9X9":
-                    res["DSP"] += 0.5
-                else:
-                    res["DSP"] += 1
+                res["DSP"] += 0.5 if ctype == "MULT9X9" else 1
 
         res["DSP"] = int(res["DSP"])
     except Exception:
@@ -174,15 +172,16 @@ def extract_yosys_resources(synth_json_path: Path, top_module: str) -> Dict[str,
 
     return res
 
-def extract_pnr_resources(pnr_report_path: Path) -> Tuple[Dict[str, int], Optional[float]]:
+def extract_pnr_resources(pnr_report_path: Path) -> Tuple[Dict[str, int], Optional[float], List[Dict[str, Any]]]:
     """
-    Extracts cell utilization and achieved Fmax from nextpnr JSON report (pnr_report.json).
+    Extracts cell utilization, primary Fmax, and all clock reports from nextpnr JSON (pnr_report.json).
     Uses exact key matches to avoid partial string matching (e.g. MUX2_LUT8 overwriting LUT4).
     """
-    res = {}
-    fmax = None
+    res: Dict[str, int] = {}
+    fmax: Optional[float] = None
+    clocks: List[Dict[str, Any]] = []
     if not pnr_report_path.exists():
-        return res, fmax
+        return res, fmax, clocks
 
     try:
         with open(pnr_report_path, "r", encoding="utf-8") as rf:
@@ -216,15 +215,20 @@ def extract_pnr_resources(pnr_report_path: Path) -> Tuple[Dict[str, int], Option
             fmax_dict = rep_data.get("fmax", {})
             for clk_name, clk_data in fmax_dict.items():
                 if isinstance(clk_data, dict) and "achieved" in clk_data:
+                    achieved = float(clk_data["achieved"])
+                    constraint = clk_data.get("constraint")
+                    clocks.append({
+                        "name": clk_name,
+                        "achieved": achieved,
+                        "constraint": float(constraint) if constraint is not None else None,
+                    })
                     is_host_out = ("hostPll.io_clkout" in clk_name) or (clk_name == "host_clk")
                     if fmax is None or is_host_out:
-                        fmax = float(clk_data["achieved"])
-                        if is_host_out:
-                            break
+                        fmax = achieved
     except Exception:
         pass
 
-    return res, fmax
+    return res, fmax, clocks
 
 def _parse_board_cst(cst_text: str) -> Dict[str, Dict[str, str]]:
     """Parses a board .cst into {board_signal: {"pin": ..., "attrs": ...}}.
@@ -342,41 +346,22 @@ def format_progress_bar(used: int, capacity: int, width: int = 10) -> str:
     bar = "█" * filled + "░" * (width - filled)
     return f"{pct:5.1f} % [{bar}]"
 
-def render_final_report(
-    board_cfg: Dict[str, Any],
-    top_module: str,
-    resources: Dict[str, int],
-    timing_info: Dict[str, Any],
-    bitstream_path: Optional[Path],
-    duration: float,
-    stopped_at: str
-):
-    """Renders the comprehensive hardware resource utilization & timing Rich table."""
+def render_resource_table(title: str, board_cfg: Dict[str, Any], resources: Dict[str, int]) -> None:
+    """Renders a compact Rich utilization table for Yosys intermediate or nextpnr final reports."""
     limits = board_cfg.get("limits", {})
-    lut_cap = limits.get("lut", 0)
-    ff_cap = limits.get("ff", 0)
-    bram_cap = limits.get("bram", 0)
-    dsp_cap = limits.get("dsp", 0)
+    rows = [
+        ("Logic (LUT4)", resources.get("LUT4", resources.get("LUT", 0)), limits.get("lut", 0)),
+        ("Registers (FF)", resources.get("FF", resources.get("DFF", 0)), limits.get("ff", 0)),
+        ("Block RAM", resources.get("BRAM", resources.get("BSRAM", 0)), limits.get("bram", 0)),
+        ("DSP (MULT)", resources.get("DSP", resources.get("MULT", 0)), limits.get("dsp", 0)),
+    ]
 
-    lut_used = resources.get("LUT4", resources.get("LUT", 0))
-    ff_used = resources.get("FF", resources.get("DFF", 0))
-    bram_used = resources.get("BRAM", resources.get("BSRAM", 0))
-    dsp_used = resources.get("DSP", resources.get("MULT", 0))
-
-    title = f"Hardware Resource Utilization ({board_cfg['name']})"
     table = Table(title=title, show_header=True, header_style="bold magenta")
     table.add_column("Resource", style="cyan", width=18)
-    table.add_column("Used", justify="right", width=12)
-    table.add_column("Capacity", justify="right", width=12)
+    table.add_column("Used", justify="right", width=10)
+    table.add_column("Capacity", justify="right", width=10)
     table.add_column("Utilization", width=22)
-    table.add_column("Status", justify="center", width=10)
-
-    rows = [
-        ("Logic (LUT4)", lut_used, lut_cap),
-        ("Registers (FF)", ff_used, ff_cap),
-        ("Block RAM", bram_used, bram_cap),
-        ("DSP (MULT)", dsp_used, dsp_cap),
-    ]
+    table.add_column("Status", justify="center", width=8)
 
     for name, used, cap in rows:
         if cap > 0:
@@ -391,43 +376,91 @@ def render_final_report(
             table.add_row(name, f"{used:,}", f"{cap:,}", bar, status)
         else:
             table.add_row(name, f"{used:,}", "N/A", f"{used:,}", "[green]OK[/green]")
-
-    console.print("\n")
     console.print(table)
 
-    # Timing and bitstream section
-    f_target = timing_info.get("target_mhz", board_cfg.get("clk_freq", 27000000) / 1e6)
-    f_max = timing_info.get("fmax_mhz")
 
-    timing_text = Text()
-    if f_max:
-        slack = f_max - f_target
-        if slack >= 0:
-            slack_str = f"+{slack:.2f} MHz (Timing Constraints MET ✓)"
-            slack_style = "bold green"
-        else:
-            slack_str = f"{slack:.2f} MHz (Timing Constraints VIOLATED ✗)"
-            slack_style = "bold red"
-        timing_text.append(f"Timing Report  : Target {f_target:.2f} MHz  |  Estimated Fmax : {f_max:.2f} MHz\n", style="bold")
-        timing_text.append(f"Timing Slack   : ", style="bold")
-        timing_text.append(f"{slack_str}\n", style=slack_style)
-    else:
-        timing_text.append(f"Timing Report  : Target {f_target:.2f} MHz (Static timing evaluated in PnR stage)\n")
+def check_synth_limits(board_cfg: Dict[str, Any], resources: Dict[str, int], ignore_limits: bool) -> bool:
+    """Returns True if build may proceed to nextpnr. Hard-fails on BRAM/DSP overflow unless ignore_limits."""
+    limits = board_cfg.get("limits", {})
+    hard_checks = [
+        ("Block RAM (BSRAM)", resources.get("BRAM", 0), limits.get("bram", 0)),
+        ("DSP (MULT)", resources.get("DSP", 0), limits.get("dsp", 0)),
+    ]
+    soft_checks = [
+        ("Logic (LUT4)", resources.get("LUT4", 0), limits.get("lut", 0)),
+        ("Registers (FF)", resources.get("FF", 0), limits.get("ff", 0)),
+    ]
+    for label, used, cap in soft_checks:
+        if cap > 0 and used > cap:
+            console.print(f"[bold yellow]Warning:[/bold yellow] Yosys {label} estimate ({used:,}/{cap:,}) exceeds capacity - nextpnr will attempt packing.")
+
+    over_hard = [(label, used, cap) for label, used, cap in hard_checks if cap > 0 and used > cap]
+    if not over_hard:
+        return True
+
+    details = ", ".join(f"{label} {used:,}/{cap:,}" for label, used, cap in over_hard)
+    if ignore_limits:
+        console.print(f"[bold yellow]Warning:[/bold yellow] Exceeded hard capacity ({details}), continuing due to --ignore-limits.")
+        return True
+
+    console.print(f"[bold red]Aborting before nextpnr:[/bold red] Yosys estimate exceeds device capacity ({details}).")
+    console.print("Use --ignore-limits to force nextpnr anyway.")
+    return False
+
+
+def render_clock_table(clocks: List[Dict[str, Any]], fallback_target_mhz: float) -> None:
+    """Renders target vs achieved Fmax for every clock domain reported by nextpnr."""
+    clk_table = Table(title="Clock Timing Summary", show_header=True, header_style="bold blue")
+    clk_table.add_column("Clock", style="cyan")
+    clk_table.add_column("Target (MHz)", justify="right", width=14)
+    clk_table.add_column("Fmax (MHz)", justify="right", width=12)
+    clk_table.add_column("Slack (MHz)", justify="right", width=13)
+    clk_table.add_column("Status", justify="center", width=8)
+
+    for clk in clocks:
+        target = clk.get("constraint")
+        eff_target = target if target is not None else fallback_target_mhz
+        achieved = clk["achieved"]
+        slack = achieved - eff_target
+        target_str = f"{target:.2f}" if target is not None else f"~{fallback_target_mhz:.2f}"
+        slack_str = f"{slack:+.2f}"
+        status = "[bold green]MET[/bold green]" if slack >= 0 else "[bold red]FAIL[/bold red]"
+        clk_table.add_row(clk["name"], target_str, f"{achieved:.2f}", slack_str, status)
+    console.print(clk_table)
+
+
+def render_final_report(
+    board_cfg: Dict[str, Any],
+    top_module: str,
+    resources: Dict[str, int],
+    timing_info: Dict[str, Any],
+    bitstream_path: Optional[Path],
+    duration: float,
+    stopped_at: str
+):
+    """Renders the comprehensive hardware resource utilization & timing Rich table."""
+    console.print("\n")
+    render_resource_table(f"Hardware Resource Utilization ({board_cfg['name']})", board_cfg, resources)
+
+    f_target = timing_info.get("target_mhz", board_cfg.get("clk_freq", 27000000) / 1e6)
+    clocks: List[Dict[str, Any]] = timing_info.get("clocks", [])
+    if clocks:
+        console.print()
+        render_clock_table(clocks, f_target)
+    elif timing_info.get("fmax_mhz"):
+        f_max = timing_info["fmax_mhz"]
+        render_clock_table([{"name": "sys_clk", "achieved": f_max, "constraint": f_target}], f_target)
 
     if bitstream_path and bitstream_path.exists():
         size_kib = bitstream_path.stat().st_size / 1024.0
         root = get_project_root()
         rel_bitstream = bitstream_path.relative_to(root) if bitstream_path.is_relative_to(root) else bitstream_path
-        timing_text.append(f"Bitstream File : {rel_bitstream} ({size_kib:.1f} KiB)\n", style="bold cyan")
-
-
-    panel = Panel(
-        timing_text,
-        title="[bold blue]Timing & Bitstream Summary[/bold blue]",
-        border_style="blue",
-        expand=False
-    )
-    console.print(panel)
+        console.print(Panel(
+            f"[bold cyan]Bitstream File :[/bold cyan] {rel_bitstream} ({size_kib:.1f} KiB)",
+            title="[bold blue]Bitstream Summary[/bold blue]",
+            border_style="blue",
+            expand=False
+        ))
 
     if stopped_at == "synth":
         console.print(f"[bold green][✓] Yosys synthesis completed in {duration:.1f}s. (Stopped at --synth-only / --yosys)[/bold green]\n")
@@ -435,6 +468,83 @@ def render_final_report(
         console.print(f"[bold green][✓] Placement & Routing completed in {duration:.1f}s. (Stopped at --pnr-only / --nextpnr)[/bold green]\n")
     else:
         console.print(f"[bold green][✓] Synthesis, Placement & Routing completed in {duration:.1f}s. Ready to flash![/bold green]\n")
+
+def _compile_scala_with_spinner(
+    src_p: Path,
+    rtl_dir: Path,
+    project_root: Path,
+    board: str,
+    clk_override: Optional[str],
+    baud_override: Optional[int],
+    no_dsp: bool,
+    rounding: Optional[str],
+    engine: Optional[str],
+    log_file: Any,
+    hw_build_dir: Path,
+    total_steps: int,
+) -> bool:
+    """Runs Scala -> Verilog compilation behind a Rich spinner, logging full Mill output to build.log."""
+    import sys as _sys
+    cmd = [_sys.executable]
+    if not getattr(_sys, "frozen", False):
+        cmd.append(str(project_root / "cli" / "main.py"))
+    cmd.extend(["compile", str(src_p), "-o", str(rtl_dir), "--chain", "--soc", "--board", board])
+    if clk_override:
+        cmd.extend(["--clk", clk_override])
+    if baud_override is not None:
+        cmd.extend(["--baud", str(baud_override)])
+    if no_dsp:
+        cmd.append("--no-dsp")
+    if rounding:
+        cmd.extend(["--rounding", rounding])
+    if engine:
+        cmd.extend(["--engine", engine])
+
+    log_file.write(f"--- Scala Compile Command ---\n{' '.join(cmd)}\n\n")
+    log_file.flush()
+
+    t0 = time.time()
+    status = "Elaborating SpinalHDL model..."
+    tail_lines: List[str] = []
+    with Live(Spinner("dots", text=Text(f"[Step 1/{total_steps}] SpinalHDL -> Verilog : {status} (0.0s)", style="bold yellow")), console=console, refresh_per_second=10) as live:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(project_root),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        for line in proc.stdout:
+            log_file.write(line)
+            stripped = line.strip()
+            if stripped:
+                tail_lines.append(stripped)
+                if len(tail_lines) > 25:
+                    tail_lines.pop(0)
+            if "Elaborate components" in line:
+                status = "Elaborating components..."
+            elif "Checks and transforms" in line:
+                status = "Checks and transforms..."
+            elif "Generate Verilog" in line:
+                status = "Generating Verilog RTL..."
+            elif "compiling" in line.lower():
+                status = "Compiling Scala sources..."
+            elapsed = time.time() - t0
+            live.update(Spinner("dots", text=Text(f"[Step 1/{total_steps}] SpinalHDL -> Verilog : {status} ({elapsed:.1f}s)", style="bold yellow")))
+        proc.wait()
+
+    duration = time.time() - t0
+    if proc.returncode != 0:
+        log_path = hw_build_dir / "build.log"
+        console.print(f"[bold red]Scala compilation failed (exit {proc.returncode}). See {log_path} for details.[/bold red]")
+        for tl in tail_lines[-10:]:
+            console.print(f"  [dim]{tl}[/dim]")
+        return False
+
+    console.print(f" [bold green]✓[/bold green] [Step 1/{total_steps}] SpinalHDL -> Verilog completed in {duration:.1f}s.")
+    return True
+
 
 def _prepare_sources_and_constraints(
     src: Optional[Path],
@@ -450,7 +560,7 @@ def _prepare_sources_and_constraints(
     log_file: Any,
     engine: Optional[str] = None,
     baud_override: Optional[int] = None,
-) -> Tuple[Optional[List[Path]], Optional[str], Optional[Path]]:
+) -> Tuple[Optional[List[Path]], Optional[str], Optional[Path], bool]:
     """Resolves source files, compiles .scala if needed, detects top module and adapts CST constraints."""
     if src is not None:
         src_p = src if src.is_absolute() else (project_root / src).resolve()
@@ -464,16 +574,23 @@ def _prepare_sources_and_constraints(
         else:
             src_p = rtl_cand
 
-    if src_p.is_file() and src_p.suffix == ".scala":
+    is_scala = src_p.is_file() and src_p.suffix == ".scala"
+    if is_scala:
+        in_clk_hz = board_cfg["clk_freq"]
+        final_clk_hz = parse_frequency(clk_override) if clk_override else board_cfg.get("soc_clk_freq", in_clk_hz)
+        final_clk_mhz = final_clk_hz / 1_000_000.0
+        clk_label = (
+            f"{final_clk_mhz:.2f} MHz (from {in_clk_hz / 1_000_000.0:.2f} MHz via PLL)"
+            if final_clk_hz != in_clk_hz else f"{final_clk_mhz:.2f} MHz"
+        )
         console.print(Panel(
             f"[bold]Target Board :[/bold] {board_cfg['name']} ({board_cfg['fpga']})\n"
             f"[bold]Source Model :[/bold] {src_p.relative_to(project_root) if src_p.is_relative_to(project_root) else src_p} (.scala)\n"
-            f"[bold]Output Dir   :[/bold] {hw_build_dir.relative_to(project_root) if hw_build_dir.is_relative_to(project_root) else hw_build_dir}",
+            f"[bold]Output Dir   :[/bold] {hw_build_dir.relative_to(project_root) if hw_build_dir.is_relative_to(project_root) else hw_build_dir}\n"
+            f"[bold]Clock Target :[/bold] {clk_label}",
             title="[bold cyan]spinalML Hardware Builder[/bold cyan]",
             border_style="cyan"
         ))
-        console.print("\n[bold cyan] Step 0: Compiling Scala model to Verilog (turnkey UartSoC)...[/bold cyan]")
-        from .cli import compile as compile_cmd
         rtl_dir = project_root / "rtl"
         rtl_dir.mkdir(parents=True, exist_ok=True)
         for old_f in list(rtl_dir.glob("*.v")) + list(rtl_dir.glob("*.bin")):
@@ -481,30 +598,14 @@ def _prepare_sources_and_constraints(
                 old_f.unlink()
             except Exception:
                 pass
-        try:
-            import typer
-            compile_cmd(
-                file=src_p,
-                out=rtl_dir,
-                chain=True,
-                soc=True,
-                board=board,
-                clk=clk_override,
-                baud=baud_override,
-                out_count=None,
-                word_width=None,
-                bram_words=None,
-                no_dsp=no_dsp,
-                rounding=rounding,
-                engine=engine
-            )
-        except typer.Exit as te:
-            if te.exit_code != 0:
-                console.print(f"[bold red]Scala compilation exited with code {te.exit_code}[/bold red]")
-                return None, None, None
-        except Exception as e:
-            console.print(f"[bold red]Scala compilation failed: {e}[/bold red]")
-            return None, None, None
+        ok = _compile_scala_with_spinner(
+            src_p=src_p, rtl_dir=rtl_dir, project_root=project_root, board=board,
+            clk_override=clk_override, baud_override=baud_override, no_dsp=no_dsp,
+            rounding=rounding, engine=engine, log_file=log_file, hw_build_dir=hw_build_dir,
+            total_steps=4,
+        )
+        if not ok:
+            return None, None, None, True
         src_p = rtl_dir
 
     if src_p.is_dir():
@@ -513,36 +614,36 @@ def _prepare_sources_and_constraints(
         v_files = [src_p]
     else:
         console.print(f"[bold red]Error: No Verilog files found at {src_p}[/bold red]")
-        return None, None, None
+        return None, None, None, is_scala
 
     if not v_files:
         console.print(f"[bold red]Error: No .v files found in directory {src_p}[/bold red]")
-        return None, None, None
+        return None, None, None, is_scala
 
     actual_top, ports = detect_top_module(v_files, top_name or board_cfg.get("build", {}).get("top_module"))
 
-    in_clk_hz = board_cfg["clk_freq"]
-    final_clk_hz = parse_frequency(clk_override) if clk_override else board_cfg.get("soc_clk_freq", in_clk_hz)
-    final_clk_mhz = final_clk_hz / 1_000_000.0
-    clk_label = (
-        f"{final_clk_mhz:.2f} MHz (from {in_clk_hz / 1_000_000.0:.2f} MHz via PLL)"
-        if final_clk_hz != in_clk_hz else f"{final_clk_mhz:.2f} MHz"
-    )
-
-    console.print(Panel(
-        f"[bold]Target Board :[/bold] {board_cfg['name']} ({board_cfg['fpga']})\n"
-        f"[bold]Source RTL   :[/bold] {src_p.relative_to(project_root) if src_p.is_relative_to(project_root) else src_p} ({len(v_files)} Verilog file(s), top: [cyan]{actual_top}[/cyan])\n"
-        f"[bold]Output Dir   :[/bold] {hw_build_dir.relative_to(project_root) if hw_build_dir.is_relative_to(project_root) else hw_build_dir}\n"
-        f"[bold]Clock Target :[/bold] {clk_label}",
-        title="[bold cyan]spinalML Hardware Builder[/bold cyan]",
-        border_style="cyan"
-    ))
+    if not is_scala:
+        in_clk_hz = board_cfg["clk_freq"]
+        final_clk_hz = parse_frequency(clk_override) if clk_override else board_cfg.get("soc_clk_freq", in_clk_hz)
+        final_clk_mhz = final_clk_hz / 1_000_000.0
+        clk_label = (
+            f"{final_clk_mhz:.2f} MHz (from {in_clk_hz / 1_000_000.0:.2f} MHz via PLL)"
+            if final_clk_hz != in_clk_hz else f"{final_clk_mhz:.2f} MHz"
+        )
+        console.print(Panel(
+            f"[bold]Target Board :[/bold] {board_cfg['name']} ({board_cfg['fpga']})\n"
+            f"[bold]Source RTL   :[/bold] {src_p.relative_to(project_root) if src_p.is_relative_to(project_root) else src_p} ({len(v_files)} Verilog file(s), top: [cyan]{actual_top}[/cyan])\n"
+            f"[bold]Output Dir   :[/bold] {hw_build_dir.relative_to(project_root) if hw_build_dir.is_relative_to(project_root) else hw_build_dir}\n"
+            f"[bold]Clock Target :[/bold] {clk_label}",
+            title="[bold cyan]spinalML Hardware Builder[/bold cyan]",
+            border_style="cyan"
+        ))
 
     resolved_cst = resolve_constraints_file(board_cfg, cst_override)
     adapted_cst = hw_build_dir / "pins.cst"
     adapt_constraints_for_ports(resolved_cst, ports, adapted_cst)
 
-    return v_files, actual_top, adapted_cst
+    return v_files, actual_top, adapted_cst, is_scala
 
 
 def _execute_yosys_synthesis(
@@ -555,6 +656,7 @@ def _execute_yosys_synthesis(
     eda_env: Dict[str, str],
     log_file: Any,
     no_dsp: bool,
+    step_label: str = "1/3",
 ) -> Tuple[int, Dict[str, int], float]:
     """Runs Yosys synthesis and returns (returncode, resources, duration)."""
     yosys_bin = get_bin_path("yosys")
@@ -600,7 +702,7 @@ def _execute_yosys_synthesis(
     t0 = time.time()
     current_status = "Elaborating RTL hierarchy..."
 
-    with Live(Spinner("dots", text=Text(f"[Step 1/3] Yosys : {current_status} (0.0s)", style="bold yellow")), console=console, refresh_per_second=10) as live:
+    with Live(Spinner("dots", text=Text(f"[Step {step_label}] Yosys : {current_status} (0.0s)", style="bold yellow")), console=console, refresh_per_second=10) as live:
         proc = subprocess.Popen(
             yosys_args,
             cwd=str(project_root),
@@ -627,7 +729,7 @@ def _execute_yosys_synthesis(
                 resources["FF"] = resources.get("FF", 0) + int(m_dff.group(1))
 
             elapsed = time.time() - t0
-            live.update(Spinner("dots", text=Text(f"[Step 1/3] Yosys Synthesis : {current_status} ({elapsed:.1f}s)", style="bold yellow")))
+            live.update(Spinner("dots", text=Text(f"[Step {step_label}] Yosys Synthesis : {current_status} ({elapsed:.1f}s)", style="bold yellow")))
 
         proc.wait()
 
@@ -637,7 +739,7 @@ def _execute_yosys_synthesis(
         console.print(f"[bold red]Yosys synthesis failed with returncode {proc.returncode}. See {log_path} for details.[/bold red]")
         return proc.returncode, resources, duration_synth
 
-    console.print(f" [bold green]✓[/bold green] [Step 1/3] Yosys synthesis completed in {duration_synth:.1f}s.")
+    console.print(f" [bold green]✓[/bold green] [Step {step_label}] Yosys synthesis completed in {duration_synth:.1f}s.")
     resources = extract_yosys_resources(synth_json, actual_top)
     return 0, resources, duration_synth
 
@@ -676,6 +778,7 @@ def _execute_nextpnr(
     project_root: Path,
     eda_env: Dict[str, str],
     log_file: Any,
+    step_label: str = "2/3",
 ) -> Tuple[int, Dict[str, int], Dict[str, Any], float]:
     """Runs nextpnr place & route and returns (returncode, resources, timing_info, duration)."""
     pnr_tool_name = board_cfg.get("build", {}).get("pnr_tool", "nextpnr-himbaechel")
@@ -714,7 +817,7 @@ def _execute_nextpnr(
     t1 = time.time()
     pnr_status = "Packing logic clusters..."
 
-    with Live(Spinner("dots", text=Text(f"[Step 2/3] nextpnr : {pnr_status} (0.0s)", style="bold yellow")), console=console, refresh_per_second=10) as live:
+    with Live(Spinner("dots", text=Text(f"[Step {step_label}] nextpnr : {pnr_status} (0.0s)", style="bold yellow")), console=console, refresh_per_second=10) as live:
         proc = subprocess.Popen(
             pnr_args,
             cwd=str(project_root),
@@ -760,7 +863,7 @@ def _execute_nextpnr(
                 timing_info["fmax_mhz"] = float(m_fmax.group(1))
 
             elapsed = time.time() - t1
-            live.update(Spinner("dots", text=Text(f"[Step 2/3] nextpnr Place & Route : {pnr_status} ({elapsed:.1f}s)", style="bold yellow")))
+            live.update(Spinner("dots", text=Text(f"[Step {step_label}] nextpnr Place & Route : {pnr_status} ({elapsed:.1f}s)", style="bold yellow")))
 
         proc.wait()
 
@@ -770,13 +873,15 @@ def _execute_nextpnr(
         console.print(f"[bold red]nextpnr failed with returncode {proc.returncode}. See {log_path} for details.[/bold red]")
         return proc.returncode, resources, timing_info, duration_pnr
 
-    pnr_res, fmax_achieved = extract_pnr_resources(pnr_report_path)
+    pnr_res, fmax_achieved, clocks = extract_pnr_resources(pnr_report_path)
     if pnr_res:
         resources.update(pnr_res)
     if fmax_achieved is not None:
         timing_info["fmax_mhz"] = fmax_achieved
+    if clocks:
+        timing_info["clocks"] = clocks
 
-    console.print(f" [bold green]✓[/bold green] [Step 2/3] nextpnr Place & Route completed in {duration_pnr:.1f}s.")
+    console.print(f" [bold green]✓[/bold green] [Step {step_label}] nextpnr Place & Route completed in {duration_pnr:.1f}s.")
     return 0, resources, timing_info, duration_pnr
 
 
@@ -787,6 +892,7 @@ def _execute_bitstream_packing(
     project_root: Path,
     eda_env: Dict[str, str],
     log_file: Any,
+    step_label: str = "3/3",
 ) -> Tuple[int, Optional[Path], float]:
     """Packs bitstream using board pack tool and returns (returncode, bitstream_path, duration)."""
     pack_tool_name = board_cfg.get("build", {}).get("pack_tool", "gowin_pack")
@@ -805,7 +911,7 @@ def _execute_bitstream_packing(
     log_file.flush()
 
     t2 = time.time()
-    with Live(Spinner("dots", text=Text(f"[Step 3/3] Bitstream packaging into {bitstream_name}... (0.0s)", style="bold yellow")), console=console, refresh_per_second=10) as live:
+    with Live(Spinner("dots", text=Text(f"[Step {step_label}] Bitstream packaging into {bitstream_name}... (0.0s)", style="bold yellow")), console=console, refresh_per_second=10) as live:
         proc = subprocess.Popen(
             pack_args,
             cwd=str(project_root),
@@ -817,7 +923,7 @@ def _execute_bitstream_packing(
         for line in proc.stdout:
             log_file.write(line)
             elapsed = time.time() - t2
-            live.update(Spinner("dots", text=Text(f"[Step 3/3] Bitstream packaging into {bitstream_name}... ({elapsed:.1f}s)", style="bold yellow")))
+            live.update(Spinner("dots", text=Text(f"[Step {step_label}] Bitstream packaging into {bitstream_name}... ({elapsed:.1f}s)", style="bold yellow")))
         proc.wait()
 
     duration_pack = time.time() - t2
@@ -826,7 +932,7 @@ def _execute_bitstream_packing(
         console.print(f"[bold red]Bitstream packing failed with returncode {proc.returncode}. See {log_path} for details.[/bold red]")
         return proc.returncode, None, duration_pack
 
-    console.print(f" [bold green]✓[/bold green] [Step 3/3] Bitstream {bitstream_name} packaged successfully in {duration_pack:.1f}s.")
+    console.print(f" [bold green]✓[/bold green] [Step {step_label}] Bitstream {bitstream_name} packaged successfully in {duration_pack:.1f}s.")
     return 0, bitstream_path, duration_pack
 
 
@@ -843,6 +949,7 @@ def run_build(
     rounding: Optional[str] = None,
     engine: Optional[str] = None,
     baud_override: Optional[int] = None,
+    ignore_limits: bool = False,
 ) -> int:
     """
     Orchestrates the entire hardware build pipeline:
@@ -877,7 +984,7 @@ def run_build(
     log_file = open(log_path, "w", encoding="utf-8")
 
     # 3. Source & constraint preparation
-    v_files, actual_top, adapted_cst = _prepare_sources_and_constraints(
+    v_files, actual_top, adapted_cst, is_scala = _prepare_sources_and_constraints(
         src=src,
         project_root=project_root,
         hw_build_dir=hw_build_dir,
@@ -896,11 +1003,16 @@ def run_build(
         log_file.close()
         return 1
 
+    total_steps = 4 if is_scala else 3
+    step_synth = f"{2 if is_scala else 1}/{total_steps}"
+    step_pnr   = f"{3 if is_scala else 2}/{total_steps}"
+    step_pack  = f"{4 if is_scala else 3}/{total_steps}"
+
     eda_env = get_eda_env()
     synth_json = hw_build_dir / "synth.json"
     timing_info: Dict[str, Any] = {"target_mhz": final_clk_mhz}
 
-    # 4. Phase 1: Yosys Synthesis
+    # 4. Yosys Synthesis
     rc_synth, resources, duration_synth = _execute_yosys_synthesis(
         board_cfg=board_cfg,
         actual_top=actual_top,
@@ -910,7 +1022,8 @@ def run_build(
         project_root=project_root,
         eda_env=eda_env,
         log_file=log_file,
-        no_dsp=no_dsp
+        no_dsp=no_dsp,
+        step_label=step_synth,
     )
     if rc_synth != 0:
         log_file.close()
@@ -921,7 +1034,15 @@ def run_build(
         render_final_report(board_cfg, actual_top, resources, timing_info, None, duration_synth, stopped_at="synth")
         return 0
 
-    # 5. Phase 2: nextpnr Place & Route
+    # Intermediate Yosys summary & fail-fast check on hard resources (BSRAM / DSP)
+    console.print()
+    render_resource_table(f"Yosys Synthesis Estimate ({board_cfg['name']})", board_cfg, resources)
+    if not check_synth_limits(board_cfg, resources, ignore_limits=ignore_limits):
+        log_file.close()
+        return 1
+    console.print()
+
+    # 5. nextpnr Place & Route
     rc_pnr, pnr_res, pnr_timing, duration_pnr = _execute_nextpnr(
         board_cfg=board_cfg,
         synth_json=synth_json,
@@ -930,7 +1051,8 @@ def run_build(
         final_clk_mhz=final_clk_mhz,
         project_root=project_root,
         eda_env=eda_env,
-        log_file=log_file
+        log_file=log_file,
+        step_label=step_pnr,
     )
     if rc_pnr != 0:
         log_file.close()
@@ -945,7 +1067,7 @@ def run_build(
         render_final_report(board_cfg, actual_top, resources, timing_info, None, total_d, stopped_at="pnr")
         return 0
 
-    # 6. Phase 3: Bitstream Packaging
+    # 6. Bitstream Packaging
     pnr_json = hw_build_dir / "pnr.json"
     rc_pack, bitstream_path, _ = _execute_bitstream_packing(
         board_cfg=board_cfg,
@@ -953,7 +1075,8 @@ def run_build(
         hw_build_dir=hw_build_dir,
         project_root=project_root,
         eda_env=eda_env,
-        log_file=log_file
+        log_file=log_file,
+        step_label=step_pack,
     )
     log_file.close()
 
