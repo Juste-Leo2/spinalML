@@ -1,121 +1,89 @@
 # Contributing to SpinalML
 
-Thank you for your interest in contributing to **SpinalML**! 
+Thanks for wanting to help improve **SpinalML**!
 
-Whether you are an FPGA designer, machine learning researcher, embedded software developer, or open-source enthusiast, your contributions are warmly welcomed.
+The codebase spans Scala/SpinalHDL RTL, Python CLI/ONNX tooling, and open-source FPGA flows. These guidelines are meant to keep contributions **easy to start, focused, and safe** without getting in your way.
 
----
-
-## 1. Where You Can Help Most
-
-Here are several high-impact areas where community contributions make a tremendous difference:
-
-### A. Porting & Validating New FPGA Boards
-Physical in-circuit testing is currently performed primarily on the **Sipeed Tang Primer 20K** because it is the main physical board available to the author. 
-
-If you own other FPGA hardware, your help in adding and validating board targets is hugely appreciated:
-- **AMD / Xilinx**: Digilent Arty A7 (35T / 100T), Basys 3, PYNQ-Z2, Cora Z7, Kria KV260/KR260.
-- **Gowin**: Sipeed Tang Nano 9K / 20K, Tang Mega 138K.
-- **Lattice**: iCEBreaker (iCE40UP5K), Colorlight 5A-75B / OrangeCrab (ECP5).
-- **Intel / Altera**: Terasic DE10-Lite (MAX 10), DE10-Nano (Cyclone V).
-
-You can help validate bitstreams, test UART communication, or submit a ready-to-use board profile in [`boards/`](boards/)!
-
-### B. Hardware Neural Network Operators & Layers
-- Adding new activation functions (e.g. GELU, SiLU, LeakyReLU).
-- Implementing new vision and sequence operations (Dilated Conv, Depthwise-Separable Conv, LSTM / GRU).
-- Optimizing line buffers and streaming accumulators.
-
-### C. Quantization & Math Hardware Primitives
-- Hard DSP inference mapping (pipelined MAC units for Gowin, Xilinx DSP48E1/E2, ECP5 MULT18).
-- Sub-byte quantization primitives (INT2, INT4, FP4).
-- Softmax / LayerNorm hardware approximation blocks.
-
-### D. Toolchain & CLI Improvements
-- Enhancing board detection and programmer interfaces (`openFPGALoader`, `vivado`, `quartus`).
-- Improving timing and resource utilization parsers.
-
-### E. Documentation, Tutorials & Real-World Demos
-- Writing guides, improving docstrings, fixing typos.
-- Developing end-to-end example projects in [`examples/`](examples/).
+> [!NOTE]
+> If you are using an AI coding assistant, please also have it read [`AGENTS.md`](AGENTS.md) before editing code.
 
 ---
 
-## 2. Development Setup
+## 1. How to Contribute Effectively
 
-Follow the quick setup guide to configure your Python environment and open-source EDA toolchain:
-
-```bash
-# 1. Fork and clone the repository
-git clone https://github.com/<your-username>/spinalML.git
-cd spinalML
-
-# 2. Provision the unified uv-managed Python env (~/.spinalml_tools/.venv)
-#    and hardware EDA toolchain (Mill, Verilator, Yosys, nextpnr, w64devkit on Windows).
-#    `cli/main.py` auto-bootstraps `uv` and the minimal CLI runtime on first run;
-#    work commands (`compile`, `test`, `build`, `flash`, ...) also trigger `setup` automatically if missing.
-python cli/main.py setup
-```
+- **Small, focused PRs work best**: one board profile, one bug fix, one ONNX rule, or one test/doc cleanup per PR makes review fast.
+- **Open an issue first for large core RTL changes**: if you plan to modify `GemmFoldedEngine`, `FoldedPlanner`, `Accelerator`, or `UartSoC` interfaces, start a short discussion first so design choices stay aligned.
+- **Small fixes, board PRs, ONNX canonicalization rules, tests, and docs** can go straight to a PR.
 
 ---
 
-## 3. How to Add a New FPGA Board Target
+## 2. Where Help Has the Biggest Impact
 
-Adding a new board profile is modular and requires no modifications to the SpinalHDL core:
+### A. Porting & Validating `nextpnr`-Compatible FPGA Boards (High Priority)
+Physical testing today is limited to a single board (**Sipeed Tang Primer 20K**). If you own another board in [`docs/roadmap_board.md`](docs/roadmap_board.md), your help is hugely valuable!
 
-1. **Create a JSON profile** in `boards/<board-slug>.json`:
-   - Specify clock frequency, baud rate, default BRAM words, synthesis command, PnR arguments, and programmer target (e.g. `openFPGALoader`).
-   - Define hardware resource capacities (`lut`, `ff`, `bram`, `dsp`) for automated utilization reporting.
-2. **Add pin constraints** in `boards/constraints/<board-slug>.<cst|xdc|lpf>`:
-   - Map top-level ports (`clk`, `reset_n`, `uart_rx`, `uart_tx`, etc.) to board package pins.
-3. **Test synthesis & bitstream generation**:
+1. Create `boards/<board-slug>.json` using [`boards/tang-primer-20k.json`](boards/tang-primer-20k.json) as a reference (clock, baud rate, memory/DDR block, Yosys/`nextpnr` flags, `openFPGALoader` target, resource `limits`).
+2. Add pin constraints under `boards/constraints/<board-slug>.<cst|xdc|lpf>` (`clk`, `reset_n`, `uart_rx`, `uart_tx`, optional LEDs).
+3. Test build & flash:
    ```bash
-   python cli/main.py build tests/universal/Universal1DDemo.scala --board <board-slug> --no-dsp
-   ```
-4. **Flash and verify on physical hardware**:
-   ```bash
+   python cli/main.py build tests/universal/Universal1DDemo.scala --board <board-slug>
    python cli/main.py flash hw_build/<board-slug>/top.fs --board <board-slug>
    ```
+4. Attach your resource/Fmax report (`pnr_report.json` or build output) and hardware test log in the PR.
+
+### B. Solving `GemmFolded` & Planner Bottlenecks
+Real deployment limits are documented in [`docs/rps_64x64_limits_feedback_2026-12-23.md`](docs/rps_64x64_limits_feedback_2026-12-23.md) and [`docs/roadmap.md`](docs/roadmap.md):
+- Spatial `mTile` DDR3 streaming to bound on-chip `sramA` BSRAM usage.
+- `SramArena` defragmentation / ping-pong placement in [`FoldedPlanner.scala`](spinalML/src/spinalML/backends/folded/FoldedPlanner.scala).
+- Early BSRAM/LUT capacity checks in CLI/Scala before running Yosys/`nextpnr`.
+
+### C. Extending `onnx_bridge` & Folded Operators
+- Adding canonicalization passes in `cli/spinalml_cli/onnx_bridge/canonicalize.py` + ORT parity tests in `tests/onnx/`.
+- Supporting depthwise/grouped `Conv2D`, `Resize`/`Upsample`, `ConvTranspose2d`, or `SiLU`/`GELU` in `GemmFolded`.
+
+### D. Demos, Tests & Documentation
+- End-to-end quantized demos in [`examples/`](examples/) and clear doc improvements.
 
 ---
 
-## 4. Verification & Testing Workflow
+## 3. Architecture & Rules Not to Break
 
-Hardware changes must always be verified before submission:
-
-```bash
-# Run ScalaTest unit and integration tests
-python cli/main.py test-all
-
-# Run PyTorch CPU oracle verification
-python cli/main.py test-all-oracle
-
-# Run formal verification (SymbiYosys) if applicable
-python cli/main.py test-all-formal
-```
-
-Ensure all existing tests pass cleanly in your local environment.
+1. **Keep the 3-Layer Boundary Clean** ([`docs/project_structure.md`](docs/project_structure.md)):
+   - **Layer 1 (`nn/`, `backends/`, `ops/`, `layers/`, `activations/`, `poolings/`, `dtypes/`, `attention/`)**: pure portable SpinalHDL RTL — **no vendor-specific primitives**.
+   - **Layer 2 (`memory/`)**: memory adapters. **Do not modify `spinalML/src/spinalML/memory/ddr3/`** unless explicitly coordinated (its instantiation contract mirrors an external DDR3 IP).
+   - **Layer 3 (`io/`, `boards/`)**: board-specific SoCs, PLLs, UART bridge, and constraints.
+2. **Synchronous Memory for FPGA BRAM**: large buffers must use `Mem` with `readSync` (avoid `readAsync`, which infers LUTRAM and kills Fmax).
+3. **Numerical & Bit-Exact Contracts**: default rounding is Round-Nearest-Even (RNE, [`docs/rounding_policy.md`](docs/rounding_policy.md)); hardware must stay bit-exact with `ModelReplica` / software goldens.
+4. **Structural Hygiene (`.sentrux/rules.toml`)**: `0` cyclic dependencies, cyclomatic complexity `<= 30`, no god files, and never import `spinalML/test/**` from `spinalML/src/**`.
 
 ---
 
-## 5. Pull Request Guidelines
+## 4. Setup & Verification Checklist
 
-When submitting a Pull Request:
-1. **Focused Scope**: Keep changes focused on a single bug fix, feature, or board target profile per PR.
-2. **Descriptive Summary**: Explain what was changed, the design choices made, and the hardware implications (timing, resource utilization, latency).
-3. **Proof of Verification**: Attach simulation logs (`test-all`), synthesis reports (`build`), or hardware in-circuit test outputs to your PR description.
+No manual Python or EDA toolchain setup is required — run from the repository root with **Python 3** (`cli/main.py` bootstraps `uv`, `~/.spinalml_tools/.venv`, Mill, Verilator, Yosys, and `nextpnr` automatically; run `python cli/main.py -h` for all commands).
+
+Run the checks that match what you changed:
+
+- **Python CLI / `onnx_bridge` changes**:
+  ```bash
+  # Using the CLI-managed venv (~/.spinalml_tools/.venv)
+  pytest tests/onnx/ tests/cli/ -v
+  ```
+- **Scala RTL changes**:
+  ```bash
+  python cli/main.py test <RelevantTestOrModel.scala>
+  # Full suites when touching shared core / ops:
+  python cli/main.py test-all
+  python cli/main.py test-all-oracle
+  python cli/main.py test-all-formal
+  ```
+- **Board / Hardware changes**: attach `build` utilization + Fmax output and physical test logs.
 
 ---
 
-## 6. Using AI Coding Assistants
+## 5. Using AI Coding Assistants
 
-AI tools (Copilot, Claude, ChatGPT, Gemini, etc.) are a natural part of modern workflows, and you are welcome to use them to assist your development.
-
-At the end of the day, **what matters most is the code itself: that it is clean, well-integrated, and actually works**:
-- **No need to be an FPGA guru**: You don't have to be a hardware veteran to contribute! We only ask that you understand the broad strokes of what your changes do and can explain them simply.
-- **Human PR descriptions**: Please write the PR description yourself in your own words, explaining what you are adding or fixing.
-- **Verify before submitting**: Make sure the code compiles and passes local tests before opening a PR. For example, if you are adding support for a new board or layer, run the build/simulation and attach the logs so everyone can see it working end-to-end.
-
----
-
-Thank you for helping push the frontier of open-source hardware machine learning with SpinalHDL!
+AI tools (Claude, Gemini, GPT, DeepSeek, Copilot, etc.) are welcome. Just keep PRs understandable and verified:
+- Point your assistant to [`AGENTS.md`](AGENTS.md).
+- Write the PR description yourself in plain words explaining *what* changed and *why*.
+- Only open a PR after running the relevant tests locally and verifying the generated diff.
