@@ -71,7 +71,20 @@ No `App` object or manual Verilog wrapper is needed. The CLI elaborates the clas
 
 ---
 
-## 5. Next Steps
+## 5. Skip Connections (`DagGraph`)
+
+For non-linear topologies (residual `add`, branch `concat`), pass `modelGraph` instead of `modelSpec` to `Accelerator`:
+
+```scala
+modelGraph = Some(DagGraph(Seq(8, 8, 4)) { x =>
+  val y = x.conv2d(outChannels = 4, kernelSize = 3, padding = 1).relu()
+  x.add(y) // or x.concat(y, axis = -1)
+})
+```
+
+---
+
+## 6. Next Steps
 
 - [Operations Reference](opsDocs.md) - Supported layers and math operations.
 - [Examples](../examples/) - Complete hardware demos (`Mnist`, `RockPaperScissors`).

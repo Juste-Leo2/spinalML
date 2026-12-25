@@ -1,93 +1,91 @@
 # SpinalML Operations Reference
 
-This document provides a concise reference for all hardware operations and neural network layers available in **SpinalML**.
-
-All operations process data through the `Tensor[T]` abstraction, which wraps hardware streams with standard `valid` / `ready` handshakes.
+Reference of the operations, layers, activations, and poolings available in SpinalML.
+High-level APIs (`LayerSpec` / `DagGraph`) and low-level `Tensor[T]` stream ops are listed side by side.
 
 ---
 
-## 1. Basic Arithmetic & Element-wise Ops
+## 1. Arithmetic & Element-Wise Ops
 
-| Operation | Syntax | Description | Hardware Notes |
-| :--- | :--- | :--- | :--- |
-| **Add / Sub** | `add(a, b)` / `sub(a, b)` | Element-wise addition and subtraction | Fully pipelined, saturating or wrapping |
-| **Mul** | `mul(a, b)` | Element-wise multiplication | Inferred multipliers (LUT or pipelined DSP) |
-| **Div** | `div(a, b)` | Element-wise division | FloatML: Mul + Reciprocal (LUT/PWL). Integers ≤32 bits: exact ONNX `Div` (trunc toward zero, saturating; ≤8 bits combinational, I16/I32 serial FSM `width + 2` cycles; Wave 5 steps 5A/5B) |
-| **Abs** | `abs(a)` | Absolute value | Combinational sign inversion |
-| **BiasAdd** | `bias_add(a, bias)` | Broadcast add of a 1D vector over the inner dimension | Zero-overhead streaming broadcast |
-| **ScaleAdd** | `scale_add(x, a, b)` | Fused MAC `a * x + b` | Single-cycle fused arithmetic |
-| **CumSum** | `cumsum(a)` | Cumulative sum along the sequence axis | Used in Linear Attention & Mamba architectures |
+| Operation | Syntax | Description |
+| :--- | :--- | :--- |
+| Add / Sub | `add(a, b)` / `sub(a, b)` | Element-wise addition and subtraction |
+| Mul | `mul(a, b)` | Element-wise multiplication |
+| Div | `div(a, b)` | Element-wise division (FloatML and integers up to 32 bits) |
+| Abs | `abs(a)` | Element-wise absolute value |
+| BiasAdd | `bias_add(a, bias)` | Broadcast add of a 1D vector along the last axis |
+| ScaleAdd | `scale_add(x, a, b)` | Fused multiply-add `a * x + b` |
+| CumSum | `cumsum(a)` | Cumulative sum along the sequence axis |
 
 ---
 
 ## 2. Non-Linear & Transcendental Functions
 
-Non-linear functions for `FloatML` use piece-wise linear (PWL) and algebraic separation for near-zero approximation error without hardware multipliers:
-
-| Operation | Syntax | Description | Hardware Notes |
-| :--- | :--- | :--- | :--- |
-| **Exp** | `exp(a)` | Exponential $e^x$ | Algebraic range reduction + PWL LUT |
-| **Log** | `log(a, base)` | Natural log ($\ln$) or $\log_{10}$ ($x \le 0 \to 0$) | Range-reduced logarithmic table |
-| **Sqrt** | `sqrt(a)` | Square root $\sqrt{x}$ | Shift-and-subtract / PWL |
-| **Rsqrt** | `rsqrt(a)` | Inverse square root $1/\sqrt{x}$ | Essential for LayerNorm and attention scaling |
-| **Reciprocal** | `reciprocal(a)` | Multiplicative inverse $1/x$ | Used in Softmax and division pipelines |
+| Operation | Syntax | Description |
+| :--- | :--- | :--- |
+| Exp | `exp(a)` | Exponential `e^x` |
+| Log | `log(a, base)` | Natural log or log10 (`x <= 0 -> 0`) |
+| Sqrt | `sqrt(a)` | Square root |
+| Rsqrt | `rsqrt(a)` | Inverse square root `1 / sqrt(x)` |
+| Reciprocal | `reciprocal(a)` | Multiplicative inverse `1 / x` |
 
 ---
 
-## 3. Matrix Operations & Attention
+## 3. Matrix & Attention
 
-| Operation | Syntax | Description | Hardware Notes |
-| :--- | :--- | :--- | :--- |
-| **MatMul** | `matmul(a, b)` | Streaming matrix multiplication ($M \times K \times N$) | BRAM storage for weights, batched streaming |
-| **Dot** | `dot(a, b)` | Vector dot-product | Inner MAC accumulator |
-| **ClassicalAttention** | `ClassicalAttention(embedDim, numHeads)` | Multi-Head Attention block | Batched MatMul + scaled Softmax pipeline |
+| Operation | Syntax | Description |
+| :--- | :--- | :--- |
+| MatMul | `matmul(a, b)` | Streaming matrix multiplication |
+| Dot | `dot(a, b)` | 1D vector dot product |
+| ClassicalAttention | `ClassicalAttention(embedDim, numHeads)` | Single- or multi-head attention block (`AttentionCore` underneath) |
 
 ---
 
-## 4. Tensor Shape & Gearbox Manipulations
+## 4. Shape, Window & Graph Ops
 
-| Operation | Syntax | Description | Hardware Notes |
-| :--- | :--- | :--- | :--- |
-| **Reshape** | `reshape(a, newShape)` | Reinterprets tensor dimensions | **0 logic cells** (metadata only) |
-| **Flatten** | `flatten(a)` | Flattens tensor into a 1D vector | **0 logic cells** (metadata only) |
-| **Repack** | `repack(a, newLanes)` | Adapts physical streaming width (gearbox) | FIFO / Shift-register bit re-packing |
-| **Slice** | `slice(a, start, end)` | Extracts elements along a specified axis | Stream filtering with flow control |
-| **Concat** | `concatenate(a, b, axis)` | Joins two tensors along an axis | Sequential streaming multiplexer |
-| **Transpose** | `transpose(a, perm)` | Permutes tensor axes | Ping-pong BRAM memory reordering |
-| **Seq2Col** | `seq2col(a, kernel, stride)` | 1D sliding window extraction | Shift register LUT buffer |
-| **Im2Col** | `im2col(a, kernel, stride)` | 2D sliding window extraction | Dual BRAM line buffers |
+| Operation | Syntax | Description |
+| :--- | :--- | :--- |
+| Reshape | `reshape(a, newShape)` | Reinterprets tensor shape (metadata only) |
+| Flatten | `Flatten()` / `flatten(a)` | Flattens a tensor to 1D |
+| Repack | `Repack(newLanes)` / `repack(a, newLanes)` | Adapts physical streaming width (`lanes`) |
+| Slice | `slice(a, start, end)` | Extracts a slice along an axis |
+| Concat | `Concat(axis, lanes)` / `concatenate(a, b, axis)` | Joins two tensors along an axis (`DagGraph`: `.concat(other, axis)`) |
+| Add (merge) | `Add()` | Element-wise merge of two branches (`DagGraph`: `.add(other)`) |
+| Transpose | `transpose(a, perm)` | Permutes tensor axes |
+| Seq2Col | `seq2col(a, kernel, stride)` | 1D sliding window extraction |
+| Im2Col | `im2col(a, kernel, stride)` | 2D sliding window extraction |
 
 ---
 
 ## 5. Neural Network Layers
 
-| Layer | High-Level Syntax | Low-Level Syntax | Description |
-| :--- | :--- | :--- | :--- |
-| **Linear** | `Linear(inFeatures, outFeatures)` | `Linear(x, w, b)` | Fully connected dense layer. Supports weight-only quantization (`customWeightType = Some(I8())`) |
-| **Conv1D** | `Conv1D(inChannels, outChannels, k)` | `Conv1D(x, w, b)` | 1D temporal convolution |
-| **Conv2D** | `Conv2D(inChannels, outChannels, k)` | `Conv2D(x, w, b)` | 2D spatial convolution backed by BRAM line buffers |
+| Layer | Syntax | Description |
+| :--- | :--- | :--- |
+| Linear | `Linear(inFeatures, outFeatures, ...)` | Fully connected layer (supports `customWeightType`) |
+| Conv1D | `Conv1D(inChannels, outChannels, kernelSize, ...)` | 1D convolution |
+| Conv2D | `Conv2D(inChannels, outChannels, kernelSize, ...)` | 2D convolution (supports `stride`, `padding`, `customWeightType`) |
 
 ---
 
 ## 6. Activations, Poolings & Normalizations
 
-| Component | High-Level Syntax | Description | Hardware Implementation |
-| :--- | :--- | :--- | :--- |
-| **ReLU** | `ReLU()` | $\max(0, x)$ | Sign-bit masking (0 LUTs) |
-| **LeakyReLU** | `LeakyReLU(alpha)` | $\max(\alpha x, x)$ | Conditional arithmetic shift |
-| **Sigmoid** | `Sigmoid(inputScale, inputZeroPoint)` | $1 / (1 + e^{-x})$ | FloatML: Pipelined Exp $\to$ Add 1 $\to$ Reciprocal. I8/U8: quantized TFLite LOGISTIC LUT (out 1/256, zp -128/0; Wave 5 step C) |
-| **Tanh** | `Tanh(inputScale, inputZeroPoint)` | $2\sigma(2x) - 1$ | FloatML: fused Sigmoid composition. I8/U8: quantized TFLite TANH LUT (out 1/128, zp 0/128; Wave 5 step C) |
-| **Softmax** | `Softmax1D()` | Normalizes inputs to probability distribution | Streaming Exp + accumulator + Reciprocal |
-| **BatchNorm** | `BatchNorm()` | Batch normalization | Folded scale & shift for inference |
-| **LayerNorm** | `LayerNorm()` | Dynamic mean & variance normalization | Online 2-pass accumulator + Rsqrt |
-| **MaxPool1D / 2D** | `MaxPool1D(k, s)` / `MaxPool2D(k, s)` | Maximum value pooling | Shift register / BRAM line buffer |
-| **AvgPool1D / 2D** | `AvgPool1D(k, s)` / `AvgPool2D(k, s)` | Average value pooling | Shift-based division (power-of-2 kernel) |
+| Component | Syntax | Description |
+| :--- | :--- | :--- |
+| ReLU | `ReLU()` | `max(0, x)` |
+| LeakyReLU | `LeakyReLU(shift)` | `x` if positive, arithmetic shift by `shift` otherwise |
+| Sigmoid | `Sigmoid(inputScale, inputZeroPoint)` | Logistic activation `1 / (1 + e^-x)` |
+| Tanh | `Tanh(inputScale, inputZeroPoint)` | Hyperbolic tangent |
+| Softmax | `Softmax(lanes)` | Probability normalization |
+| BatchNorm1D | `BatchNorm1D(...)` | 1D batch normalization (folded scale and shift) |
+| LayerNorm1D | `LayerNorm1D(features, lanes)` | 1D layer normalization |
+| MaxPool1D / 2D | `MaxPool1D(poolSize, stride)` / `MaxPool2D(poolSize, stride)` | Maximum pooling |
+| AvgPool1D / 2D | `AvgPool1D(poolSize, stride)` / `AvgPool2D(poolSize, stride)` | Average pooling |
 
 ---
 
-## 7. Quantization & Cast Operations
+## 7. Quantization & Type Conversion
 
 | Operation | Syntax | Description |
 | :--- | :--- | :--- |
-| **Requantize** | `Requantize(shift, targetType)` | Arithmetic right shift + saturation to smaller integer type (e.g. `I32` $\to$ `I8`) |
-| **Cast** | `Cast(targetType)` | Converts integer representations into floating-point (`FloatML`) domain |
+| Requantize | `Requantize(shift, targetType, ...)` / `requantize(...)` | Shift and saturate to a narrower integer type (e.g. `I32` to `I8`) |
+| Cast | `Cast(targetType, ...)` / `cast(...)` | Convert between integer and floating-point (`FloatML`) types |
