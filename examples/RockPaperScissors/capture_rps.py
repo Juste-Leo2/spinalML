@@ -98,15 +98,165 @@ def _flush_burst(
     return saved
 
 
-def main() -> None:
+def _parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Interactive RPS capture with buffered bursts ([S] save, [X] discard).")
     ap.add_argument("--camera", default="0", help="Camera index (e.g. 0) or stream URL")
     ap.add_argument("--no-crop-square", action="store_true", help="Disable center 1:1 crop")
     ap.add_argument("--target", type=int, default=200, help="Suggested target samples per hand class")
     ap.add_argument("--interval-ms", type=int, default=80, help="Minimum ms between captured frames (~12.5 FPS)")
     ap.add_argument("--conf", type=float, default=0.45, help="MediaPipe detection confidence")
-    args = ap.parse_args()
+    return ap.parse_args()
 
+
+def _crop_square(frame: np.ndarray) -> np.ndarray:
+    h, w = frame.shape[:2]
+    side = min(h, w)
+    y0, x0 = (h - side) // 2, (w - side) // 2
+    return frame[y0:y0 + side, x0:x0 + side]
+
+
+def _maybe_record_frame(
+    frame: np.ndarray,
+    active_cls: int,
+    box: Optional[Tuple[float, float, float, float]],
+    now: float,
+    last_save_t: float,
+    interval_ms: int,
+    pending_burst: List[Tuple[int, np.ndarray, Optional[Tuple[float, float, float, float]], int]],
+) -> Tuple[bool, float, str]:
+    if active_cls == 0 and box is not None:
+        return False, last_save_t, "Hand detected -> remove hand for EMPTY!"
+    if active_cls != 0 and box is None:
+        return False, last_save_t, "No hand detected by MediaPipe..."
+    if (now - last_save_t) * 1000.0 < interval_ms:
+        return False, last_save_t, ""
+    small = cv2.resize(frame, (256, 256), interpolation=cv2.INTER_AREA)
+    saved_box = None if active_cls == 0 else box
+    pending_burst.append((active_cls, small, saved_box, int(time.time() * 1000)))
+    return True, now, ""
+
+
+def _draw_landmarks_and_bbox(
+    disp: np.ndarray,
+    lms,
+    box: Tuple[float, float, float, float],
+    active_cls: Optional[int],
+) -> None:
+    dh, dw = disp.shape[:2]
+    pts = [(int(lm.x * dw), int(lm.y * dh)) for lm in lms]
+    for a, b in HAND_CONNECTIONS:
+        cv2.line(disp, pts[a], pts[b], (0, 255, 180), 2)
+    for px, py in pts:
+        cv2.circle(disp, (px, py), 4, (255, 255, 255), -1)
+    cx, cy, bw, bh = box
+    x1, y1 = int((cx - bw / 2) * dw), int((cy - bh / 2) * dh)
+    x2, y2 = int((cx + bw / 2) * dw), int((cy + bh / 2) * dh)
+    bcol = CLASS_COLORS.get(active_cls or 2, (60, 220, 60))
+    cv2.rectangle(disp, (x1, y1), (x2, y2), bcol, 3)
+
+
+def _render_frame(
+    frame: np.ndarray,
+    lms,
+    box: Optional[Tuple[float, float, float, float]],
+    active_cls: Optional[int],
+    recording: bool,
+    pending_burst: List[Tuple[int, np.ndarray, Optional[Tuple[float, float, float, float]], int]],
+    captured_tick: bool,
+    counts: Dict[int, int],
+    target: int,
+    now: float,
+    flash_msg: str,
+    flash_until: float,
+    status_note: str,
+) -> np.ndarray:
+    fh, fw = frame.shape[:2]
+    disp = cv2.resize(frame, (800, 800), interpolation=cv2.INTER_AREA) if max(fh, fw) > 800 else frame.copy()
+    dw = disp.shape[1]
+
+    if lms is not None and box is not None:
+        _draw_landmarks_and_bbox(disp, lms, box, active_cls)
+
+    cv2.rectangle(disp, (0, 0), (dw, 114), (22, 24, 28), -1)
+    if recording and active_cls is not None:
+        banner = f"REC [{active_cls} {CLASS_NAMES[active_cls].upper()}] | Buffered burst: +{len(pending_burst)}"
+        banner_col = (50, 70, 255)
+        if captured_tick:
+            cv2.circle(disp, (dw - 28, 30), 11, (40, 40, 255), -1)
+    elif pending_burst and active_cls is not None:
+        banner = f"PAUSE [{CLASS_NAMES[active_cls].upper()}] | +{len(pending_burst)} ready -> [S] Save / [X] Discard"
+        banner_col = (0, 210, 255)
+    else:
+        banner = "READY: press 1 (Rock), 2 (Paper), 3 (Scissors) [0 Empty]"
+        banner_col = (220, 220, 220)
+
+    cv2.putText(disp, banner, (14, 34), cv2.FONT_HERSHEY_SIMPLEX, 0.65, banner_col, 2)
+    extra_empty = f"  |  Empty: {counts[0]}" if counts[0] > 0 else ""
+    cnt_line = (
+        f"Saved -> Rock: {counts[1]}/{target}  |  "
+        f"Paper: {counts[2]}/{target}  |  "
+        f"Scissors: {counts[3]}/{target}{extra_empty}"
+    )
+    cv2.putText(disp, cnt_line, (14, 68), cv2.FONT_HERSHEY_SIMPLEX, 0.56, (235, 235, 235), 2)
+
+    if now < flash_until and flash_msg:
+        help_line, help_col = flash_msg, (80, 255, 120)
+    elif status_note:
+        help_line, help_col = status_note, (0, 140, 255)
+    else:
+        help_line = "S: Save burst | X: Discard burst | SPACE: Pause | Q/Esc: Quit"
+        help_col = (150, 200, 255)
+    cv2.putText(disp, help_line, (14, 98), cv2.FONT_HERSHEY_SIMPLEX, 0.52, help_col, 1)
+    return disp
+
+
+_AZERTY_CLASS_MAP = {ord("&"): 1, 0xE9: 2, ord('"'): 3, 0xE0: 0}
+
+
+def _decode_class_key(key: int) -> Optional[int]:
+    if key in (ord("1"), ord("2"), ord("3"), ord("0")):
+        return int(chr(key))
+    return _AZERTY_CLASS_MAP.get(key)
+
+
+def _handle_key(
+    key: int,
+    pending_burst: List[Tuple[int, np.ndarray, Optional[Tuple[float, float, float, float]], int]],
+    counts: Dict[int, int],
+    active_cls: Optional[int],
+    recording: bool,
+    now: float,
+    flash_msg: str,
+    flash_until: float,
+) -> Tuple[bool, Optional[int], bool, str, float]:
+    if key in (ord("q"), ord("Q"), 27):
+        return True, active_cls, recording, flash_msg, flash_until
+    if key in (ord("s"), ord("S")):
+        if not pending_burst:
+            return False, active_cls, recording, "No buffered burst to save.", now + 1.5
+        n = _flush_burst(pending_burst, counts)
+        cname = CLASS_NAMES[pending_burst[0][0]].upper()
+        pending_burst.clear()
+        return False, None, False, f"Saved {cname} burst (+{n} images)!", now + 2.5
+    if key in (ord("x"), ord("X"), 8):
+        if not pending_burst:
+            return False, active_cls, recording, flash_msg, flash_until
+        n = len(pending_burst)
+        pending_burst.clear()
+        return False, None, False, f"Discarded burst (-{n} images).", now + 2.0
+    if key == ord(" ") and active_cls is not None:
+        return False, active_cls, not recording, flash_msg, flash_until
+
+    chosen = _decode_class_key(key)
+    if chosen is None:
+        return False, active_cls, recording, flash_msg, flash_until
+    if pending_burst and active_cls != chosen:
+        return False, active_cls, False, "Press S (Save) or X (Discard) on current burst first!", now + 2.5
+    return False, chosen, True, flash_msg, flash_until
+
+
+def main() -> None:
+    args = _parse_args()
     counts = _count_existing()
     pending_burst: List[Tuple[int, np.ndarray, Optional[Tuple[float, float, float, float]], int]] = []
 
@@ -127,132 +277,32 @@ def main() -> None:
             ok, frame = cap.read()
             if not ok:
                 break
-
             if not args.no_crop_square:
-                h, w = frame.shape[:2]
-                side = min(h, w)
-                y0, x0 = (h - side) // 2, (w - side) // 2
-                frame = frame[y0:y0 + side, x0:x0 + side]
+                frame = _crop_square(frame)
 
-            fh, fw = frame.shape[:2]
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-            res = det.detect(mp_img)
-
+            res = det.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb))
             lms = res.hand_landmarks[0] if res.hand_landmarks else None
             box = _landmarks_to_bbox(lms) if lms is not None else None
 
             now = time.perf_counter()
-            captured_tick = False
-            status_note = ""
-
+            captured_tick, status_note = False, ""
             if recording and active_cls is not None:
-                if active_cls == 0:
-                    if box is not None:
-                        status_note = "Hand detected -> remove hand for EMPTY!"
-                    elif (now - last_save_t) * 1000.0 >= args.interval_ms:
-                        small = cv2.resize(frame, (256, 256), interpolation=cv2.INTER_AREA)
-                        pending_burst.append((0, small, None, int(time.time() * 1000)))
-                        last_save_t = now
-                        captured_tick = True
-                else:
-                    if box is None:
-                        status_note = "No hand detected by MediaPipe..."
-                    elif (now - last_save_t) * 1000.0 >= args.interval_ms:
-                        small = cv2.resize(frame, (256, 256), interpolation=cv2.INTER_AREA)
-                        pending_burst.append((active_cls, small, box, int(time.time() * 1000)))
-                        last_save_t = now
-                        captured_tick = True
+                captured_tick, last_save_t, status_note = _maybe_record_frame(
+                    frame, active_cls, box, now, last_save_t, args.interval_ms, pending_burst
+                )
 
-            disp = cv2.resize(frame, (800, 800), interpolation=cv2.INTER_AREA) if max(fh, fw) > 800 else frame.copy()
-            dh, dw = disp.shape[:2]
-
-            if lms is not None and box is not None:
-                pts = [(int(lm.x * dw), int(lm.y * dh)) for lm in lms]
-                for a, b in HAND_CONNECTIONS:
-                    cv2.line(disp, pts[a], pts[b], (0, 255, 180), 2)
-                for px, py in pts:
-                    cv2.circle(disp, (px, py), 4, (255, 255, 255), -1)
-                cx, cy, bw, bh = box
-                x1, y1 = int((cx - bw / 2) * dw), int((cy - bh / 2) * dh)
-                x2, y2 = int((cx + bw / 2) * dw), int((cy + bh / 2) * dh)
-                bcol = CLASS_COLORS.get(active_cls or 2, (60, 220, 60))
-                cv2.rectangle(disp, (x1, y1), (x2, y2), bcol, 3)
-
-            # Top HUD bar
-            cv2.rectangle(disp, (0, 0), (dw, 114), (22, 24, 28), -1)
-            if recording and active_cls is not None:
-                banner = f"REC [{active_cls} {CLASS_NAMES[active_cls].upper()}] | Buffered burst: +{len(pending_burst)}"
-                banner_col = (50, 70, 255)
-                if captured_tick:
-                    cv2.circle(disp, (dw - 28, 30), 11, (40, 40, 255), -1)
-            elif len(pending_burst) > 0 and active_cls is not None:
-                banner = f"PAUSE [{CLASS_NAMES[active_cls].upper()}] | +{len(pending_burst)} ready -> [S] Save / [X] Discard"
-                banner_col = (0, 210, 255)
-            else:
-                banner = "READY: press 1 (Rock), 2 (Paper), 3 (Scissors) [0 Empty]"
-                banner_col = (220, 220, 220)
-
-            cv2.putText(disp, banner, (14, 34), cv2.FONT_HERSHEY_SIMPLEX, 0.65, banner_col, 2)
-            cnt_line = (
-                f"Saved -> Rock: {counts[1]}/{args.target}  |  "
-                f"Paper: {counts[2]}/{args.target}  |  "
-                f"Scissors: {counts[3]}/{args.target}"
-                + (f"  |  Empty: {counts[0]}" if counts[0] > 0 else "")
+            disp = _render_frame(
+                frame, lms, box, active_cls, recording, pending_burst,
+                captured_tick, counts, args.target, now, flash_msg, flash_until, status_note,
             )
-            cv2.putText(disp, cnt_line, (14, 68), cv2.FONT_HERSHEY_SIMPLEX, 0.56, (235, 235, 235), 2)
-
-            if now < flash_until and flash_msg:
-                help_line, help_col = flash_msg, (80, 255, 120)
-            elif status_note:
-                help_line, help_col = status_note, (0, 140, 255)
-            else:
-                help_line = "S: Save burst | X: Discard burst | SPACE: Pause | Q/Esc: Quit"
-                help_col = (150, 200, 255)
-            cv2.putText(disp, help_line, (14, 98), cv2.FONT_HERSHEY_SIMPLEX, 0.52, help_col, 1)
-
             cv2.imshow("SpinalML - Capture Rock-Paper-Scissors", disp)
             key = cv2.waitKey(1) & 0xFF
-            azerty_map = {ord("&"): 1, 0xE9: 2, ord('"'): 3, 0xE0: 0}
-            chosen = None
-            if key in (ord("1"), ord("2"), ord("3"), ord("0")):
-                chosen = int(chr(key))
-            elif key in azerty_map:
-                chosen = azerty_map[key]
-
-            if key in (ord("q"), ord("Q"), 27):
+            should_quit, active_cls, recording, flash_msg, flash_until = _handle_key(
+                key, pending_burst, counts, active_cls, recording, now, flash_msg, flash_until
+            )
+            if should_quit:
                 break
-            elif key in (ord("s"), ord("S")):
-                if pending_burst:
-                    n = _flush_burst(pending_burst, counts)
-                    cname = CLASS_NAMES[pending_burst[0][0]].upper()
-                    pending_burst.clear()
-                    recording = False
-                    active_cls = None
-                    flash_msg = f"Saved {cname} burst (+{n} images)!"
-                    flash_until = now + 2.5
-                else:
-                    flash_msg = "No buffered burst to save."
-                    flash_until = now + 1.5
-            elif key in (ord("x"), ord("X"), 8):
-                if pending_burst:
-                    n = len(pending_burst)
-                    pending_burst.clear()
-                    recording = False
-                    active_cls = None
-                    flash_msg = f"Discarded burst (-{n} images)."
-                    flash_until = now + 2.0
-            elif key == ord(" "):
-                if active_cls is not None:
-                    recording = not recording
-            elif chosen is not None:
-                if pending_burst and active_cls != chosen:
-                    recording = False
-                    flash_msg = "Press S (Save) or X (Discard) on current burst first!"
-                    flash_until = now + 2.5
-                else:
-                    active_cls = chosen
-                    recording = True
     finally:
         cap.release()
         cv2.destroyAllWindows()
