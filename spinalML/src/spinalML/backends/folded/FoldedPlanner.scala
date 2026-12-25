@@ -48,14 +48,37 @@ object FoldedPlanner {
     )
     private val live = scala.collection.mutable.ArrayBuffer[Block]()
 
+    /** Places each tensor against the longer-lived gap edge so free space stays next to the earliest-dying neighbor. */
     def findFree(words: Int): Option[Int] = {
       val sorted = live.sortBy(_.start)
       var cursor = 0
-      for (b <- sorted) {
-        if (b.start - cursor >= words) return Some(cursor)
-        cursor = cursor max (b.start + b.words)
+      var best: Option[(Int, Int, Int)] = None // (addr, holeNeighborLastUse, gapSize)
+
+      def considerGap(gapStart: Int, gapEnd: Int, leftLastUse: Int, rightLastUse: Int): Unit = {
+        val gapSize = gapEnd - gapStart
+        if (gapSize >= words) {
+          val (addr, holeNeighbor) =
+            if (leftLastUse < rightLastUse) (gapEnd - words, leftLastUse)
+            else (gapStart, rightLastUse)
+          val take = best match {
+            case None => true
+            case Some((_, bestNeighbor, bestGap)) =>
+              holeNeighbor < bestNeighbor || (holeNeighbor == bestNeighbor && gapSize < bestGap)
+          }
+          if (take) best = Some((addr, holeNeighbor, gapSize))
+        }
       }
-      if (totalWords - cursor >= words) Some(cursor) else None
+
+      var prevLastUse = Int.MaxValue
+      for (b <- sorted) {
+        considerGap(cursor, b.start, prevLastUse, b.lastUseLayer)
+        if (b.start + b.words >= cursor) {
+          cursor = b.start + b.words
+          prevLastUse = b.lastUseLayer
+        }
+      }
+      considerGap(cursor, totalWords, prevLastUse, Int.MaxValue)
+      best.map(_._1)
     }
 
     def containsNode(nodeId: Int): Boolean = live.exists(_.nodeIds.contains(nodeId))
@@ -68,7 +91,7 @@ object FoldedPlanner {
     }
 
     def releaseDead(currentLayerIdx: Int): Unit = {
-      live --= live.filter(_.lastUseLayer < currentLayerIdx)
+      live --= live.filter(_.lastUseLayer <= currentLayerIdx)
     }
 
     def allocOrSpill(
