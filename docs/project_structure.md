@@ -1,6 +1,6 @@
 # Project Structure & Architecture
 
-This document maps the **SpinalML** repository: architectural partitioning, codebase organization, directory layouts, and the verification framework.
+This document maps the **SpinalML** repository: architectural partitioning, directory layout, and verification layers.
 
 SpinalML is an open-source hardware Machine Learning acceleration library written in Scala using [SpinalHDL](https://spinalhdl.github.io/SpinalDoc-RTD/).
 
@@ -8,34 +8,32 @@ SpinalML is an open-source hardware Machine Learning acceleration library writte
 
 ## 1. Dual-Target Architecture: The 3-Layer Sandwich
 
-To serve both as a bit-exact FPGA emulator and as standard-cell RTL ready for ASIC tapeout, SpinalML partitions hardware responsibilities into three decoupled layers:
+To support both FPGA deployment and standard-cell ASIC exploration, SpinalML separates hardware responsibilities into three layers:
 
 ```text
-┌────────────────────────────────────────────────────────────────────────┐
-│  LAYER 1: SPINALML ALGORITHMIC CORE & EXECUTION BACKENDS (Portable RTL)│
-│  - Declarative High-Level API (`nn/`: `Accelerator`, `LayerSpec`,      │
-│    `DagDSL`, `MemorySpec`, `RuntimeArtifact`)                          │
-│  - Two decoupled execution backends selectable via `EngineConfig`:     │
-│    * `backends/dataflow/` : Spatial per-layer streaming (`Sequential`) │
-│    * `backends/folded/`   : Bounded-area time-multiplexed GEMM +       │
-│      Vector/SFU + PostQuant + DDR3 spill engine (`GemmFoldedEngine`)   │
-│  - Shared SIMD/quantized primitives (`dtypes/`, `ops/`, `dsp/`,        │
-│    `activations/`, `poolings/`, `layers/`, `attention/`, `utils/`)     │
-│  - Target trait (`Target.FPGA` / `Target.ASIC`) — ZERO vendor macros   │
-├────────────────────────────────────────────────────────────────────────┤
-│  LAYER 2: ABSTRACT MEMORY ADAPTER (`MemoryAdapter`)                    │
-│  - Abstract memory interface feeding Layer 1                           │
-│  - Swappable implementations according to target:                      │
-│    * `BramAdapter`     : On-chip BRAM for small FPGAs / simulation     │
-│    * `DdrAdapter`      : AXI / DMA controller for larger FPGAs         │
-│    * `SramAsicAdapter` : OpenRAM SRAM macros for ASIC (Sky130, etc.)   │
-├────────────────────────────────────────────────────────────────────────┤
-│  LAYER 3: PHYSICAL & BOARD INTEGRATION (`SoCTop` / `BoardTop`)         │
-│  - Physical constraints (.cst Gowin, .xdc Xilinx, .sdc ASIC)           │
-│  - Hardware reset strategy (synchronous vs asynchronous)               │
-│  - Physical UART bridge / host communication                           │
-└────────────────────────────────────────────────────────────────────────┘
++-------------------------------------------------------------------------+
+| LAYER 1: ALGORITHMIC CORE & EXECUTION BACKENDS (Portable RTL)           |
+| - High-level API (`nn/`: `Accelerator`, `LayerSpec`, `DagGraph`,        |
+|   `MemorySpec`, `RuntimeArtifact`)                                      |
+| - Two decoupled execution backends selectable via `EngineConfig`:       |
+|   * `backends/folded/`   : Bounded-area time-multiplexed GEMM +         |
+|     Vector/SFU + PostQuant + DDR3 spill engine (`GemmFoldedEngine`)     |
+|   * `backends/dataflow/` : Spatial per-layer streaming (`Sequential`)   |
+| - Shared primitives (`dtypes/`, `ops/`, `dsp/`, `activations/`,         |
+|   `poolings/`, `layers/`, `attention/`, `arithmetic/`, `utils/`)        |
++-------------------------------------------------------------------------+
+| LAYER 2: MEMORY ADAPTERS (`memory/`)                                    |
+| - Generic interface (`MemoryAdapter`, `BramAdapter`, `DdrAdapter`,      |
+|   `SramAsicAdapter`, `DMAReader`, `DMAReader2D`, `DMAWriter`)           |
+| - Board-specific DRAM controller/PHY kept isolated (`memory/ddr3/`)     |
++-------------------------------------------------------------------------+
+| LAYER 3: BOARD & SOC INTEGRATION (`io/`, `boards/`)                     |
+| - SoC tops (`UartSoC`, `TangPrimer20kDdr3SoC`), UART bridge, host PLL   |
+| - Board JSON profiles and physical pin/timing constraints               |
++-------------------------------------------------------------------------+
 ```
+
+*(Note: known separation gaps during active development are tracked in [`architecture_separation_gaps.md`](architecture_separation_gaps.md).)*
 
 ---
 
@@ -43,101 +41,93 @@ To serve both as a bit-exact FPGA emulator and as standard-cell RTL ready for AS
 
 ```text
 spinalML/
-├── build.mill                  # Mill build configuration (Scala 2.12, SpinalHDL 1.15.0)
-├── README.md                   # Project overview, quickstart, and documentation index
-├── CONTRIBUTING.md             # Contribution guidelines & development conventions
-├── LICENSE                     # MIT License
-├── CITATION.cff                # Citation metadata
-├── requirements.txt           # Minimal CLI runtime (typer, rich, requests); tool pins live in cli/config.json
+├── build.mill                          # Mill build config (Scala 2.12.18, SpinalHDL 1.15.0)
+├── README.md                           # Overview, quick start, examples, and doc index
+├── CONTRIBUTING.md                     # Contribution workflow and boundaries
+├── AGENTS.md                           # Instructions for AI coding agents
+├── LICENSE                             # MIT License
+├── CITATION.cff                        # Citation metadata
+├── requirements.txt                    # Minimal CLI runtime (pins live in cli/config.json)
 │
-├── boards/                     # Hardware target definitions
-│   ├── tang-primer-20k.json    # Sipeed Tang Primer 20K (Gowin GW2A-18) configuration
-│   └── constraints/
-│       └── tang-primer-20k.cst # Physical pin constraints (Clock, UART, LEDs)
+├── boards/                             # Hardware target profiles
+│   ├── tang-primer-20k.json            # On-chip BRAM profile (40.5 MHz, 1.5 Mbaud UART)
+│   ├── tang-primer-20k-ddr3.json       # External DDR3 profile (27 MHz, 1.5 Mbaud UART)
+│   └── constraints/                    # Physical pin & timing constraints (.cst, .sdc, ...)
+│       ├── tang-primer-20k.cst
+│       ├── tang-primer-20k-ddr3.cst
+│       └── tang-primer-20k-ddr3.sdc
 │
-├── cli/                        # SpinalML unified CLI toolchain
-│   ├── main.py                 # CLI entry point (`python cli/main.py`)
-│   ├── config.json             # Toolchain paths & default configuration
-│   └── spinalml_cli/           # CLI execution modules
-│       ├── build_runner.py     # Yosys -> nextpnr -> gowin_pack pipeline
-│       ├── flash_runner.py     # openFPGALoader integration
-│       ├── test_runner.py      # Mill / Verilator ScalaTest runner
-│       ├── installer.py        # Automated toolchain downloader & setup
-│       └── uart_host.py        # Host UART communication client
+├── cli/                                # Python CLI & ONNX bridge
+│   ├── main.py                         # Entry point (`python cli/main.py`)
+│   ├── config.json                     # Pinned toolchain URLs and Python package groups
+│   └── spinalml_cli/
+│       ├── onnx_bridge/                # ONNX import, canonicalization, PTQ, codegen
+│       ├── board.py                    # Board JSON loader
+│       ├── compile_flow.py             # AutoRunner elaboration and SoC selection
+│       ├── build_runner.py             # Yosys -> nextpnr -> bitstream pipeline
+│       ├── flash_runner.py             # openFPGALoader integration
+│       ├── test_runner.py              # Mill / Verilator test runner
+│       ├── formal_runner.py            # SymbiYosys formal runner
+│       ├── installer.py                # Automatic toolchain provisioning
+│       ├── pyenv.py                    # Managed uv virtualenv (~/.spinalml_tools/.venv)
+│       └── uart_host.py                # Host UART client
 │
-├── docs/                       # Technical documentation
-│   ├── getting_started.md      # Beginner guide: tensors, streams, basic layers
-│   ├── opsDocs.md              # Operations and LayerSpec API reference
-│   ├── uart_bridge.md          # UART CSR protocol and packet framing
-│   ├── project_structure.md    # Repository layout and architecture (this file)
-│   ├── roadmap.md              # High-level strategic roadmap & milestones
-│   └── roadmap_board.md        # Hardware board compatibility matrix
+├── docs/                               # Active documentation
+│   ├── getting_started.md              # Starter template, CLI commands, and DagGraph snippet
+│   ├── opsDocs.md                      # Operations, layers, activations, and poolings reference
+│   ├── project_structure.md            # Repository layout and 3-layer architecture (this file)
+│   ├── roadmap.md                      # Current status and active priorities
+│   ├── roadmap_board.md                # nextpnr-compatible FPGA board matrix
+│   ├── uart_bridge.md                  # UART CSR protocol and packet framing
+│   ├── rounding_policy.md              # Default RNE rounding policy
+│   ├── symbolicTest.md                 # Formal verification overview
+│   ├── universalTestEngine.md          # `spinalml test` harness overview
+│   ├── gemm_folded_architecture_2026-12-16.md
+│   ├── onnx_canonicalization_contract_2026-12-19.md
+│   ├── rps_64x64_limits_feedback_2026-12-23.md
+│   ├── architecture_separation_gaps.md
+│   └── radxa-runner-setup.md
 │
-├── examples/                   # End-to-end applications
-│   ├── Mnist/                  # Mixed-precision W4A8 CNN (Dataflow + unified Folded/Dataflow client)
-│   │   ├── Model.scala         # Spatial Dataflow accelerator description
-│   │   ├── inference.py        # Gradio web canvas & real-time UART client (`--engine folded|dataflow`)
-│   │   ├── Mnist_weights.npz   # Trained quantized model weights
-│   │   └── top.fs              # Pre-compiled bitstream
-│   └── MnistFolded/            # Bounded-area W4A8 MNIST on Tang Primer 20K DDR3 (`GemmFolded`)
-│       └── Model.scala         # `EngineConfig.GemmFolded.tang20kCompact` folded accelerator description
+├── examples/                           # End-to-end hardware demos
+│   ├── Mnist/                          # W4A8 CNN on on-chip BRAM + Gradio UI
+│   └── RockPaperScissors/              # 64x64 ONNX INT8 CNN + BBox on DDR3 + live webcam
 │
-├── scripts/                    # Hardware host utilities
-│   └── test_hardware_1d.py     # Host script for UART physical FPGA inference
+├── scripts/                            # Host utilities
+│   └── test_hardware_1d.py
 │
 ├── spinalML/
-│   ├── src/spinalML/           # Hardware RTL source code
-│   │   ├── dtypes/             # Numerical types (FloatML, BF16, FP8, FP4, I4, I8, I16, I32, U4, U8)
-│   │   ├── arithmetic/         # Arithmetic config and multipliers (`HardwareMul`)
-│   │   ├── dsp/                # Hardware DSP wrappers & Target config (FPGA / ASIC)
-│   │   ├── tensors/            # Tensor[T] abstraction and streaming interfaces
-│   │   ├── interfaces/         # AXI4, AXI4-Lite, and AXI4-Stream converters
-│   │   ├── utils/              # Float helpers, LUT/PWL generators, memory layout, SimLog
-│   │   ├── ops/                # Primitive mathematical and tensor operations
-│   │   ├── activations/        # ReLU, LeakyReLU, Sigmoid, Tanh, Softmax
-│   │   ├── poolings/           # MaxPool1D, AvgPool1D, MaxPool2D, AvgPool2D
-│   │   ├── layers/             # Conv1D, Conv2D, Linear, BatchNorm, LayerNorm, Requantize
-│   │   ├── attention/          # Attention primitives (`AttentionCore`, `ClassicalAttention`)
-│   │   ├── nn/                 # High-level API (`Accelerator`, `AcceleratorBackend`, `LayerSpec`,
-│   │   │                       # `DagDSL`, `MemorySpec`, `CsrMap`, `RuntimeArtifact`)
+│   ├── src/spinalML/                   # Hardware RTL source code
+│   │   ├── dtypes/, arithmetic/, dsp/  # Numerical types and multiplier mapping
+│   │   ├── tensors/, interfaces/       # Tensor[T] and AXI4 / AXI-Lite / stream helpers
+│   │   ├── ops/, activations/, poolings/, layers/, attention/, utils/
+│   │   ├── nn/                         # `Accelerator`, `LayerSpec`, `DagGraph`, `RuntimeArtifact`
 │   │   ├── backends/
-│   │   │   ├── dataflow/       # Spatial backend (`DataflowAcceleratorBackend`, `Sequential`, `SpillPassController`)
-│   │   │   └── folded/         # Time-multiplexed backend (`EngineConfig`, `FoldedAcceleratorBackend`,
-│   │   │                       # `GemmFoldedEngine`, `GemmEngine`, `AddrGen2D`, `PreQuant`, `PostQuant`,
-│   │   │                       # `VectorSfuCore`, `SharedSfuUnit`, `VectorAluUnit`,
-│   │   │                       # `FoldedPlanner`, `FoldedWeightPacker`, `FoldedPassDesc`, `FoldedProfile`)
-│   │   ├── memory/             # DMA engines, BRAM/DDR/ASIC SRAM adapters, and DDR3 controller (`memory/ddr3/`)
-│   │   ├── io/                 # SoC tops (`UartSoC`, `TangPrimer20kDdr3SoC`, `UartBridge`, `AxiReadMem`)
-│   │   └── examples/           # Standalone Scala RTL generation templates
+│   │   │   ├── folded/                 # `GemmFoldedEngine`, `FoldedPlanner`, `VectorSfuCore`, ...
+│   │   │   └── dataflow/               # Spatial `Sequential` backend
+│   │   ├── memory/                     # Generic adapters/DMAs + isolated `memory/ddr3/`
+│   │   ├── io/                         # `UartSoC`, `TangPrimer20kDdr3SoC`, `GowinHostPll`, UART
+│   │   ├── primitives/                 # Vendor blackbox wrappers (e.g. `gowin/`)
+│   │   └── examples/                   # Standalone Scala RTL templates
 │   │
-│   └── test/src/spinalML/      # Testbenches & verification
-│       ├── ops/, layers/, ...  # Unit tests mirroring src/
-│       ├── engine/             # Folded backend tests (`GemmEngineTest`, `AddrGen2DAndQuantTest`,
-│       │                       # `VectorSfuTest`, `GemmFoldedEngineTest`, `FoldedAcceleratorTest`, `FoldedMultiTopologyTest`)
-│       ├── harness/            # Universal SoC simulation harness & memory models
-│       ├── replica/            # Bit-exact software reference oracles
-│       └── symbolicTest/       # Formal verification specs (SymbiYosys + CVC4, incl. `symbolicTest/engine/`)
+│   └── test/src/spinalML/              # ScalaTest / Verilator & formal verification
+│       ├── ops/, layers/, engine/, ... # Unit and backend tests mirroring src/
+│       ├── harness/, replica/          # Universal SoC sim harness and bit-exact oracles
+│       └── symbolicTest/               # SymbiYosys formal specs
 │
-└── tests/
-    ├── universal/              # Canonical hardware models for FPGA deployment
-    └── python/                 # Cocotb + Verilator co-simulations with NumPy golden models
+├── tests/
+│   ├── cli/                            # Python CLI & UART host pytest suite
+│   ├── onnx/                           # ONNX bridge pytest suite + `fixtures/mnist-12.onnx`
+│   ├── oracle/                         # PyTorch CPU oracle comparison suite
+│   └── universal/                      # Standalone Scala demos for `spinalml test`
+│
+└── archive/                            # Historical code and archived docs (not active)
 ```
 
 ---
 
 ## 3. Multi-Level Verification Strategy
 
-SpinalML combines three independent verification layers to guarantee correctness from mathematical invariants to silicon execution:
-
-1. **Formal Verification (SymbiYosys / BMC)**:
-   - Exhaustively proves control flows, stream handshakes (`valid` / `ready`), and absence of deadlocks across all modules and operations using SMT solvers (`cvc4`).
-   - Proves proper backpressure propagation and protocol invariants under all possible timing sequences.
-   - Run via: `python cli/main.py test-all-formal`
-
-2. **Cycle-Accurate Simulation (Verilator 5)**:
-   - High-speed C++ simulation compiling the complete generated Verilog RTL with AXI4 memory models.
-   - Executed through Mill test suites: `python cli/main.py test-all`
-
-3. **Universal Test Engine & Bit-Exact Software Oracles (`ModelReplica` & PyTorch Oracle)**:
-   - The CLI test command (`python cli/main.py test <model.scala>`) automatically generates an SoC simulation harness, loads deterministic weights, streams inputs, and verifies that hardware output matches the software oracle with zero numerical deviation (`deviation = 0.000`).
-   - PyTorch CPU oracle verification cross-checks RTL traces against PyTorch references: `python cli/main.py test-all-oracle`
+1. **Formal Verification (SymbiYosys)**: proves stream handshakes, backpressure, and absence of deadlocks (`python cli/main.py test-all-formal`).
+2. **Cycle-Accurate Simulation (Verilator 5)**: compiles generated Verilog RTL with AXI4 memory models (`python cli/main.py test-all`).
+3. **Bit-Exact Oracles & Universal Test Engine**: verifies hardware outputs against `ModelReplica` (`python cli/main.py test <Model.scala>`) and PyTorch CPU (`python cli/main.py test-all-oracle`).
+4. **Python Tooling Tests**: validates `onnx_bridge` (including ORT parity) and UART host encoding via `pytest` on `tests/onnx/` and `tests/cli/`.
