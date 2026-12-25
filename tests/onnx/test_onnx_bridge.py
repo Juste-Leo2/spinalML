@@ -327,38 +327,38 @@ def test_canonicalize_mnist12_and_ort_parity(tmp_path: Path):
     spinal_out = flat_hwc @ cg.layer_weights[3]["w"].T + cg.layer_weights[3]["b"]
     assert np.max(np.abs(ort_out - spinal_out)) < 1e-5
 
-    # Real examples/Mnist-12/mnist-12.onnx check
-    mnist_path = Path(__file__).resolve().parents[2] / "examples" / "Mnist-12" / "mnist-12.onnx"
-    if mnist_path.exists():
-        mg = parse_onnx_file(mnist_path)
-        mw = extract_onnx_weights(mnist_path)
-        mres = canonicalize_graph(mg, weights=mw)
-        # 1 const_fold_reshape + 1 reshape_to_flatten + 2 fuse_conv_bias_add + 1 fuse_matmul_bias_add + 2 normalize_conv_auto_pad
-        assert len(mres.applied) == 7
-        assert [n.op for n in mg.nodes] == ["Conv", "Relu", "MaxPool", "Conv", "Relu", "MaxPool", "Flatten", "Gemm"]
-        mrep = check_graph(mg, engine="folded")
-        assert mrep.ok, format_report_text(mrep)
-        assert not mrep.warnings, mrep.warnings
-        # Dataflow must explicitly reject padded Conv2D
-        assert not check_graph(mg, engine="dataflow").ok
-        mcg = generate_model_scala(mg, weights=mw)
-        assert "padding = 2" in mcg.scala_code
-        assert mcg.input_shape == [28, 28, 1]
-        assert mcg.output_shape == [10]
-        assert mcg.layer_count == 8
-        assert set(mcg.layer_output_tensors.keys()) == {0, 3, 7}
+    # Real tests/onnx/fixtures/mnist-12.onnx check
+    mnist_path = Path(__file__).resolve().parent / "fixtures" / "mnist-12.onnx"
+    assert mnist_path.exists(), f"Missing fixture: {mnist_path}"
+    mg = parse_onnx_file(mnist_path)
+    mw = extract_onnx_weights(mnist_path)
+    mres = canonicalize_graph(mg, weights=mw)
+    # 1 const_fold_reshape + 1 reshape_to_flatten + 2 fuse_conv_bias_add + 1 fuse_matmul_bias_add + 2 normalize_conv_auto_pad
+    assert len(mres.applied) == 7
+    assert [n.op for n in mg.nodes] == ["Conv", "Relu", "MaxPool", "Conv", "Relu", "MaxPool", "Flatten", "Gemm"]
+    mrep = check_graph(mg, engine="folded")
+    assert mrep.ok, format_report_text(mrep)
+    assert not mrep.warnings, mrep.warnings
+    # Dataflow must explicitly reject padded Conv2D
+    assert not check_graph(mg, engine="dataflow").ok
+    mcg = generate_model_scala(mg, weights=mw)
+    assert "padding = 2" in mcg.scala_code
+    assert mcg.input_shape == [28, 28, 1]
+    assert mcg.output_shape == [10]
+    assert mcg.layer_count == 8
+    assert set(mcg.layer_output_tensors.keys()) == {0, 3, 7}
 
-        # Verify ORT activation calibration produces tighter scales than blind L1 bound
-        calib_npy = tmp_path / "mnist_calib.npy"
-        np.save(calib_npy, np.random.default_rng(0).uniform(0.0, 1.0, size=(8, 1, 28, 28)).astype(np.float32))
-        cal_in, cal_outs = calibrate_onnx_activations(mnist_path, calib_npy, mcg.layer_output_tensors)
-        q_blind = quantize_layers_i8(mcg.layer_weights, input_scale=cal_in)
-        q_calib = quantize_layers_i8(mcg.layer_weights, input_scale=cal_in, output_scales=cal_outs)
-        assert 0.0 < cal_in < 1.0
-        assert q_calib[7].out_scale < q_blind[7].out_scale
-        for entry in q_calib.values():
-            assert 0 <= entry.shift <= 63
-            assert np.all(entry.scale_muls_int32 < (1 << 17))
+    # Verify ORT activation calibration produces tighter scales than blind L1 bound
+    calib_npy = tmp_path / "mnist_calib.npy"
+    np.save(calib_npy, np.random.default_rng(0).uniform(0.0, 1.0, size=(8, 1, 28, 28)).astype(np.float32))
+    cal_in, cal_outs = calibrate_onnx_activations(mnist_path, calib_npy, mcg.layer_output_tensors)
+    q_blind = quantize_layers_i8(mcg.layer_weights, input_scale=cal_in)
+    q_calib = quantize_layers_i8(mcg.layer_weights, input_scale=cal_in, output_scales=cal_outs)
+    assert 0.0 < cal_in < 1.0
+    assert q_calib[7].out_scale < q_blind[7].out_scale
+    for entry in q_calib.values():
+        assert 0 <= entry.shift <= 63
+        assert np.all(entry.scale_muls_int32 < (1 << 17))
 
 
 def test_canonicalize_qdq_constant_dequantize(tmp_path: Path):

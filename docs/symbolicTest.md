@@ -79,7 +79,7 @@ RTL is **never** modified: the specification reuses the existing test components
 
 > [!TIP]
 > To *write* a new spec (recipe, templates, API reference, checklist), see
-> [symbolicTestPlaybook.md](symbolicTestPlaybook.md) — the complete hands-on guide.
+> [`symbolicTestPlaybook.md`](../archive/docs/symbolicTestPlaybook.md) in the archive.
 
 ### Limitations of self-comparison oracles
 
