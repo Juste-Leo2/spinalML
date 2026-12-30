@@ -1,0 +1,45 @@
+{
+  "format": "spinalml-model-zoo/v1",
+  "models": [
+    {
+      "name": "squeezenet1.1-7",
+      "dtype": "fp32",
+      "size_mb": 4.73,
+      "url": "https://huggingface.co/onnxmodelzoo/squeezenet1.1-7/resolve/main/squeezenet1.1-7.onnx",
+      "sha256": "1eeff551a67ae8d565ca33b572fc4b66e3ef357b0eb2863bb9ff47a918cc4088",
+      "note": "Compact CNN with Fire modules (1x1 + 3x3 + Concat + GlobalAveragePool)"
+    },
+    {
+      "name": "squeezenet1.0-12-int8",
+      "dtype": "int8",
+      "size_mb": 1.23,
+      "url": "https://huggingface.co/onnxmodelzoo/squeezenet1.0-12-int8/resolve/main/squeezenet1.0-12-int8.onnx",
+      "sha256": "3da17dfad1b7ba23c93fac6dbf49f6db78cd42f7519e915a2e27d37c5c0a972b",
+      "note": "Quantized INT8 SqueezeNet (QLinear/QDQ diagnostic)"
+    },
+    {
+      "name": "mnist-12-int8",
+      "dtype": "int8",
+      "size_mb": 0.01,
+      "url": "https://huggingface.co/onnxmodelzoo/mnist-12-int8/resolve/main/mnist-12-int8.onnx",
+      "sha256": "5eac0752eecf4991a5e4157cf31a186f2c61090494019e87979ac17df1dae253",
+      "note": "Tiny quantized INT8 CNN (10 KB)"
+    },
+    {
+      "name": "shufflenet-v2-12-int8",
+      "dtype": "int8",
+      "size_mb": 2.28,
+      "url": "https://huggingface.co/onnxmodelzoo/shufflenet-v2-12-int8/resolve/main/shufflenet-v2-12-int8.onnx",
+      "sha256": "bf5eefde67941aa7eaa7787316c9c52c4b04e07fc9587a6ea7028883be9a8d4e",
+      "note": "Quantized INT8 ShuffleNet-v2 (Split/Transpose/Concat diagnostic)"
+    },
+    {
+      "name": "mobilenetv2-12-int8",
+      "dtype": "int8",
+      "size_mb": 3.49,
+      "url": "https://huggingface.co/onnxmodelzoo/mobilenetv2-12-int8/resolve/main/mobilenetv2-12-int8.onnx",
+      "sha256": "cc028fe6cae7bc11a4ff53cfc9b79c920e8be65ce33a904ec3e2a8f66d77f95f",
+      "note": "Quantized INT8 MobileNetV2 (depthwise + Clip diagnostic)"
+    }
+  ]
+}

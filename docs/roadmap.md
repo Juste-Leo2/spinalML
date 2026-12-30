@@ -34,7 +34,7 @@ SpinalML has moved beyond single-layer spatial prototypes into an end-to-end ONN
 - [ ] Depthwise and grouped convolutions (`groups > 1`) to unlock MobileNet-class vision models.
 - [ ] Decoder / segmentation ops: `ConvTranspose2d` and `Resize` / `Upsample`.
 - [ ] Modern activations (`SiLU`, `GELU`, `HardSwish`) in `VectorSfuCore` / `PostQuant`.
-- [ ] Consume QDQ activation `scale` / `zero_point` directly from quantized ONNX graphs without always requiring `--calib`.
+- [ ] Consume QDQ activation `scale` / `zero_point` directly from quantized ONNX graphs (delegate calibration to the ML user's own toolchain), then remove `--calib` and the runtime `onnxruntime` dependency from the CLI (keeping `onnxruntime` for `tests/onnx/` only).
 
 ### 3. Open-Source `nextpnr` Board Expansion
 - [ ] Add and silicon-validate board profiles (`boards/<slug>.json` + constraints) across Gowin, AMD/Xilinx 7-Series, and Lattice ECP5/iCE40. See [`roadmap_board.md`](roadmap_board.md) and [`CONTRIBUTING.md`](../CONTRIBUTING.md).
