@@ -610,12 +610,50 @@ def _rule_clip_to_relu(
     return False, []
 
 
+def _maybe_insert_implicit_relu(
+    graph: SpinalIrGraph,
+    node_idx: int,
+    node: SpinalIrNode,
+    y_zp_dtype: str,
+    y_zp: Optional[int],
+) -> bool:
+    """UINT8 output with zero_point=0 guarantees y >= 0, i.e. a fused ReLU."""
+    if y_zp_dtype != "UINT8" or y_zp != 0 or not node.outputs:
+        return False
+    orig_out = node.outputs[0]
+    pre_relu = f"{orig_out}_pre_relu"
+    node.outputs = [pre_relu]
+    out_sh = dict(node.out_shapes)
+    out_dt = dict(node.out_dtypes)
+    if orig_out in graph.value_shapes:
+        graph.value_shapes[pre_relu] = list(graph.value_shapes[orig_out])
+    if orig_out in graph.value_dtypes:
+        graph.value_dtypes[pre_relu] = graph.value_dtypes[orig_out]
+    node.out_shapes = {pre_relu: graph.value_shapes[pre_relu]} if pre_relu in graph.value_shapes else {}
+    node.out_dtypes = {pre_relu: graph.value_dtypes[pre_relu]} if pre_relu in graph.value_dtypes else {}
+    relu_node = SpinalIrNode(
+        id=node_idx + 1,
+        name=f"{node.name or orig_out}_implicit_relu",
+        op="Relu",
+        domain="ai.onnx",
+        inputs=[pre_relu],
+        outputs=[orig_out],
+        attrs={},
+        out_shapes=out_sh,
+        out_dtypes=out_dt,
+        subgraphs=[],
+    )
+    graph.nodes.insert(node_idx + 1, relu_node)
+    _renumber_nodes(graph)
+    return True
+
+
 def _rule_lower_qlinear_conv(
     graph: SpinalIrGraph,
     weights: Dict[str, np.ndarray],
 ) -> Tuple[bool, List[str]]:
     inits = _init_names(graph)
-    for node in graph.nodes:
+    for i, node in enumerate(graph.nodes):
         if node.op != "QLinearConv" or len(node.inputs) < 8:
             continue
         x_name, xs_name, xzp_name, w_name, ws_name, wzp_name, ys_name, yzp_name = node.inputs[:8]
@@ -653,11 +691,14 @@ def _rule_lower_qlinear_conv(
         if y_zp is not None:
             qparams["out_zp"] = y_zp
 
+        y_zp_dtype = graph.value_dtypes.get(yzp_name, "")
         node.op = "Conv"
         node.domain = "ai.onnx"
         node.inputs = new_inputs
         node.attrs["_qparams"] = qparams
-        return True, [f"lower_qlinear_conv: {node.name or node.outputs[0]} -> Conv"]
+        added_relu = _maybe_insert_implicit_relu(graph, i, node, y_zp_dtype, y_zp)
+        tag = "Conv + Relu" if added_relu else "Conv"
+        return True, [f"lower_qlinear_conv: {node.name or node.outputs[0]} -> {tag}"]
     return False, []
 
 
@@ -666,7 +707,7 @@ def _rule_lower_qlinear_matmul(
     weights: Dict[str, np.ndarray],
 ) -> Tuple[bool, List[str]]:
     inits = _init_names(graph)
-    for node in graph.nodes:
+    for i, node in enumerate(graph.nodes):
         if node.op != "QLinearMatMul" or len(node.inputs) < 8:
             continue
         a_name, as_name, azp_name, b_name, bs_name, bzp_name, ys_name, yzp_name = node.inputs[:8]
@@ -695,11 +736,14 @@ def _rule_lower_qlinear_matmul(
         if y_zp is not None:
             qparams["out_zp"] = y_zp
 
+        y_zp_dtype = graph.value_dtypes.get(yzp_name, "")
         node.op = "MatMul"
         node.domain = "ai.onnx"
         node.inputs = [a_name, b_out]
         node.attrs["_qparams"] = qparams
-        return True, [f"lower_qlinear_matmul: {node.name or node.outputs[0]} -> MatMul"]
+        added_relu = _maybe_insert_implicit_relu(graph, i, node, y_zp_dtype, y_zp)
+        tag = "MatMul + Relu" if added_relu else "MatMul"
+        return True, [f"lower_qlinear_matmul: {node.name or node.outputs[0]} -> {tag}"]
     return False, []
 
 

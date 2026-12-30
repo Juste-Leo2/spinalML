@@ -86,24 +86,25 @@ def test_qlinear_conv_matmul_add_gap_lower_and_preserve_scales(tmp_path: Path):
     )
     ir, weights, res = load_and_canonicalize(path)
     assert not res.warnings
+    # QLinearConv with UINT8 zero_point=0 gets an explicit Relu; QLinearMatMul with zero_point=12/15 does not.
     assert [n.op for n in ir.nodes] == [
-        "QuantizeLinear", "Conv", "GlobalAveragePool", "Flatten", "Gemm", "DequantizeLinear"
+        "QuantizeLinear", "Conv", "Relu", "GlobalAveragePool", "Flatten", "Gemm", "DequantizeLinear"
     ]
 
     cg = assert_pipeline_ok(ir, weights)
-    # QuantizeLinear is pass-through in codegen, so Conv is layer 0 and Gemm is layer 3.
+    # QuantizeLinear is pass-through in codegen, so Conv=0, Relu=1, GAP=2, Flatten=3, Gemm=4.
     assert cg.layer_qparams[0]["in_scale"] == pytest.approx(0.25)
     assert cg.layer_qparams[0]["out_scale"] == pytest.approx(0.5)
-    assert cg.layer_qparams[3]["in_scale"] == pytest.approx(0.4)
-    assert cg.layer_qparams[3]["out_scale"] == pytest.approx(0.9)
-    assert cg.layer_qparams[3]["out_zp"] == 15
+    assert cg.layer_qparams[4]["in_scale"] == pytest.approx(0.4)
+    assert cg.layer_qparams[4]["out_scale"] == pytest.approx(0.9)
+    assert cg.layer_qparams[4]["out_zp"] == 15
 
     # quantize_layers_i8 uses embedded scales directly without --calib.
     q = quantize_layers_i8(cg.layer_weights, layer_parents=cg.layer_parents, layer_qparams=cg.layer_qparams)
     assert q[0].in_scale == pytest.approx(0.25)
     assert q[0].out_scale == pytest.approx(0.5)
-    assert q[3].in_scale == pytest.approx(0.4)
-    assert q[3].out_scale == pytest.approx(0.9)
+    assert q[4].in_scale == pytest.approx(0.4)
+    assert q[4].out_scale == pytest.approx(0.9)
 
     # Verify dequantized per-channel Conv weight and int32 bias math.
     expected_w0 = w_c[0].astype(np.float32) * w_cs[0]
@@ -112,4 +113,38 @@ def test_qlinear_conv_matmul_add_gap_lower_and_preserve_scales(tmp_path: Path):
     assert np.allclose(cg.layer_weights[0]["b"], expected_bc, atol=1e-6)
 
     # Verify QLinearAdd fused bias math: (b_m - 10) * 0.01 = [0.0, 0.1, 0.2]
-    assert np.allclose(cg.layer_weights[3]["b"], np.array([0.0, 0.1, 0.2], dtype=np.float32), atol=1e-6)
+    assert np.allclose(cg.layer_weights[4]["b"], np.array([0.0, 0.1, 0.2], dtype=np.float32), atol=1e-6)
+
+
+def test_qlinear_conv_signed_int8_zp_zero_does_not_insert_relu(tmp_path: Path):
+    w_c = np.ones((1, 1, 1, 1), dtype=np.int8)
+    x = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 1, 2, 2])
+    y = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 1, 2, 2])
+    nodes = [
+        helper.make_node("QuantizeLinear", ["x", "xs", "xzp"], ["xq"]),
+        helper.make_node(
+            "QLinearConv",
+            ["xq", "xs", "xzp", "wc", "wcs", "wczp", "cs", "czp"],
+            ["cq"],
+            kernel_shape=[1, 1],
+        ),
+        helper.make_node("DequantizeLinear", ["cq", "cs", "czp"], ["y"]),
+    ]
+    path = save_model(
+        tmp_path,
+        "qlinear_signed",
+        nodes,
+        [x],
+        [y],
+        inits=[
+            numpy_helper.from_array(np.array(0.1, dtype=np.float32), "xs"),
+            numpy_helper.from_array(np.array(0, dtype=np.int8), "xzp"),
+            numpy_helper.from_array(w_c, "wc"),
+            numpy_helper.from_array(np.array(0.1, dtype=np.float32), "wcs"),
+            numpy_helper.from_array(np.array(0, dtype=np.int8), "wczp"),
+            numpy_helper.from_array(np.array(0.1, dtype=np.float32), "cs"),
+            numpy_helper.from_array(np.array(0, dtype=np.int8), "czp"),
+        ],
+    )
+    ir, _, _ = load_and_canonicalize(path)
+    assert [n.op for n in ir.nodes] == ["QuantizeLinear", "Conv", "DequantizeLinear"]
