@@ -470,7 +470,8 @@ object FoldedPlanner {
     def rowAligned(wIn: Int, inC: Int, wOut: Int, outC: Int, macK: Int, wordBytes: Int, axiBytes: Int): Boolean = {
       val inRowBytes  = wIn * ((inC + macK - 1) / macK) * wordBytes
       val outRowBytes = wOut * ((outC + macK - 1) / macK) * wordBytes
-      (inRowBytes % axiBytes == 0) && (outRowBytes % axiBytes == 0)
+      if (wordBytes % 4 == 0) (inRowBytes % 4 == 0) && (outRowBytes % 4 == 0)
+      else (inRowBytes % axiBytes == 0) && (outRowBytes % axiBytes == 0)
     }
 
     def choose(

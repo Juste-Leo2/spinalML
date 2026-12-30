@@ -24,15 +24,15 @@ SpinalML has moved beyond single-layer spatial prototypes into an end-to-end ONN
 ### 1. Remove `GemmFolded` Memory & Area Bottlenecks
 *(Context: concrete bottlenecks measured during the 64×64 vision bring-up in [`rps_64x64_limits_feedback_2026-12-23.md`](rps_64x64_limits_feedback_2026-12-23.md).)*
 
-- [x] **Spatial `mTile` DDR3 streaming (row-aligned)**: `BandTiling` in `FoldedPlanner.scala` (opt-in via `spatialTiling = true` in `EngineConfig`) streams horizontal row bands between `sramA` and DDR3 for `Conv2D`, `MaxPool2D`, and `AvgPool2D` when row widths are AXI-beat aligned.
-  - [ ] Remaining `BandTiling` gaps: lift `rowAligned` (`inRowBytes`/`outRowBytes % axiBytes != 0`) via unaligned DMA load/store (`WSTRB` or read-modify-write), pass `strideH`/`strideW` for strided `Conv2D`, validate bounded SRAM across large/unaligned resolutions, and enable `spatialTiling` by default on DDR3 presets.
+- [x] **Spatial `mTile` DDR3 streaming**: `BandTiling` in `FoldedPlanner.scala` (opt-in via `spatialTiling = true` in `EngineConfig`) streams horizontal row bands between `sramA` and DDR3 for `Conv2D` (including `stride > 1`), `MaxPool2D`, and `AvgPool2D`, including unaligned row widths (`rowBytes % 4 == 0`) via DMA head-skip and byte-level `WSTRB` stores with zero read-modify-write.
+  - [ ] Remaining polish: enable `spatialTiling = true` by default on DDR3 presets after full-suite verification, and optionally extend streaming to `Conv1D` / `Add` / `Concat`.
 - [x] **`SramArena` defragmentation / ping-pong placement**: implemented in PR #27 (`FoldedPlanner.scala`).
 - [ ] **Early resource fit check**: verify estimated BSRAM/LUT usage against `boards/<slug>.json` `limits` during Scala/CLI planning *before* running a 10-minute Yosys/`nextpnr` build.
 - [ ] **Leaner DDR3 weight packing**: reduce beat-alignment/tile padding overhead in `weights.bin` on 128-bit DDR targets.
 
 ### 2. Broaden ONNX & Operator Coverage (`GemmFolded` + `onnx_bridge`)
 - [ ] Depthwise and grouped convolutions (`groups > 1`) to unlock MobileNet-class vision models.
-- [ ] Strided `Conv2D` / `Conv1D` (`stride > 1`) in `LayerSpec` / `GemmFoldedEngine` / `ModelReplica` (required by SqueezeNet, ResNet, MobileNet).
+- [x] Strided `Conv2D` / `Conv1D` (`stride > 1`) in `LayerSpec` / `GemmFoldedEngine` / `BandTiling` / `FoldedHandlers` / `onnx_bridge` (unblocks SqueezeNet `1.1-7` and `1.0-12-int8` checker).
 - [x] Non-power-of-2 `AvgPool2D` / `AvgPool1D` window sizes and `LayerNorm1D` channel counts (uses zero-DSP shift when `isPow2`, precomputed reciprocal multiply-shift / float inverse otherwise).
 - [ ] Decoder / segmentation ops: `ConvTranspose2d` and `Resize` / `Upsample`.
 - [ ] Modern activations (`SiLU`, `GELU`, `HardSwish`) in `VectorSfuCore` / `PostQuant`.
