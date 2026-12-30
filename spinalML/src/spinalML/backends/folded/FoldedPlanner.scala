@@ -259,8 +259,8 @@ object FoldedPlanner {
     var needRequant = false
     var needRelu    = false
     var maxBias     = engineCfg.maxTileN
-    var maxHIn      = inputShape.headOption.getOrElse(1)
-    var maxWIn      = if (inputShape.length >= 2) inputShape(1) else 1
+    var maxHIn      = if (inputShape.length >= 3) inputShape(0) else 1
+    var maxWIn      = if (inputShape.length >= 3) inputShape(1) else inputShape.headOption.getOrElse(1)
     var maxHOut     = maxHIn
     var maxWOut     = maxWIn
     var maxCChunks  = 4
@@ -268,6 +268,8 @@ object FoldedPlanner {
     var maxKW       = 1
     var maxPadTop   = 2
     var maxPadLeft  = 2
+    var maxStrideH  = 4
+    var maxStrideW  = 4
     var maxRowElems    = engineCfg.vecLanes
     var maxRows        = 1
     var maxLogWindow   = 8
@@ -300,8 +302,10 @@ object FoldedPlanner {
     private val vecLanes = engineCfg.vecLanes
 
     def recordShapes(shIn: Seq[Int], shOut: Seq[Int]): Unit = {
-      if (shIn.length >= 2) { maxHIn = maxHIn max shIn(0); maxWIn = maxWIn max shIn(1) }
-      if (shOut.length >= 2) { maxHOut = maxHOut max shOut(0); maxWOut = maxWOut max shOut(1) }
+      if (shIn.length >= 3) { maxHIn = maxHIn max shIn(0); maxWIn = maxWIn max shIn(1) }
+      else if (shIn.length == 2) { maxWIn = maxWIn max shIn(0) }
+      if (shOut.length >= 3) { maxHOut = maxHOut max shOut(0); maxWOut = maxWOut max shOut(1) }
+      else if (shOut.length == 2) { maxWOut = maxWOut max shOut(0) }
     }
 
     private def recordGemmParams(inC: Int, outC: Int, wIs4Bit: Boolean, hasBiasSpec: Boolean): Unit = {
@@ -315,11 +319,13 @@ object FoldedPlanner {
       case c: Conv2D =>
         maxKH = maxKH max c.kernelSize; maxKW = maxKW max c.kernelSize
         maxPadTop = maxPadTop max c.padTop; maxPadLeft = maxPadLeft max c.padLeft
+        maxStrideH = maxStrideH max c.stride; maxStrideW = maxStrideW max c.stride
         val w4 = c.customWeightType.exists(_.getBitsWidth == 4) || p.isW4
         recordGemmParams(c.inChannels, c.outChannels, w4, c.hasBias)
         maxBias = maxBias max (c.outChannels min engineCfg.maxTileN)
       case c: Conv1D =>
         maxKW = maxKW max c.kernelSize
+        maxStrideW = maxStrideW max c.stride
         val w4 = c.customWeightType.exists(_.getBitsWidth == 4) || p.isW4
         recordGemmParams(c.inChannels, c.outChannels, w4, c.hasBias)
       case l: Linear =>
@@ -398,7 +404,7 @@ object FoldedPlanner {
         maxHIn = maxHIn max 2, maxWIn = maxWIn max 2,
         maxHOut = maxHOut max 2, maxWOut = maxWOut max 2,
         maxCChunks = maxCChunks max 2, maxKernelH = maxKH max 2, maxKernelW = maxKW max 2,
-        maxStrideH = 4, maxStrideW = 4, maxPadTop = maxPadTop, maxPadLeft = maxPadLeft, maxMemDepth = sramAWords
+        maxStrideH = maxStrideH, maxStrideW = maxStrideW, maxPadTop = maxPadTop, maxPadLeft = maxPadLeft, maxMemDepth = sramAWords
       )
       val pqCfg = PostQuantConfig(
         vecLanes = vecLanes, macK = macK, accBits = accBits, outElemBits = elemBits,
@@ -796,9 +802,10 @@ object FoldedPlanner {
       val dstRowWords = (nTot + macK - 1) / macK
       val inWords     = shapeToSramWords(inShape, macK)
       val outWords    = mTot * dstRowWords
-      val (padTop, padLeft) = spec match {
-        case c: Conv2D => (c.padTop, c.padLeft)
-        case _         => (0, 0)
+      val (padTop, padLeft, strideH, strideW) = spec match {
+        case c: Conv2D => (c.padTop, c.padLeft, c.stride, c.stride)
+        case c: Conv1D => (0, 0, 1, c.stride)
+        case _         => (0, 0, 1, 1)
       }
       val wIs4Bit    = specW4 || p.isW4
       val wWordBytes = (macN * macK * (if (wIs4Bit) 4 else elemBits)) / 8
@@ -810,7 +817,7 @@ object FoldedPlanner {
 
       val bandOpt = if (engineCfg.spatialTiling && spec.isInstanceOf[Conv2D] &&
         (inWords + outWords > sramAWords || (inNode == 0 && inputInDdr))) {
-        BandTiling.choose(hIn, wIn, inC, hOut, wOut, nTot, kH, 1, padTop, sramAWords, macK, wordBytes, axiBytes)
+        BandTiling.choose(hIn, wIn, inC, hOut, wOut, nTot, kH, strideH, padTop, sramAWords, macK, wordBytes, axiBytes)
       } else None
 
       bandOpt match {
@@ -827,7 +834,7 @@ object FoldedPlanner {
             val bandMTiles = (bandM + engineCfg.maxTileM - 1) / engineCfg.maxTileM
             val bandDdrOff = mTilesToOff.getOrElseUpdate(bandMTiles,
               allocGemmWeights(nTot, bandM, kTiles, totalChunks, wWordBytes))
-            val (yInStart, bandHIn, effPadTop) = BandTiling.bandInBounds(yOut, bh, hIn, kH, 1, padTop)
+            val (yInStart, bandHIn, effPadTop) = BandTiling.bandInBounds(yOut, bh, hIn, kH, strideH, padTop)
             passes += DmaSpillPassDesc(false, 0, inDdrBase + yInStart * bt.inRowBytes, bandHIn * bt.inRowWords, inUsePrimary)
             passes += GemmPassDesc(
               bank = layerBank, needLoadW = true, wIs4Bit = wIs4Bit, wDdrOffsetBytes = bandDdrOff,
@@ -835,7 +842,7 @@ object FoldedPlanner {
               tailMask = tailMask, isLinear = false,
               aBaseWord = 0,
               hIn = bandHIn, wIn = wIn, wOut = wOut, cChunks = cChunks, wordsPerRow = wIn * cChunks,
-              kH = kH, kW = kW, strideH = 1, strideW = 1, padTop = effPadTop, padLeft = padLeft,
+              kH = kH, kW = kW, strideH = strideH, strideW = strideW, padTop = effPadTop, padLeft = padLeft,
               dstBaseWord = dstBase, dstRowStrideWords = dstRowWords,
               biasEn = biasEn, requantEn = !isFloat, reluEn = fuseRelu, zpOut = p.zpOut,
               srcLayerIdx = idx, inKReal = inC
@@ -856,7 +863,7 @@ object FoldedPlanner {
             tailMask = tailMask, isLinear = isLinear,
             aBaseWord = inBase,
             hIn = hIn, wIn = wIn, wOut = wOut, cChunks = cChunks, wordsPerRow = wIn * cChunks,
-            kH = kH, kW = kW, strideH = 1, strideW = 1, padTop = padTop, padLeft = padLeft,
+            kH = kH, kW = kW, strideH = strideH, strideW = strideW, padTop = padTop, padLeft = padLeft,
             dstBaseWord = dstBase, dstRowStrideWords = dstRowWords,
             biasEn = biasEn, requantEn = !isFloat, reluEn = fuseRelu, zpOut = p.zpOut,
             srcLayerIdx = idx, inKReal = inC
@@ -992,7 +999,7 @@ object FoldedPlanner {
         }
         val bandOpt = spec match {
           case c: Conv2D =>
-            BandTiling.minBandWords(shIn(0), shIn(1), c.inChannels, shOut(0), shOut(1), c.outChannels, c.kernelSize, 1, c.padTop, macK, wordBytes, axiBytes)
+            BandTiling.minBandWords(shIn(0), shIn(1), c.inChannels, shOut(0), shOut(1), c.outChannels, c.kernelSize, c.stride, c.padTop, macK, wordBytes, axiBytes)
           case mp: MaxPool2D =>
             BandTiling.minBandWords(shIn(0), shIn(1), shIn(2), shOut(0), shOut(1), shOut(2), mp.poolSize, mp.stride, 0, macK, wordBytes, axiBytes)
           case ap: AvgPool2D =>

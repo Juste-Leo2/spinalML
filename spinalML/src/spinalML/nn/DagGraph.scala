@@ -121,7 +121,8 @@ final class NodeRef private[nn] (
     spillKSlice: Int = -1,
     hasBias: Boolean = true,
     padding: Int = 0,
-    pads: Option[(Int, Int, Int, Int)] = None // (top, left, bottom, right)
+    pads: Option[(Int, Int, Int, Int)] = None, // (top, left, bottom, right)
+    stride: Int = 1
   ): NodeRef = {
     val (pTop, pLeft, pBottom, pRight) = pads.getOrElse((padding, padding, padding, padding))
     apply(Conv2D(
@@ -137,7 +138,8 @@ final class NodeRef private[nn] (
       padTop = pTop,
       padLeft = pLeft,
       padBottom = pBottom,
-      padRight = pRight
+      padRight = pRight,
+      stride = stride
     ))
   }
 
@@ -149,7 +151,8 @@ final class NodeRef private[nn] (
     weightLanes: Int = -1,
     lanes: Int = 1,
     spillKSlice: Int = -1,
-    hasBias: Boolean = true
+    hasBias: Boolean = true,
+    stride: Int = 1
   ): NodeRef = apply(Conv1D(
     inChannels = shape.last,
     outChannels = outChannels,
@@ -159,7 +162,8 @@ final class NodeRef private[nn] (
     weightLanes = weightLanes,
     lanes = lanes,
     spillKSlice = spillKSlice,
-    hasBias = hasBias
+    hasBias = hasBias,
+    stride = stride
   ))
 
   def linear(

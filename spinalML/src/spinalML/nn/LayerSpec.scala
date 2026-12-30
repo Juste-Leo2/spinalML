@@ -68,8 +68,10 @@ case class Conv2D(
   padTop: Int = 0,
   padLeft: Int = 0,
   padBottom: Int = 0,
-  padRight: Int = 0
+  padRight: Int = 0,
+  stride: Int = 1
 ) extends SpillableGEMM {
+  require(stride >= 1, s"Conv2D stride must be >= 1 (got $stride)")
   require(padTop >= 0 && padLeft >= 0 && padBottom >= 0 && padRight >= 0,
     s"Conv2D padding must be non-negative (got top=$padTop, left=$padLeft, bottom=$padBottom, right=$padRight)")
   require(weightLanes == -1 || (weightLanes > 0 && (kernelSize * kernelSize * inChannels) % weightLanes == 0),
@@ -91,8 +93,8 @@ case class Conv2D(
     require(inShape.length >= 2, "Conv2D requires at least 2D input shape (H, W)")
     val h = inShape(0)
     val w = inShape(1)
-    val hOut = h + padTop + padBottom - kernelSize + 1
-    val wOut = w + padLeft + padRight - kernelSize + 1
+    val hOut = (h + padTop + padBottom - kernelSize) / stride + 1
+    val wOut = (w + padLeft + padRight - kernelSize) / stride + 1
     Seq(hOut, wOut, outChannels)
   }
   
@@ -162,8 +164,10 @@ case class Conv1D(
   // (same gabarit as Conv2D).
   // -1 (default) = no spill, legacy one-shot convolution.
   spillKSlice: Int = -1,
-  hasBias: Boolean = true
+  hasBias: Boolean = true,
+  stride: Int = 1
 ) extends SpillableGEMM {
+  require(stride >= 1, s"Conv1D stride must be >= 1 (got $stride)")
   require(weightLanes == -1 || (weightLanes > 0 && (kernelSize * inChannels) % weightLanes == 0),
     s"Conv1D weightLanes=$weightLanes must be -1 or a positive divisor of K*inChannels=${kernelSize * inChannels}")
   require(spillKSlice == -1 || (spillKSlice > 0 && (kernelSize * inChannels) % spillKSlice == 0),
@@ -182,7 +186,7 @@ case class Conv1D(
   override def getOutShape(inShape: Seq[Int]): Seq[Int] = {
     require(inShape.length >= 2, "Conv1D requires at least 2D input shape (L, C)")
     val l = inShape(0)
-    val lOut = l - kernelSize + 1
+    val lOut = (l - kernelSize) / stride + 1
     Seq(lOut, outChannels)
   }
   

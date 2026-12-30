@@ -103,7 +103,7 @@ def test_checker_rejects_non_square_conv_and_pool(tmp_path: Path):
     rep_gap = check_graph(load_and_canonicalize(p_gap)[0], engine="folded")
     assert rep_gap.ok, rep_gap.errors
 
-    # Strided Conv2D
+    # Strided Conv2D: supported on folded (uniform stride), rejected on dataflow and for asymmetric strides
     p_cs = save_model(
         tmp_path,
         "conv_stride2",
@@ -112,8 +112,21 @@ def test_checker_rejects_non_square_conv_and_pool(tmp_path: Path):
         [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 2, 6, 6])],
         inits=[numpy_helper.from_array(np.zeros((2, 2, 3, 3), dtype=np.float32), "w")],
     )
-    rep_cs = check_graph(load_and_canonicalize(p_cs)[0], engine="folded")
-    assert not rep_cs.ok and any("[HW_CONSTRAINT]" in e and "strides=" in e for e in rep_cs.errors)
+    ir_cs, _, _ = load_and_canonicalize(p_cs)
+    assert check_graph(ir_cs, engine="folded").ok
+    rep_cs_df = check_graph(ir_cs, engine="dataflow")
+    assert not rep_cs_df.ok and any("[ENGINE_LIMIT]" in e and "strides=" in e for e in rep_cs_df.errors)
+
+    p_cs_asym = save_model(
+        tmp_path,
+        "conv_stride_asym",
+        [helper.make_node("Conv", ["x", "w"], ["y"], kernel_shape=[3, 3], strides=[2, 1])],
+        [x13],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 2, 6, 11])],
+        inits=[numpy_helper.from_array(np.zeros((2, 2, 3, 3), dtype=np.float32), "w")],
+    )
+    rep_cs_asym = check_graph(load_and_canonicalize(p_cs_asym)[0], engine="folded")
+    assert not rep_cs_asym.ok and any("[HW_CONSTRAINT]" in e and "equal H/W strides" in e for e in rep_cs_asym.errors)
 
 
 def test_checker_rejects_unsupported_concat_add_flatten_matmul_and_batch(tmp_path: Path):

@@ -122,8 +122,8 @@ object FoldedHandlers {
     val inC   = if (curShape.length >= 3) curShape(2) else 1
     val k     = c.kernelSize
     val outC  = c.outChannels
-    val hOut  = hIn + c.padTop + c.padBottom - k + 1
-    val wOut  = wIn + c.padLeft + c.padRight - k + 1
+    val hOut  = (hIn + c.padTop + c.padBottom - k) / c.stride + 1
+    val wOut  = (wIn + c.padLeft + c.padRight - k) / c.stride + 1
     val nextShape = Seq(hOut, wOut, outC)
     val tapStride = k * k * inC
 
@@ -133,8 +133,8 @@ object FoldedHandlers {
         val out = for (yo <- 0 until hOut; xo <- 0 until wOut; oc <- 0 until outC) yield {
           var acc = 0L
           for (ky <- 0 until k; kx <- 0 until k) {
-            val iy = yo - c.padTop + ky
-            val ix = xo - c.padLeft + kx
+            val iy = yo * c.stride - c.padTop + ky
+            val ix = xo * c.stride - c.padLeft + kx
             if (iy >= 0 && iy < hIn && ix >= 0 && ix < wIn) {
               val wBase = oc * tapStride + (ky * k + kx) * inC
               for (ic <- 0 until inC) {
@@ -151,8 +151,8 @@ object FoldedHandlers {
         val out = for (yo <- 0 until hOut; xo <- 0 until wOut; oc <- 0 until outC) yield {
           var acc = PZERO
           for (ky <- 0 until k; kx <- 0 until k) {
-            val iy = yo - c.padTop + ky
-            val ix = xo - c.padLeft + kx
+            val iy = yo * c.stride - c.padTop + ky
+            val ix = xo * c.stride - c.padLeft + kx
             val wBase = oc * tapStride + (ky * k + kx) * inC
             val tapProds = for (ic <- 0 until inC) yield {
               val pix = if (iy >= 0 && iy < hIn && ix >= 0 && ix < wIn) grid(iy)(ix)(ic) else PZERO
@@ -179,7 +179,7 @@ object FoldedHandlers {
     val inC   = if (curShape.length >= 2) curShape(1) else 1
     val k     = c.kernelSize
     val outC  = c.outChannels
-    val lOut  = lIn - k + 1
+    val lOut  = (lIn - k) / c.stride + 1
     val nextShape = Seq(lOut, outC)
     val tapStride = k * inC
 
@@ -189,7 +189,7 @@ object FoldedHandlers {
         val out = for (pos <- 0 until lOut; oc <- 0 until outC) yield {
           var acc = 0L
           for (kk <- 0 until k; ic <- 0 until inC) {
-            val pix = raw((pos + kk) * inC + ic)
+            val pix = raw((pos * c.stride + kk) * inC + ic)
             val w   = p.weightsInt(oc * tapStride + kk * inC + ic).toLong
             acc += pix * w
           }
@@ -203,7 +203,7 @@ object FoldedHandlers {
           var acc = PZERO
           for (kk <- 0 until k) {
             val tapProds = for (ic <- 0 until inC) yield {
-              val pix = raw((pos + kk) * inC + ic)
+              val pix = raw((pos * c.stride + kk) * inC + ic)
               val w   = fromDouble(p.weightsDouble(oc * tapStride + kk * inC + ic), ft.expBits, ft.mantBits)
               fmul(pix, w, ft.expBits, ft.mantBits)
             }

@@ -24,9 +24,9 @@ SpinalML has moved beyond single-layer spatial prototypes into an end-to-end ONN
 ### 1. Remove `GemmFolded` Memory & Area Bottlenecks
 *(Context: concrete bottlenecks measured during the 64×64 vision bring-up in [`rps_64x64_limits_feedback_2026-12-23.md`](rps_64x64_limits_feedback_2026-12-23.md).)*
 
-- [ ] **Spatial `mTile` DDR3 streaming**: stream large intermediate feature maps row-by-row/tile-by-tile between `sramA` and DDR3 so on-chip BSRAM stays bounded (`<= 24–32 KiB`) regardless of input resolution.
-  - Note (`BandTiling` row alignment): `BandTiling.rowAligned` in `FoldedPlanner.scala` requires `inRowBytes` and `outRowBytes` to be multiples of the AXI bus width (16 B on 128-bit DDR3). Unusual widths where `wIn * ceil(C/4) % 4 != 0` (e.g. `53x47x3` tested with `WeirdNet`) fall back safely to full-layer allocation (`sramA = 12,455` words, `38/46` BSRAM on Tang Primer 20K). Supporting them later would require unaligned DMA load/store (`WSTRB` or read-modify-write for stores) or row-head skipping in `GemmFoldedEngine.scala`.
-- [ ] **`SramArena` defragmentation / ping-pong placement**: avoid `IllegalStateException` fragmentation in tight `8192`-word SRAM budgets (`FoldedPlanner.scala`) via ping-pong top/bottom allocation or clean spill fallback.
+- [x] **Spatial `mTile` DDR3 streaming (row-aligned)**: `BandTiling` in `FoldedPlanner.scala` (opt-in via `spatialTiling = true` in `EngineConfig`) streams horizontal row bands between `sramA` and DDR3 for `Conv2D`, `MaxPool2D`, and `AvgPool2D` when row widths are AXI-beat aligned.
+  - [ ] Remaining `BandTiling` gaps: lift `rowAligned` (`inRowBytes`/`outRowBytes % axiBytes != 0`) via unaligned DMA load/store (`WSTRB` or read-modify-write), pass `strideH`/`strideW` for strided `Conv2D`, validate bounded SRAM across large/unaligned resolutions, and enable `spatialTiling` by default on DDR3 presets.
+- [x] **`SramArena` defragmentation / ping-pong placement**: implemented in PR #27 (`FoldedPlanner.scala`).
 - [ ] **Early resource fit check**: verify estimated BSRAM/LUT usage against `boards/<slug>.json` `limits` during Scala/CLI planning *before* running a 10-minute Yosys/`nextpnr` build.
 - [ ] **Leaner DDR3 weight packing**: reduce beat-alignment/tile padding overhead in `weights.bin` on 128-bit DDR targets.
 

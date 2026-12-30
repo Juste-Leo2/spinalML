@@ -762,6 +762,8 @@ case class Sequential(
 
     val nextTensor: Tensor[Data] = layer match {
       case c: Conv1D =>
+        require(c.stride == 1,
+          s"Conv1D stride=${c.stride} is only supported on EngineMode.GemmFolded (not Dataflow)")
         // Spill sizing (mirror of the Conv2D block below): the K-pass GEMM
         // needs the windowed row drain (temporal) and a re-streamable A every
         // pass; M*N full-width partials sized here (M = L-K+1 windows).
@@ -852,6 +854,8 @@ case class Sequential(
         conv1Out
 
       case c: Conv2D =>
+        require(c.stride == 1,
+          s"Conv2D stride=${c.stride} is only supported on EngineMode.GemmFolded (not Dataflow)")
         require(c.padTop == 0 && c.padLeft == 0 && c.padBottom == 0 && c.padRight == 0,
           s"Conv2D padding (top=${c.padTop}, left=${c.padLeft}, bottom=${c.padBottom}, right=${c.padRight}) is only supported on EngineMode.GemmFolded (not Dataflow)")
         // Integer-domain convolutions: narrow SInt weights (e.g. true I4
