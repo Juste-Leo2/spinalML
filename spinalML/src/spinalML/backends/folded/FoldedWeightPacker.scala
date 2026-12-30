@@ -103,7 +103,7 @@ object FoldedWeightPacker {
     val wordBytes = wordBits / 8
 
     var ddrOff = g.wDdrOffsetBytes
-    for (nStart <- 0 until g.nTot by maxTileN; mStart <- 0 until g.mTot by maxTileM; kt <- 0 until g.kTiles) {
+    for (nStart <- 0 until g.nTot by maxTileN; kt <- 0 until g.kTiles) {
       val curN       = (g.nTot - nStart) min maxTileN
       val kOff       = kt * maxChunksK
       val curChunks  = (g.totalChunks - kOff) min maxChunksK

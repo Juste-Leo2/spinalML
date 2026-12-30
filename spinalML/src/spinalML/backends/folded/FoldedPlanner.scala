@@ -589,9 +589,9 @@ object FoldedPlanner {
       (inDdrBase, inUsePrimary, outDdrOff)
     }
 
-    private def allocGemmWeights(nTot: Int, mTot: Int, kTiles: Int, totalChunks: Int, wWordBytes: Int): Int = {
+    private def allocGemmWeights(nTot: Int, kTiles: Int, totalChunks: Int, wWordBytes: Int): Int = {
       val layerDdrOff = ddrCursor
-      for (nStart <- 0 until nTot by engineCfg.maxTileN; mStart <- 0 until mTot by engineCfg.maxTileM; kt <- 0 until kTiles) {
+      for (nStart <- 0 until nTot by engineCfg.maxTileN; kt <- 0 until kTiles) {
         val curN       = (nTot - nStart) min engineCfg.maxTileN
         val kOff       = kt * engineCfg.maxChunksK
         val curChunks  = (totalChunks - kOff) min engineCfg.maxChunksK
@@ -827,18 +827,15 @@ object FoldedPlanner {
           val (inDdrBase, inUsePrimary, outDdrOff) = prepareTiledBuffers(inNode, effOutNodeId, aliasOpt, outWords)
           val dstBase = bt.maxBandInWords
           val layerBank = wBankCursor & 1
-          val mTilesToOff = scala.collection.mutable.HashMap[Int, Int]()
+          val layerDdrOff = allocGemmWeights(nTot, kTiles, totalChunks, wWordBytes)
           var yOut = 0
           while (yOut < hOut) {
             val bh = (hOut - yOut) min bt.tileH
             val bandM = bh * wOut
-            val bandMTiles = (bandM + engineCfg.maxTileM - 1) / engineCfg.maxTileM
-            val bandDdrOff = mTilesToOff.getOrElseUpdate(bandMTiles,
-              allocGemmWeights(nTot, bandM, kTiles, totalChunks, wWordBytes))
             val (yInStart, bandHIn, effPadTop) = BandTiling.bandInBounds(yOut, bh, hIn, kH, strideH, padTop)
             passes += DmaSpillPassDesc(false, 0, inDdrBase + yInStart * bt.inRowBytes, bandHIn * bt.inRowWords, inUsePrimary)
             passes += GemmPassDesc(
-              bank = layerBank, needLoadW = true, wIs4Bit = wIs4Bit, wDdrOffsetBytes = bandDdrOff,
+              bank = layerBank, needLoadW = true, wIs4Bit = wIs4Bit, wDdrOffsetBytes = layerDdrOff,
               mTot = bandM, nTot = nTot, totalChunks = totalChunks, kTiles = kTiles,
               tailMask = tailMask, isLinear = false,
               aBaseWord = 0,
@@ -857,7 +854,7 @@ object FoldedPlanner {
           val inBase      = ensureLoaded(inNode, Set.empty)
           val dstBase     = allocDst(outWords, effOutNodeId, Set(inNode))
           val layerBank   = wBankCursor & 1
-          val layerDdrOff = allocGemmWeights(nTot, mTot, kTiles, totalChunks, wWordBytes)
+          val layerDdrOff = allocGemmWeights(nTot, kTiles, totalChunks, wWordBytes)
           passes += GemmPassDesc(
             bank = layerBank, needLoadW = true, wIs4Bit = wIs4Bit, wDdrOffsetBytes = layerDdrOff,
             mTot = mTot, nTot = nTot, totalChunks = totalChunks, kTiles = kTiles,

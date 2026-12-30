@@ -676,8 +676,9 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
   val tileMStart    = Reg(UInt(mTotW bits)) init (0)
   val tileKt        = Reg(UInt(kTilesW bits)) init (0)
   val tileKOff      = Reg(UInt(totalChunksW bits)) init (0)
-  val tileBank      = RegInit(False)
-  val tileWDdrOff   = Reg(UInt(ddrOffW bits)) init (0)
+  val tileBank        = RegInit(False)
+  val tileWDdrOff     = Reg(UInt(ddrOffW bits)) init (0)
+  val tileNBaseDdrOff = Reg(UInt(ddrOffW bits)) init (0)
   val tileABaseWord = Reg(UInt(sramAddrW bits)) init (0)
   val tileDstWord   = Reg(UInt(sramAddrW bits)) init (0)
   val tileYOut      = Reg(UInt(prof.addrCfg.hOutW bits)) init (0)
@@ -946,8 +947,9 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
 
         when(gemmPhase === 5) {
           // Latch layer-base fields and initial tile-end flags after stateDecodeInstr registers instrReg
-          tileBank      := instrReg.bank(0)
-          tileWDdrOff   := instrReg.wDdrOffset
+          tileBank        := instrReg.bank(0)
+          tileWDdrOff     := instrReg.wDdrOffset
+          tileNBaseDdrOff := instrReg.wDdrOffset
           tileABaseWord := instrReg.aBaseWord
           tileDstWord   := instrReg.dstBaseWord
           tileHasNextK  := nextKFlag(U(0, kTilesW bits))
@@ -1092,8 +1094,9 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
               }
             } elsewhen(tileHasNextM) {
               val nextM = (tileMStart + U(maxTileM)).resize(mTotW)
-              tileWDdrOff  := nextWDdrOff
-              tileBank     := nextBank
+              // Reuse weights for the current nStart group across all spatial mStart tiles.
+              tileWDdrOff  := tileNBaseDdrOff
+              when(tileKt =/= 0) { tileBank := nextBank }
               tileKt       := 0
               tileHasNextK := nextKFlag(U(0, kTilesW bits))
               tileHasNextM := nextMFlag(nextM)
@@ -1115,8 +1118,9 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
             } elsewhen(tileHasNextN) {
               val nextNStart = (tileNStart + U(maxTileN)).resize(nTotW)
               val nextDstN   = (instrReg.dstBaseWord + (nextNStart >> log2Up(macK)).resize(sramAddrW)).resize(sramAddrW)
-              tileWDdrOff   := nextWDdrOff
-              tileBank      := nextBank
+              tileWDdrOff     := nextWDdrOff
+              tileNBaseDdrOff := nextWDdrOff
+              tileBank        := nextBank
               tileKt        := 0
               tileHasNextK  := nextKFlag(U(0, kTilesW bits))
               tileHasNextM  := nextMFlag(U(0, mTotW bits))
