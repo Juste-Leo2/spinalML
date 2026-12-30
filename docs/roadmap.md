@@ -24,8 +24,8 @@ SpinalML has moved beyond single-layer spatial prototypes into an end-to-end ONN
 ### 1. Remove `GemmFolded` Memory & Area Bottlenecks
 *(Context: concrete bottlenecks measured during the 64×64 vision bring-up in [`rps_64x64_limits_feedback_2026-12-23.md`](rps_64x64_limits_feedback_2026-12-23.md).)*
 
-- [x] **Spatial `mTile` DDR3 streaming**: `BandTiling` in `FoldedPlanner.scala` (opt-in via `spatialTiling = true` in `EngineConfig`) streams horizontal row bands between `sramA` and DDR3 for `Conv2D` (including `stride > 1`), `MaxPool2D`, and `AvgPool2D`, including unaligned row widths (`rowBytes % 4 == 0`) via DMA head-skip and byte-level `WSTRB` stores with zero read-modify-write.
-  - [ ] Remaining polish: enable `spatialTiling = true` by default on DDR3 presets after full-suite verification, and optionally extend streaming to `Conv1D` / `Add` / `Concat`.
+- [x] **Spatial `mTile` DDR3 streaming**: `BandTiling` in `FoldedPlanner.scala` (enabled by default in `EngineConfig` via `spatialTiling = true`) streams horizontal row bands between `sramA` and DDR3 for `Conv2D` (including `stride > 1`), `MaxPool2D`, and `AvgPool2D`, including unaligned row widths (`rowBytes % 4 == 0`) via DMA head-skip and byte-level `WSTRB` stores with zero read-modify-write.
+  - [ ] Remaining polish: optionally extend streaming to `Conv1D` / `Add` / `Concat`.
 - [x] **`SramArena` defragmentation / ping-pong placement**: implemented in PR #27 (`FoldedPlanner.scala`).
 - [ ] **Early resource fit check**: verify estimated BSRAM/LUT usage against `boards/<slug>.json` `limits` during Scala/CLI planning *before* running a 10-minute Yosys/`nextpnr` build.
 - [ ] **Leaner DDR3 weight packing**: reduce beat-alignment/tile padding overhead in `weights.bin` on 128-bit DDR targets.

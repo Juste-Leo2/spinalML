@@ -444,12 +444,14 @@ import spinalML.nn._
 
 case class {class_name}(
   override val axiConfig: Axi4Config = Axi4Config(addressWidth = 32, dataWidth = 128, idWidth = 4),
-  override val engineConfig: EngineConfig = {_engine_ctor(engine)}
+  override val engineConfig: EngineConfig = {_engine_ctor(engine)},
+  override val memory: MemorySpec = MemorySpec(spillBase = Some(0x04000000L))
 ) extends Accelerator(
   dataType = {_dtype_ctor(dtype)},
   inputShape = {class_name}.inputShape,
   modelGraph = Some({class_name}.graph),
   axiConfig = axiConfig,
+  memory = memory,
   engineConfig = engineConfig
 )
 
