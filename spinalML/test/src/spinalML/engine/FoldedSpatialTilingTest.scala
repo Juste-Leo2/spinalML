@@ -545,4 +545,57 @@ class FoldedSpatialTilingTest extends AnyFunSuite {
       timeoutCycles = 250000
     )
   }
+
+  test("Spatial tiling Verilator bit-exact: streamed GlobalAveragePool (13x13x16 -> 1x1x16) stays bounded in SRAM_A") {
+    val axiCfg = Axi4Config(addressWidth = 32, dataWidth = 128, idWidth = 4)
+    val engCfg = EngineConfig.GemmFolded(
+      macN = 4, macK = 4, vecLanes = 1, tileMax = (16, 8, 64),
+      onChipSramBudgetBytes = 1024, // sramAWords = 170w << 13*13*4 = 676w
+      spatialTiling = true,
+      rounding = RoundingMode.Rne
+    )
+    // Use Conv2D(1x1) -> ReLU -> AvgPool2D(13, 13) so GAP input is spilled to DDR3 and streamed in chunks
+    val spec: Seq[LayerSpec] = Seq(
+      Conv2D(4, 16, 1, padTop = 0, padLeft = 0, padBottom = 0, padRight = 0, customWeightType = Some(I4())),
+      ReLU(),
+      AvgPool2D(13, 13)
+    )
+    val rng = new Random(0x6A91)
+    val w0  = Seq.fill(16 * 4)(signExtend4(rng.nextInt(16)))
+    val b0  = Seq.fill(16)(rng.nextInt(9) - 4)
+    val m0  = Seq.fill(16)(160)
+    val paramsMap = Map(0 -> FoldedLayerParams(weightsInt = w0, biasesInt = b0, scaleMuls = m0, shift = 9, isW4 = true))
+    val plan = FoldedPlanner.plan(I8(), Seq(13, 13, 4), spec, paramsMap, engCfg, axiCfg.dataWidth)
+    assert(plan.hwProfile.sramAWords == 170, s"Expected bounded sramA=170w, got ${plan.hwProfile.sramAWords}")
+    val gapPasses = plan.passes.collect { case g: GlobalAvgPassDesc => g }
+    assert(gapPasses.length >= 2, s"Expected multi-chunk GlobalAvgPassDesc, got ${gapPasses.length}")
+    assertPassesInBounds(plan)
+
+    val x  = Array.fill(13 * 13 * 4)(rng.nextInt(17) - 8)
+    val y0 = conv2dReluRef(x, 13, 13, 4, 16, 1, 0, w0, b0, m0, 9)
+    val maxAbs = BigInt(1) << 31
+    val golden = (0 until 16).map { c =>
+      var sum = 0L
+      for (p <- 0 until 169) sum += y0(p * 16 + c).toLong
+      clampI8(spinalML.ops.RequantizeMath.divByConstScalar(sum, 169, maxAbs, RoundingMode.Rne).toInt).toDouble
+    }
+
+    val blob    = plan.buildWeightBlob(paramsMap, axiCfg.dataWidth)
+    val memSpec = MemorySpec(capacityBytes = Some(1L << 20), spillBase = Some(0x80000L))
+    val compiled = SimConfig.compile(
+      new Accelerator(
+        dataType = I8(), inputShape = Seq(13, 13, 4), modelSpec = spec,
+        axiConfig = axiCfg, memory = memSpec, engineConfig = engCfg, foldedParams = paramsMap
+      )
+    )
+    UniversalTestHarness.run(
+      compiled = compiled,
+      weightsWords = bytesToWords(blob, 8),
+      imageWords = bytesToWords(x.map(_.toByte), 8),
+      expectedLogits = Some(golden),
+      imgBase = 0x10000L,
+      weightBase = 0x20000L,
+      timeoutCycles = 350000
+    )
+  }
 }

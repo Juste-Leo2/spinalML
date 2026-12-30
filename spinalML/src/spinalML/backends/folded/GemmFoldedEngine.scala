@@ -713,6 +713,8 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
   val a32Cnt        = Reg(UInt(log2Up(a32BufCap + 1) bits)) init (0)
   val inChannels    = if (plan.inputShape.length >= 2) plan.inputShape.last else plan.inputShape.headOption.getOrElse(1)
   val inDenseUnpack = (inChannels % macK) != 0
+  val hasGlobalAvg  = plan.passes.exists(_.isInstanceOf[GlobalAvgPassDesc])
+  val gapAccReg     = if (hasGlobalAvg) Reg(SInt(32 bits)) init (0) else null
   val inDenseElems  = plan.inputShape.product
   val elemsPer32    = 32 / elemBits
   val inElemSub     = if (inDenseUnpack) Reg(UInt(log2Up(elemsPer32 max 2) bits)) init (0) else null
@@ -904,6 +906,7 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
           is(FoldedOpcode.DMA_STORE_A)  { goto(stateExecSpillStore) }
           is(FoldedOpcode.DMA_LOAD_A)   { goto(stateExecSpillLoad) }
           is(FoldedOpcode.CONCAT)       { goto(stateExecConcat) }
+          if (hasGlobalAvg) { is(FoldedOpcode.GLOBAL_AVG) { goto(stateExecGlobalAvg) } }
         }
       }
     }
@@ -1318,6 +1321,95 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
             when(!vpu.io.busy) {
               pc := pc + 1
               goto(stateFetchInstr)
+            }
+          }
+        }
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // STREAMED GLOBAL AVERAGE POOL (int32 partial sums in SRAM_A)
+    // -------------------------------------------------------------------------
+    val stateExecGlobalAvg: State = if (!hasGlobalAvg) null else new State {
+      whenIsActive {
+        val isFirst = instrReg.vpuSubOp(0)
+        val isLast  = instrReg.vpuSubOp(1)
+        val mulW    = prof.vecCfg.reduceCfg.avgMulW max 1
+        val prodW   = 32 + mulW + 1
+        when(poolPhase === 0) {
+          when(isFirst) {
+            gapAccReg := 0
+            cntA      := 0
+            poolPhase := 2
+          } otherwise {
+            aRdEnNonGemm   := True
+            aRdAddrNonGemm := (instrReg.srcBBaseWord + (poolCC.resize(sramAddrW) * U(macK)).resize(sramAddrW) + subCnt.resize(sramAddrW)).resize(sramAddrW)
+            poolPhase      := 1
+          }
+        } elsewhen(poolPhase === 1) {
+          gapAccReg := sramARdRaw.asBits.asSInt
+          cntA      := 0
+          poolPhase := 2
+        } elsewhen(poolPhase === 2) {
+          aRdEnNonGemm   := True
+          aRdAddrNonGemm := (instrReg.aBaseWord + (cntA.resize(sramAddrW) * instrReg.cChunks.resize(sramAddrW)).resize(sramAddrW) + poolCC.resize(sramAddrW)).resize(sramAddrW)
+          poolPhase      := 3
+        } elsewhen(poolPhase === 3) {
+          val laneElem = sramARdRaw(subCnt.resized).asSInt.resize(32)
+          val nextAcc  = (gapAccReg + laneElem).resize(32)
+          gapAccReg := nextAcc
+          when((cntA + 1) < instrReg.totalWords.resized) {
+            cntA      := cntA + 1
+            poolPhase := 2
+          } otherwise {
+            when(!isLast) {
+              aWrEn   := True
+              aWrAddr := (instrReg.srcBBaseWord + (poolCC.resize(sramAddrW) * U(macK)).resize(sramAddrW) + subCnt.resize(sramAddrW)).resize(sramAddrW)
+              for (k <- 0 until macK) aWrData(k) := nextAcc.asBits(k * elemBits, elemBits bits)
+            } otherwise {
+              val isPow2Div = instrReg.avgMul === 0
+              val effMulS   = Mux(isPow2Div, S(1, mulW + 1 bits), instrReg.avgMul.resize(mulW + 1).intoSInt)
+              val sh        = instrReg.shift
+              val prod      = (nextAcc * effMulS).resize(prodW)
+              val truncated = (prod >> sh).resize(prodW)
+              val shifted   = if (cfg.rounding == spinalML.RoundingMode.Truncate) {
+                val magProd = (nextAcc.abs.resize(32) * Mux(isPow2Div, U(1, mulW bits), instrReg.avgMul.resized)).resize(prodW)
+                val qMag    = (magProd >> sh).resize(prodW)
+                Mux(isPow2Div, truncated, Mux(nextAcc.msb, -qMag.intoSInt, qMag.intoSInt).resize(prodW))
+              } else {
+                val maskSh   = (U(1, prodW bits) << sh).resize(prodW)
+                val halfMask = (maskSh >> 1).resize(prodW)
+                val guard    = (sh =/= 0) && ((prod.asUInt & halfMask) =/= 0)
+                val sticky   = (sh >= 2) && ((prod.asUInt & (halfMask - 1)) =/= 0)
+                val up       = guard && (sticky || truncated(0))
+                (truncated + Mux(up, S(1, prodW bits), S(0, prodW bits))).resize(prodW)
+              }
+              val maxV = (1 << (elemBits - 1)) - 1
+              val minV = -(1 << (elemBits - 1))
+              val sat  = Mux(shifted > maxV, S(maxV, elemBits bits),
+                         Mux(shifted < minV, S(minV, elemBits bits), shifted.resize(elemBits)))
+              val nextBuf = Vec(Bits(elemBits bits), macK)
+              for (k <- 0 until macK) nextBuf(k) := wordBuf(k)
+              nextBuf(subCnt.resized) := sat.asBits
+              wordBuf := nextBuf
+              when(subCnt === U(macK - 1)) {
+                aWrEn   := True
+                aWrAddr := (instrReg.dstBaseWord + poolCC.resize(sramAddrW)).resize(sramAddrW)
+                aWrData := nextBuf
+              }
+            }
+            when(subCnt === U(macK - 1)) {
+              subCnt := 0
+              when(poolCC === (instrReg.cChunks - 1).resized) {
+                pc := pc + 1
+                goto(stateFetchInstr)
+              } otherwise {
+                poolCC    := poolCC + 1
+                poolPhase := 0
+              }
+            } otherwise {
+              subCnt    := subCnt + 1
+              poolPhase := 0
             }
           }
         }

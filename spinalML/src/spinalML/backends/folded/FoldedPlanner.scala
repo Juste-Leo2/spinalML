@@ -779,6 +779,34 @@ object FoldedPlanner {
       val inWords  = shapeToSramWords(inShape, macK)
       val outWords = shapeToSramWords(outShape, macK)
       val is2d     = inShape.length == 3 && outShape.length == 3
+      val canStreamGap = engineCfg.spatialTiling && is2d && !isFloat && elemBits == 8 && wordBytes == 4 &&
+        isAvg && hOut == 1 && wOut == 1 && kH == hIn && kW == wIn &&
+        (inWords + outWords > sramAWords) && !(inNode == 0 && inputInDdr && inDense)
+      if (canStreamGap) {
+        val accWords  = cc * macK
+        val freeForIn = sramAWords - accWords - outWords
+        val totalPx   = hIn * wIn
+        val chunkPx   = (freeForIn / cc) min totalPx
+        if (chunkPx >= 1) {
+          val (inDdrBase, inUsePrimary, outDdrOff) = prepareTiledBuffers(inNode, outNodeId, None, outWords)
+          val pxBytes   = cc * wordBytes
+          val accBase   = chunkPx * cc
+          val dstBase   = accBase + accWords
+          var pStart    = 0
+          while (pStart < totalPx) {
+            val bp      = (totalPx - pStart) min chunkPx
+            val isFirst = pStart == 0
+            val isLast  = (pStart + bp) == totalPx
+            passes += DmaSpillPassDesc(false, 0, inDdrBase + pStart * pxBytes, bp * cc, inUsePrimary)
+            passes += GlobalAvgPassDesc(0, accBase, dstBase, bp, cc, isFirst, isLast, avgShift, avgMul)
+            if (isLast) {
+              passes += DmaSpillPassDesc(true, dstBase, outDdrOff, outWords, false)
+            }
+            pStart += bp
+          }
+          return
+        }
+      }
       val inRowBytesOv = if (inNode == 0 && inputInDdr && inDense) Some(wIn * inShape.last * (elemBits / 8)) else None
       val bandOpt  = if (engineCfg.spatialTiling && is2d && (inWords + outWords > sramAWords || (inNode == 0 && inputInDdr))) {
         BandTiling.choose(hIn, wIn, inShape.last, hOut, wOut, ch, kH, stride, 0, sramAWords, macK, wordBytes, axiBytes, inRowBytesOv)
@@ -956,7 +984,7 @@ object FoldedPlanner {
     val inDense     = inputShape.length == 3 && (inputShape.last % macK != 0)
     val inDenseRowB = if (inDense) inputShape(1) * inputShape(2) * (elemBits / 8) else 0
     val inDenseAlgn = !inDense || (if (wordBytes % 4 == 0) (inDenseRowB % 4 == 0) else (inDenseRowB % axiBytes == 0))
-    val sramAWords  = computeSramAWords(modelSpec, layerInputs, nodeShapes, consumerCounts, budgetWords, inWords, inDense, inDenseAlgn, engineCfg.spatialTiling, macK, wordBytes, axiBytes, elemBits)
+    val sramAWords  = computeSramAWords(modelSpec, layerInputs, nodeShapes, consumerCounts, budgetWords, inWords, inDense, inDenseAlgn, engineCfg.spatialTiling, isFloat, elemBits, macK, wordBytes, axiBytes)
     val inputInDdr  = engineCfg.spatialTiling && inDenseAlgn && (inWords > sramAWords)
 
     val features = new FeatureAccumulator(inputShape, engineCfg, isFloat, elemBits, accBits, expBits, mantBits, logBase, sramAWords)
@@ -1016,10 +1044,11 @@ object FoldedPlanner {
     inDense: Boolean,
     inDenseAlgn: Boolean,
     spatialTiling: Boolean,
+    isFloat: Boolean,
+    elemBits: Int,
     macK: Int,
     wordBytes: Int,
-    axiBytes: Int,
-    elemBits: Int
+    axiBytes: Int
   ): Int = {
     if (!spatialTiling) {
       val maxSingleTensorWords = nodeShapes.map(sh => shapeToSramWords(sh, macK)).max max 16
@@ -1057,7 +1086,15 @@ object FoldedPlanner {
           case mp: MaxPool2D =>
             BandTiling.minBandWords(shIn(0), shIn(1), shIn(2), shOut(0), shOut(1), shOut(2), mp.poolSize, mp.stride, 0, macK, wordBytes, axiBytes, inRowOv)
           case ap: AvgPool2D =>
-            BandTiling.minBandWords(shIn(0), shIn(1), shIn(2), shOut(0), shOut(1), shOut(2), ap.poolSize, ap.stride, 0, macK, wordBytes, axiBytes, inRowOv)
+            val isGap = shIn.length == 3 && shOut.length == 3 &&
+              shOut(0) == 1 && shOut(1) == 1 && ap.poolSize == shIn(0) && ap.poolSize == shIn(1) &&
+              !isFloat && elemBits == 8 && wordBytes == 4 && !(inNode == 0 && inDense)
+            if (isGap) {
+              val cc = (shOut(2) + macK - 1) / macK
+              Some(cc * macK + 2 * cc)
+            } else {
+              BandTiling.minBandWords(shIn(0), shIn(1), shIn(2), shOut(0), shOut(1), shOut(2), ap.poolSize, ap.stride, 0, macK, wordBytes, axiBytes, inRowOv)
+            }
           case cc: Concat =>
             val shA = nodeShapes(inNodes(0))
             val shB = nodeShapes(inNodes(1))

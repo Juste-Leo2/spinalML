@@ -14,6 +14,7 @@ object FoldedOpcode {
   val DMA_STORE_A  = 7
   val DMA_LOAD_A   = 8
   val CONCAT       = 9
+  val GLOBAL_AVG   = 10
 }
 
 /** Elaborated pass descriptor translated into `FoldedHwInstr` inside [[GemmFoldedEngine]]. */
@@ -126,4 +127,16 @@ case class ConcatPassDesc(
   cChunksA: Int,          // unused (1) for axis 0; cChunksA for channel axis
   chA: Int,               // unused (1) for axis 0; chA for channel axis
   chB: Int                // unused (1) for axis 0; chB for channel axis
+) extends FoldedPassDesc
+
+case class GlobalAvgPassDesc(
+  srcBaseWord: Int,   // pixel chunk buffer in SRAM_A (chunkPixels * cChunks words)
+  accBaseWord: Int,   // int32 partial-sum buffer in SRAM_A (cChunks * macK words)
+  dstBaseWord: Int,   // final packed output buffer in SRAM_A (cChunks words, written when isLast)
+  chunkPixels: Int,   // number of pixels in this streamed chunk
+  cChunks: Int,       // channel chunks per pixel
+  isFirst: Boolean,   // zero-initialize accumulators instead of reading from accBaseWord
+  isLast: Boolean,    // divide by divisor + saturate + pack into dstBaseWord
+  avgShift: Int,
+  avgMul: BigInt = BigInt(0)
 ) extends FoldedPassDesc
