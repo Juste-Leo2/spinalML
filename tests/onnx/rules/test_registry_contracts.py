@@ -81,6 +81,31 @@ def test_checker_rejects_non_square_conv_and_pool(tmp_path: Path):
     assert not check_graph(ir_pp, engine="folded").ok
 
 
+    # Non-power-of-2 AvgPool2D and GlobalAveragePool2D
+    x13 = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 2, 13, 13])
+    p_ap = save_model(
+        tmp_path,
+        "avgpool_non_pow2",
+        [helper.make_node("AveragePool", ["x"], ["y"], kernel_shape=[13, 13], strides=[13, 13])],
+        [x13],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 2, 1, 1])],
+    )
+    rep_ap = check_graph(load_and_canonicalize(p_ap)[0], engine="folded")
+    assert not rep_ap.ok and any("[HW_CONSTRAINT]" in e and "power-of-2" in e for e in rep_ap.errors)
+
+    # Strided Conv2D
+    p_cs = save_model(
+        tmp_path,
+        "conv_stride2",
+        [helper.make_node("Conv", ["x", "w"], ["y"], kernel_shape=[3, 3], strides=[2, 2])],
+        [x13],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 2, 6, 6])],
+        inits=[numpy_helper.from_array(np.zeros((2, 2, 3, 3), dtype=np.float32), "w")],
+    )
+    rep_cs = check_graph(load_and_canonicalize(p_cs)[0], engine="folded")
+    assert not rep_cs.ok and any("[HW_CONSTRAINT]" in e and "strides=" in e for e in rep_cs.errors)
+
+
 def test_checker_rejects_unsupported_concat_add_flatten_matmul_and_batch(tmp_path: Path):
     x4 = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 2, 2, 2])
     # Concat with 3 inputs
