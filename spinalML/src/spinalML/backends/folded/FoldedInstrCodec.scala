@@ -77,7 +77,8 @@ object FoldedInstrCodec {
       "curCols"      -> log2Up(((addrCfg.maxCChunks * engineCfg.macK) max engineCfg.maxTileN max engineCfg.macK) + 1),
       "hOut"         -> addrCfg.hOutW,
       "poolStride"   -> addrCfg.strideHW,
-      "paramBeats"   -> prof.vecCfg.rowBeatsW
+      "paramBeats"   -> prof.vecCfg.rowBeatsW,
+      "avgMul"       -> prof.vecCfg.reduceCfg.avgMulW
     )
   }
 
@@ -137,7 +138,8 @@ object FoldedInstrCodec {
       "curCols"      -> 1,
       "hOut"         -> 1,
       "poolStride"   -> 1,
-      "paramBeats"   -> 1
+      "paramBeats"   -> 1,
+      "avgMul"       -> 0
     )
 
     def b(v: Boolean): BigInt = if (v) BigInt(1) else BigInt(0)
@@ -191,6 +193,7 @@ object FoldedInstrCodec {
         defaults("opcode")       = FoldedOpcode.POOL2D
         defaults("vpuSubOp")     = if (pool.isAvg) 1 else 0
         defaults("shift")        = pool.avgShift
+        defaults("avgMul")       = pool.avgMul
         defaults("aBaseWord")    = pool.srcBaseWord
         defaults("hIn")          = pool.hIn
         defaults("wIn")          = pool.wIn
@@ -210,6 +213,7 @@ object FoldedInstrCodec {
         defaults("vpuRowElems")  = rn.rowElems
         defaults("cChunks")      = (rn.rowElems + macK - 1) / macK
         defaults("shift")        = rn.log2Elems
+        defaults("avgMul")       = rn.avgMul
         defaults("wDdrOffset")   = rn.paramDdrOffsetBytes
         defaults("paramBeats")   = rn.paramBeats
       case cf: CompactFlattenPassDesc =>

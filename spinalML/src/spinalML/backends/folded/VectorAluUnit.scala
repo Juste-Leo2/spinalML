@@ -193,6 +193,9 @@ case class ReducePoolConfig(
   vecLanes: Int = 1,
   enabledKinds: Seq[ReduceOpKind] = Seq(ReduceOpKind.Max, ReduceOpKind.Sum),
   maxLogWindow: Int = 8,
+  enableNonPow2Avg: Boolean = false,
+  avgMulBits: Int = 1,
+  maxAvgShift: Int = 8,
   rounding: RoundingMode = RoundingConfig.current
 ) {
   require(vecLanes >= 1 && isPow2(vecLanes), "ReducePoolConfig requires power-of-two vecLanes")
@@ -200,7 +203,8 @@ case class ReducePoolConfig(
 
   val kinds: Seq[ReduceOpKind] = enabledKinds.distinct
   val kindIdW: Int             = log2Up(kinds.length max 2)
-  val shiftW: Int              = log2Up(maxLogWindow + 1)
+  val shiftW: Int              = log2Up((maxLogWindow max maxAvgShift) + 1)
+  val avgMulW: Int             = if (enableNonPow2Avg) (avgMulBits max 1) else 1
 
   def kindIndex(k: ReduceOpKind): Int = {
     val idx = kinds.indexOf(k)
@@ -216,7 +220,8 @@ case class ReduceBeat[T <: Data](dataType: HardType[T], cfg: ReducePoolConfig) e
   val isFirst     = Bool()                  // resets accumulator on this beat
   val isLast      = Bool()                  // emits reduced output
   val acrossLanes = Bool()                  // True: collapse all vecLanes into scalar (lane 0); False: per-lane pooling
-  val avgShift    = UInt(cfg.shiftW bits)   // if > 0, divides final Sum by 2^avgShift (AvgPool / Mean)
+  val avgShift    = UInt(cfg.shiftW bits)   // if avgMul == 0 and > 0, divides final Sum by 2^avgShift; else reciprocal shift
+  val avgMul      = UInt(cfg.avgMulW bits)  // 0 for pow2 shift fast path; else reciprocal multiplier (int) or 1/N bits (FloatML)
 }
 
 /**
@@ -300,27 +305,61 @@ case class ReducePoolUnit[T <: Data](
     case _                          => throw new IllegalArgumentException("ReducePoolUnit: sum mismatch")
   }
 
-  private def finalizeAvg(sumVal: Data, shift: UInt): T = sumVal match {
+  private def finalizeAvg(sumVal: Data, shift: UInt, avgMul: UInt): T = sumVal match {
     case vs: SInt =>
-      val rnd = PostQuantMath.runtimeShiftRound(vs, shift, accW, cfg.rounding)
       val minV = S(-(1L << (bitW - 1)), accW bits)
       val maxV = S((1L << (bitW - 1)) - 1, accW bits)
-      Mux(rnd > maxV, maxV, Mux(rnd < minV, minV, rnd)).resize(bitW).asInstanceOf[T]
+      val pow2Rnd = PostQuantMath.runtimeShiftRound(vs, shift, accW, cfg.rounding)
+      val pow2Out = Mux(pow2Rnd > maxV, maxV, Mux(pow2Rnd < minV, minV, pow2Rnd)).resize(bitW)
+      if (!cfg.enableNonPow2Avg) {
+        pow2Out.asInstanceOf[T]
+      } else {
+        val prodW = accW + cfg.avgMulW + 1
+        val nonPow2Out = if (cfg.rounding == RoundingMode.Truncate) {
+          val mag = vs.abs.resize(accW)
+          val qMag = ((mag * avgMul).resize(prodW) >> shift).resize(accW)
+          val q = Mux(vs.msb, -qMag.intoSInt, qMag.intoSInt).resize(accW)
+          Mux(q > maxV, maxV, Mux(q < minV, minV, q)).resize(bitW)
+        } else {
+          val mulS = (U(0, 1 bit) ## avgMul).asSInt
+          val prod = (vs * mulS).resize(prodW)
+          val rnd = PostQuantMath.runtimeShiftRound(prod, shift, prodW, cfg.rounding)
+          val minP = S(-(1L << (bitW - 1)), prodW bits)
+          val maxP = S((1L << (bitW - 1)) - 1, prodW bits)
+          Mux(rnd > maxP, maxP, Mux(rnd < minP, minP, rnd)).resize(bitW)
+        }
+        Mux(avgMul === 0, pow2Out, nonPow2Out).asInstanceOf[T]
+      }
     case vu: UInt =>
-      val rnd = PostQuantMath.runtimeShiftRound(vu.asSInt.resize(accW + 1), shift, accW, cfg.rounding)
-      rnd.asUInt.resize(bitW).asInstanceOf[T]
+      val pow2Out = PostQuantMath.runtimeShiftRound(vu.asSInt.resize(accW + 1), shift, accW, cfg.rounding).asUInt.resize(bitW)
+      if (!cfg.enableNonPow2Avg) {
+        pow2Out.asInstanceOf[T]
+      } else {
+        val prodW = accW + cfg.avgMulW
+        val prod = (vu * avgMul).resize(prodW)
+        val nonPow2Out = PostQuantMath.runtimeShiftRound(prod.asSInt.resize(prodW + 1), shift, prodW, cfg.rounding).asUInt.resize(bitW)
+        Mux(avgMul === 0, pow2Out, nonPow2Out).asInstanceOf[T]
+      }
     case vf: FloatML =>
       val target = dataType().asInstanceOf[FloatML]
       val shExp  = vf.exponent.intoSInt - shift.intoSInt.resized
-      val normF  = FloatML(vf.expBits, vf.mantBits)
+      val normPow2 = FloatML(vf.expBits, vf.mantBits)
       when(vf.exponent === 0 || shExp <= 0) {
-        normF.sign     := False
-        normF.exponent := 0
-        normF.mantissa := 0
+        normPow2.sign     := False
+        normPow2.exponent := 0
+        normPow2.mantissa := 0
       } otherwise {
-        normF.sign     := vf.sign
-        normF.exponent := shExp.asUInt.resized
-        normF.mantissa := vf.mantissa
+        normPow2.sign     := vf.sign
+        normPow2.exponent := shExp.asUInt.resized
+        normPow2.mantissa := vf.mantissa
+      }
+      val normF = if (!cfg.enableNonPow2Avg) {
+        normPow2
+      } else {
+        val invF = FloatML(vf.expBits, vf.mantBits)
+        invF.assignFromBits(avgMul.asBits.resize(vf.getBitsWidth))
+        val mulF = MlFloat.mul(vf, invF)
+        Mux(avgMul === 0, normPow2, mulF)
       }
       val outF = if (vf.expBits == target.expBits && vf.mantBits == target.mantBits) normF
                  else MlFloat.roundTo(normF, target.expBits, target.mantBits, cfg.rounding)
@@ -376,7 +415,7 @@ case class ReducePoolUnit[T <: Data](
   for (l <- 0 until lanes) {
     val maxRes = Mux(io.in.payload.acrossLanes, if (l == 0) maxCollapsed else zeroT, nextMaxPerLane(l))
     val sumSrc = if (l == 0) Mux(io.in.payload.acrossLanes, sumCollapsed, nextSumPerLane(0)) else Mux(io.in.payload.acrossLanes, zeroAccSum, nextSumPerLane(l))
-    val sumRes = Mux(io.in.payload.acrossLanes && U(l) =/= 0, zeroT, finalizeAvg(sumSrc, io.in.payload.avgShift))
+    val sumRes = Mux(io.in.payload.acrossLanes && U(l) =/= 0, zeroT, finalizeAvg(sumSrc, io.in.payload.avgShift, io.in.payload.avgMul))
 
     if (cfg.kinds.size == 1) {
       outStage.payload(l) := (if (cfg.kinds.head == ReduceOpKind.Max) maxRes else sumRes)

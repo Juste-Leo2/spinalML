@@ -15,19 +15,22 @@ import spinalML.{RoundingConfig, RoundingMode}
  * Input A: shape [H, W, C], lanes = 1 (one element per beat, row-major [H][W][C])
  * Output C: shape [H_out, W_out, C], lanes = C (one pooled pixel per beat)
  * H_out = (H - K) / stride + 1, W_out = (W - K) / stride + 1
- * Division by K*K is a power-of-2 shift, hence isPow2(K*K) is required.
+ * Division by K*K uses a zero-DSP shift when isPow2(K*K) and a precomputed
+ * reciprocal multiply-shift / float inverse constant otherwise.
  */
 case class AvgPool2DOp[T <: Data](dataType: HardType[T], H: Int, W: Int, C: Int, K: Int, stride: Int,
                                   rounding: RoundingMode = RoundingConfig.current) extends Component {
   require(H >= K && W >= K, "Image dimensions must be >= kernel size")
   require(C >= 1 && stride >= 1)
-  require(isPow2(K * K), "K*K must be a power of 2 for AvgPool (shift based)")
+  require(K >= 1, "K must be >= 1 for AvgPool")
 
   val H_out = (H - K) / stride + 1
   val W_out = (W - K) / stride + 1
   val totalWindows = H_out * W_out
   val depth = W * C
-  val shift = log2Up(K * K)
+  val windowElems = K * K
+  val shift = log2Up(windowElems)
+  val isPow2Window = isPow2(windowElems)
   // ACT-03: beats left over after the last emitted window. They belong to the
   // current image and MUST be drained before the next frame starts, otherwise
   // the next image is consumed from a mid-image counter state.
@@ -101,25 +104,30 @@ case class AvgPool2DOp[T <: Data](dataType: HardType[T], H: Int, W: Int, C: Int,
         val resizedNodes = nodes.map(_.asInstanceOf[SInt].resize(width + shift))
         val acc = buildAdderTree(resizedNodes).asInstanceOf[SInt]
         io.c.stream.payload(ch).assignFrom(
-          RequantizeMath.shiftSaturate(acc, shift, width, rounding).asInstanceOf[T])
+          RequantizeMath.divByConstSInt(acc, windowElems, width, rounding).asInstanceOf[T])
       case _: UInt =>
         val width = dataType.getBitsWidth
         val resizedNodes = nodes.map(_.asInstanceOf[UInt].resize(width + shift))
         val acc = buildAdderTree(resizedNodes).asInstanceOf[UInt]
         io.c.stream.payload(ch).assignFrom(
-          RequantizeMath.shiftRound(acc, shift, width, rounding).asInstanceOf[T])
+          RequantizeMath.divByConstUInt(acc, windowElems, width, rounding).asInstanceOf[T])
       case f: spinalML.dtypes.FloatML =>
         val acc = buildAdderTree(nodes).asInstanceOf[spinalML.dtypes.FloatML]
-        val avg = spinalML.dtypes.FloatML(f.expBits, f.mantBits)
-        avg.sign := acc.sign
-        avg.mantissa := acc.mantissa
-        val shiftedExp = acc.exponent.intoSInt - shift
-        when(shiftedExp <= 0 || acc.exponent === 0) {
-          avg.exponent := 0
-          avg.mantissa := 0
-          avg.sign := False
-        } otherwise {
-          avg.exponent := shiftedExp.asUInt.resized
+        val avg = if (isPow2Window) {
+          val res = spinalML.dtypes.FloatML(f.expBits, f.mantBits)
+          res.sign := acc.sign
+          res.mantissa := acc.mantissa
+          val shiftedExp = acc.exponent.intoSInt - shift
+          when(shiftedExp <= 0 || acc.exponent === 0) {
+            res.exponent := 0
+            res.mantissa := 0
+            res.sign := False
+          } otherwise {
+            res.exponent := shiftedExp.asUInt.resized
+          }
+          res
+        } else {
+          spinalML.utils.Float.mul(acc, RequantizeMath.floatInvConst(windowElems, f.expBits, f.mantBits))
         }
         io.c.stream.payload(ch).assignFrom(avg.asInstanceOf[T])
       case _ =>

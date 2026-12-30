@@ -267,7 +267,7 @@ case class AvgPool2D(
   lanes: Int = 1,
   rounding: Option[spinalML.RoundingMode] = None
 ) extends LayerSpec {
-  require(isPow2(poolSize * poolSize), "AvgPool2D requires isPow2(poolSize*poolSize) (shift-based division)")
+  require(poolSize >= 1, "AvgPool2D requires poolSize >= 1")
   override def getOutShape(inShape: Seq[Int]): Seq[Int] = {
     require(inShape.length >= 2 && inShape.length <= 3, "AvgPool2D requires a 2D (H, W) or 3D (H, W, C) input shape")
     val h = inShape(0)
