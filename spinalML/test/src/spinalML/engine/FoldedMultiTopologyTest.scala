@@ -265,6 +265,111 @@ class FoldedMultiTopologyTest extends AnyFunSuite {
     }
   }
 
+  test("GemmFolded(I8): non-pow2 AvgPool2D(3x3) + CompactFlatten + Linear matches bit-exact") {
+    val axiCfg = Axi4Config(addressWidth = 32, dataWidth = 128, idWidth = 4)
+    val engCfg = EngineConfig.GemmFolded.tang20kCompact
+    val spec: Seq[LayerSpec] = Seq(
+      AvgPool2D(poolSize = 3, stride = 1),
+      Flatten(),
+      Linear(inFeatures = 2 * 2 * 6, outFeatures = 4, customWeightType = Some(I4()))
+    )
+    val rng = new Random(0xA933)
+    val fw  = Seq.fill(4 * 24)(signExtend4(rng.nextInt(16)))
+    val fb  = Seq.fill(4)(rng.nextInt(11) - 5)
+    val fm  = Seq.fill(4)(150)
+    val paramsMap = Map(
+      2 -> FoldedLayerParams(weightsInt = fw, biasesInt = fb, scaleMuls = fm, shift = 10, isW4 = true)
+    )
+    val plan = FoldedPlanner.plan(I8(), Seq(4, 4, 6), spec, paramsMap, engCfg, axiCfg.dataWidth)
+    assert(plan.hwProfile.vecCfg.enableNonPow2Avg, "Expected enableNonPow2Avg for 3x3 AvgPool2D")
+
+    val img = Array.fill(4, 4, 6)(rng.nextInt(21) - 10)
+    val rec = spinalML.ops.RequantizeMath.reciprocalParams(9, (BigInt(1) << 8) * 9, engCfg.rounding)
+    val flat = new Array[Int](24)
+    for (yo <- 0 until 2; xo <- 0 until 2; c <- 0 until 6) {
+      var sum = 0L
+      for (ky <- 0 until 3; kx <- 0 until 3) sum += img(yo + ky)(xo + kx)(c).toLong
+      flat((yo * 2 + xo) * 6 + c) = clampI8(refRneShift(sum * rec.mul.toLong, rec.shift))
+    }
+    val golden = for (oc <- 0 until 4) yield {
+      var acc = 0L
+      for (k <- 0 until 24) acc += flat(k).toLong * fw(oc * 24 + k).toLong
+      clampI8(refRneShift((acc + fb(oc)) * fm(oc).toLong, 10)).toDouble
+    }
+
+    val blob     = plan.buildWeightBlob(paramsMap, axiCfg.dataWidth)
+    val inBytes  = (for (y <- 0 until 4; x <- 0 until 4; c <- 0 until 6) yield img(y)(x)(c).toByte).toArray
+    val compiled = SimConfig.compile(
+      new Accelerator(
+        dataType = I8(), inputShape = Seq(4, 4, 6), modelSpec = spec,
+        axiConfig = axiCfg, engineConfig = engCfg, foldedParams = paramsMap
+      )
+    )
+    UniversalTestHarness.run(
+      compiled = compiled,
+      weightsWords = bytesToWords(blob, 8),
+      imageWords = bytesToWords(inBytes, 8),
+      expectedLogits = Some(golden),
+      imgBase = 0x10000L,
+      weightBase = 0x20000L,
+      timeoutCycles = 80000
+    )
+  }
+
+  test("GemmFolded(BF16): non-pow2 LayerNorm1D(features=6) executes end-to-end with zero mean") {
+    val axiCfg = Axi4Config(addressWidth = 32, dataWidth = 128, idWidth = 4)
+    val engCfg = EngineConfig.GemmFolded.tang20kFast // macN=4, macK=8, vecLanes=2
+    val spec: Seq[LayerSpec] = Seq(
+      LayerNorm1D(features = 6)
+    )
+    val paramsMap = Map(
+      0 -> FoldedLayerParams(gammaDouble = Seq.fill(6)(1.0), betaDouble = Seq.fill(6)(0.0))
+    )
+    val plan = FoldedPlanner.plan(BF16(), Seq(2, 6), spec, paramsMap, engCfg, axiCfg.dataWidth)
+    assert(plan.hwProfile.vecCfg.enableNonPow2Avg, "Expected enableNonPow2Avg for LayerNorm1D(6)")
+    val blob   = plan.buildWeightBlob(paramsMap, axiCfg.dataWidth)
+    val ramMem = new Array[Byte](1 << 18)
+    Array.copy(blob, 0, ramMem, 0x10000, blob.length)
+
+    // Two rows of 6 BF16 values (macK=8 -> padded to 1 word per row? 6 < 8 so dense input unpacks!)
+    val rows = Seq(
+      Seq(1.0, 2.0, 3.0, 4.0, 5.0, 6.0),
+      Seq(-3.0, -1.0, 0.0, 1.0, 2.0, 7.0)
+    )
+    for (r <- rows.indices; c <- 0 until 6) {
+      val b   = encodeBF16(rows(r)(c))
+      val off = (r * 6 + c) * 2
+      ramMem(off)     = (b & 0xFF).toByte
+      ramMem(off + 1) = ((b >> 8) & 0xFF).toByte
+    }
+
+    SimConfig.compile(GemmFoldedEngine(BF16(), BF16(), plan, axiCfg)).doSim { dut =>
+      dut.clockDomain.forkStimulus(10)
+      SimAxiRam.attach(dut.io.axiMaster, dut.clockDomain, ramMem, 128)
+      dut.io.start #= false; dut.io.writeToDdr #= true; dut.io.loadFromDdr #= true
+      dut.io.inputDdrAddr #= 0x00000L; dut.io.weightDdrAddr #= 0x10000L; dut.io.outputDdrAddr #= 0x30000L
+      dut.io.inStream.valid #= false; dut.io.outStream.ready #= true
+      dut.clockDomain.waitSampling(3)
+
+      dut.io.start #= true; dut.clockDomain.waitSampling(); dut.io.start #= false
+      var cyc = 0
+      while (!dut.io.done.toBoolean && cyc < 50000) { dut.clockDomain.waitSampling(); cyc += 1 }
+      assert(dut.io.done.toBoolean, "BF16 LayerNorm1D(6) timed out")
+
+      for (r <- rows.indices) {
+        val outRow = (0 until 6).map { c =>
+          val off  = 0x30000 + (r * 16 + c * 2)
+          val bits = (ramMem(off) & 0xFF) | ((ramMem(off + 1) & 0xFF) << 8)
+          decodeBF16(bits)
+        }
+        val mean = outRow.sum / 6.0
+        val varV = outRow.map(v => (v - mean) * (v - mean)).sum / 6.0
+        assert(scala.math.abs(mean) < 0.08, s"LayerNorm(6) row $r mean=$mean expected ~0.0 (out=$outRow)")
+        assert(scala.math.abs(varV - 1.0) < 0.15, s"LayerNorm(6) row $r var=$varV expected ~1.0 (out=$outRow)")
+      }
+    }
+  }
+
   test("RuntimeArtifact: exports clean config.json and weights.bin for both GemmFolded and Dataflow") {
     val axiCfg = Axi4Config(addressWidth = 32, dataWidth = 128, idWidth = 4)
     val tmpDir = Files.createTempDirectory("spinalml-artifact-test")
