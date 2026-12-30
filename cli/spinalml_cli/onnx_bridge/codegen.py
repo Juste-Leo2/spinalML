@@ -29,7 +29,7 @@ class CodegenResult:
     layer_count: int
     # {layer_idx: {"w": array, "b": array, ...}} when weights dict was supplied
     layer_weights: Dict[int, Dict[str, Any]] = field(default_factory=dict)
-    # {layer_idx: onnx_output_tensor_name} for ORT activation calibration (--calib)
+    # {layer_idx: onnx_output_tensor_name} for downstream inspection/debugging
     layer_output_tensors: Dict[int, str] = field(default_factory=dict)
     # {layer_idx: upstream weighted layer_idx or None for graph input}
     layer_parents: Dict[int, Optional[int]] = field(default_factory=dict)

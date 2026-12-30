@@ -978,6 +978,81 @@ CANONICALIZE_RULES: List[CanonicalizeRule] = [
 ]
 
 
+def _extract_qdq_activation_qparams(graph: SpinalIrGraph, weights: Dict[str, np.ndarray]) -> None:
+    """Propagate scale/zero_point from surrounding QDQ activation nodes into Conv/Gemm/MatMul."""
+    inits = _init_names(graph)
+    consumers_map: Dict[str, List[SpinalIrNode]] = {}
+    prod_map: Dict[str, SpinalIrNode] = {}
+    for n in graph.nodes:
+        if n.outputs:
+            prod_map[n.outputs[0]] = n
+        for inp in n.inputs:
+            if inp:
+                consumers_map.setdefault(inp, []).append(n)
+
+    def _read_qdq(qnode: SpinalIrNode) -> Tuple[Optional[float], Optional[int]]:
+        if len(qnode.inputs) < 2:
+            return None, None
+        s_name = qnode.inputs[1]
+        if s_name not in inits or s_name not in weights:
+            return None, None
+        sc = _scalar_float(weights[s_name])
+        zp: Optional[int] = None
+        if len(qnode.inputs) >= 3 and qnode.inputs[2] and qnode.inputs[2] in inits and qnode.inputs[2] in weights:
+            zp = _scalar_int(weights[qnode.inputs[2]])
+        return sc, zp
+
+    upstream_passthrough = {"DequantizeLinear", "QuantizeLinear", "Identity", "Dropout", "Flatten"}
+    downstream_passthrough = {"QuantizeLinear", "DequantizeLinear", "Relu", "Identity", "Dropout"}
+
+    for node in graph.nodes:
+        if node.op not in ("Conv", "Gemm", "MatMul") or not node.inputs or not node.outputs:
+            continue
+        qp = dict(node.attrs.get("_qparams", {}))
+
+        if "in_scale" not in qp:
+            cur = node.inputs[0]
+            seen = set()
+            while cur in prod_map and cur not in seen:
+                seen.add(cur)
+                pn = prod_map[cur]
+                if pn.op in ("DequantizeLinear", "QuantizeLinear"):
+                    sc, zp = _read_qdq(pn)
+                    if sc is not None:
+                        qp["in_scale"] = sc
+                        if zp is not None:
+                            qp["in_zp"] = zp
+                        break
+                if pn.op in upstream_passthrough and pn.inputs:
+                    cur = pn.inputs[0]
+                else:
+                    break
+
+        if "out_scale" not in qp:
+            cur = node.outputs[0]
+            seen = set()
+            while cur not in seen:
+                seen.add(cur)
+                c_list = consumers_map.get(cur, [])
+                if len(c_list) != 1:
+                    break
+                cn = c_list[0]
+                if cn.op in ("QuantizeLinear", "DequantizeLinear"):
+                    sc, zp = _read_qdq(cn)
+                    if sc is not None:
+                        qp["out_scale"] = sc
+                        if zp is not None:
+                            qp["out_zp"] = zp
+                        break
+                if cn.op in downstream_passthrough and cn.outputs:
+                    cur = cn.outputs[0]
+                else:
+                    break
+
+        if qp:
+            node.attrs["_qparams"] = qp
+
+
 def _collect_referenced_names(graph: SpinalIrGraph) -> set:
     refs: set = {out.name for out in graph.outputs if out.name}
     for node in graph.nodes:
@@ -1034,5 +1109,6 @@ def canonicalize_graph(
     else:
         res.warnings.append(f"canonicalize_graph hit max_iterations={eff_max}")
 
+    _extract_qdq_activation_qparams(graph, w_dict)
     _prune_unused_initializers(graph, w_dict)
     return res

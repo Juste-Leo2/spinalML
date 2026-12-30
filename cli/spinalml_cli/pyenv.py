@@ -2,7 +2,7 @@
 
 """Unified uv-managed Python environment (~/.spinalml_tools/.venv).
 
-One environment for everything (CLI, pytest, numpy, onnx, and on-demand torch/onnxruntime),
+One environment for everything (CLI, pytest, numpy, onnx, and on-demand torch),
 with package pins declared in cli/config.json under `python_packages`.
 """
 
@@ -61,7 +61,6 @@ def get_package_groups(config: Optional[dict] = None) -> dict:
             "extra_index_url": oracle_cfg.get("extra_index_url"),
             "packages": list(oracle_cfg.get("packages", ["torch==2.11.0"])),
         },
-        "calib": list(pkgs.get("calib", ["onnxruntime==1.32.0"])),
     }
 
 
@@ -194,13 +193,13 @@ def ensure_package_group(
     console=None,
     debug: bool = False,
 ) -> str:
-    """Ensures a package group from config.json ('base', 'oracle', 'calib') is installed."""
+    """Ensures a package group from config.json ('base', 'oracle', 'cli') is installed."""
     groups = get_package_groups()
     if group == "oracle":
         oracle_cfg = groups["oracle"]
         specs = oracle_cfg["packages"]
         extra_index_url = oracle_cfg.get("extra_index_url")
-    elif group in ("base", "calib", "cli"):
+    elif group in ("base", "cli"):
         specs = groups[group]
         extra_index_url = None
     else:
@@ -317,7 +316,7 @@ def pylibs_data() -> List[Dict[str, str]]:
     """Pinned vs installed versions for `spinalml pylibs`."""
     groups = get_package_groups()
     required_pins = _parse_pins(groups["cli"] + groups["base"])
-    optional_pins = _parse_pins(groups["oracle"]["packages"] + groups["calib"])
+    optional_pins = _parse_pins(groups["oracle"]["packages"])
     all_pins = {**required_pins, **optional_pins}
 
     py = venv_python(managed_env_dir())

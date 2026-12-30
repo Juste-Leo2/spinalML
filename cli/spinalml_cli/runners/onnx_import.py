@@ -156,7 +156,6 @@ def run_onnx_import(
     dtype: str = "I8",
     package_name: str = "imported",
     input_scale: float = 1.0 / 32.0,
-    calib_path: Optional[Path] = None,
     dump_weights: bool = False,
     pack: bool = False,
     board: str = DEFAULT_DDR_BOARD,
@@ -168,8 +167,6 @@ def run_onnx_import(
     """Validate an ONNX model, generate IR/Model.scala/params (+ optional weights.bin), or dump the catalog."""
     try:
         py_bin = ensure_package_group("base", console=console)
-        if calib_path is not None:
-            py_bin = ensure_package_group("calib", console=console)
     except Exception as exc:
         console.print(f"[bold red]Error preparing Python environment for import:[/] {exc}")
         return 1
@@ -224,20 +221,12 @@ def run_onnx_import(
     if out_dir is not None:
         resolved_out = out_dir if out_dir.is_absolute() else (Path.cwd() / out_dir).resolve()
 
-    resolved_calib: Optional[Path] = None
-    if calib_path is not None:
-        resolved_calib = calib_path if calib_path.is_absolute() else (Path.cwd() / calib_path).resolve()
-        if not resolved_calib.exists():
-            console.print(f"[bold red]Error:[/] Calibration file not found: {resolved_calib}")
-            return 1
-
     req = {
         "model": str(resolved_model),
         "engine": engine,
         "dtype": dtype,
         "package_name": package_name,
         "input_scale": float(input_scale),
-        "calib_path": str(resolved_calib) if resolved_calib else "",
         "dump_weights": bool(dump_weights),
         "out_dir": str(resolved_out) if resolved_out else "",
         "codegen": (resolved_out is not None) and (not check_only),
@@ -252,7 +241,7 @@ from spinalml_cli.onnx_bridge.parser import parse_onnx_file, extract_onnx_weight
 from spinalml_cli.onnx_bridge.canonicalize import canonicalize_graph
 from spinalml_cli.onnx_bridge.checker import check_graph, format_report_text
 from spinalml_cli.onnx_bridge.codegen import generate_model_scala
-from spinalml_cli.onnx_bridge.quantize import calibrate_onnx_activations, quantize_layers_i8, write_folded_params_raw
+from spinalml_cli.onnx_bridge.quantize import quantize_layers_i8, write_folded_params_raw
 
 req = json.loads(sys.argv[1])
 model_p = Path(req["model"])
@@ -287,17 +276,9 @@ if req["out_dir"]:
 
         if cg.layer_weights:
             eff_in_scale = req["input_scale"]
-            calib_out_scales = None
-            if req["calib_path"]:
-                eff_in_scale, calib_out_scales = calibrate_onnx_activations(
-                    model_path=model_p,
-                    samples_path=Path(req["calib_path"]),
-                    layer_output_tensors=cg.layer_output_tensors,
-                )
             q_layers = quantize_layers_i8(
                 cg.layer_weights,
                 input_scale=eff_in_scale,
-                output_scales=calib_out_scales,
                 layer_parents=cg.layer_parents,
                 layer_qparams=cg.layer_qparams,
             )
