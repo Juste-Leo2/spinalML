@@ -410,18 +410,60 @@ def _rule_fuse_matmul_bias_add(
     return False, []
 
 
+def _extract_spatial_pad(
+    pad_node: SpinalIrNode,
+    inits: set,
+    weights: Dict[str, np.ndarray],
+) -> Optional[List[int]]:
+    if pad_node.op != "Pad" or not pad_node.inputs:
+        return None
+    if str(pad_node.attrs.get("mode", "constant")) != "constant":
+        return None
+
+    # Opset >= 11 stores pads/constant_value as inputs; opset <= 10 uses attrs.
+    if len(pad_node.inputs) >= 2 and pad_node.inputs[1]:
+        pads_in = pad_node.inputs[1]
+        if pads_in not in inits or pads_in not in weights:
+            return None
+        raw_pads = [int(v) for v in np.asarray(weights[pads_in]).reshape(-1)]
+    elif "pads" in pad_node.attrs:
+        raw_pads = [int(v) for v in pad_node.attrs["pads"]]
+    else:
+        return None
+
+    const_val = 0.0
+    if len(pad_node.inputs) >= 3 and pad_node.inputs[2]:
+        cv_in = pad_node.inputs[2]
+        if cv_in not in inits or cv_in not in weights:
+            return None
+        const_arr = np.asarray(weights[cv_in], dtype=np.float64)
+        if const_arr.size != 1:
+            return None
+        const_val = float(const_arr.reshape(()))
+    elif "value" in pad_node.attrs:
+        const_val = float(pad_node.attrs["value"])
+    if const_val != 0.0 or len(raw_pads) % 2 != 0:
+        return None
+
+    rank = len(raw_pads) // 2
+    if rank not in (3, 4):
+        return None
+    begins, ends = raw_pads[:rank], raw_pads[rank:]
+    # Only spatial dimensions (after N, C) can fold into Conv pads.
+    if any(p != 0 for p in begins[:2] + ends[:2]) or any(p < 0 for p in raw_pads):
+        return None
+    return begins[2:] + ends[2:]
+
+
 def _rule_fold_pad_into_conv(
     graph: SpinalIrGraph,
     weights: Dict[str, np.ndarray],
 ) -> Tuple[bool, List[str]]:
     inits = _init_names(graph)
     consumers = _consumer_counts(graph)
-    prod_map: Dict[str, int] = {}
-    for idx, n in enumerate(graph.nodes):
-        if n.outputs:
-            prod_map[n.outputs[0]] = idx
+    prod_map = {n.outputs[0]: idx for idx, n in enumerate(graph.nodes) if n.outputs}
 
-    for i, conv_node in enumerate(graph.nodes):
+    for conv_node in graph.nodes:
         if conv_node.op != "Conv" or not conv_node.inputs:
             continue
         if conv_node.attrs.get("auto_pad", "NOTSET") not in (None, "NOTSET"):
@@ -431,51 +473,13 @@ def _rule_fold_pad_into_conv(
         if pad_idx is None or consumers[pad_name] != 1:
             continue
         pad_node = graph.nodes[pad_idx]
-        if pad_node.op != "Pad" or not pad_node.inputs:
+        sp_pads = _extract_spatial_pad(pad_node, inits, weights)
+        if sp_pads is None:
             continue
-        if str(pad_node.attrs.get("mode", "constant")) != "constant":
+        existing = list(conv_node.attrs.get("pads") or [0] * len(sp_pads))
+        if len(existing) != len(sp_pads):
             continue
-
-        # Opset >= 11 stores pads/constant_value as inputs; opset <= 10 uses attrs.
-        if len(pad_node.inputs) >= 2 and pad_node.inputs[1]:
-            pads_in = pad_node.inputs[1]
-            if pads_in not in inits or pads_in not in weights:
-                continue
-            raw_pads = [int(v) for v in np.asarray(weights[pads_in]).reshape(-1)]
-        elif "pads" in pad_node.attrs:
-            raw_pads = [int(v) for v in pad_node.attrs["pads"]]
-        else:
-            continue
-
-        const_val = 0.0
-        if len(pad_node.inputs) >= 3 and pad_node.inputs[2]:
-            cv_in = pad_node.inputs[2]
-            if cv_in not in inits or cv_in not in weights:
-                continue
-            const_arr = np.asarray(weights[cv_in], dtype=np.float64)
-            if const_arr.size != 1:
-                continue
-            const_val = float(const_arr.reshape(()))
-        elif "value" in pad_node.attrs:
-            const_val = float(pad_node.attrs["value"])
-        if const_val != 0.0:
-            continue
-
-        if len(raw_pads) % 2 != 0:
-            continue
-        rank = len(raw_pads) // 2
-        if rank not in (3, 4):
-            continue
-        begins, ends = raw_pads[:rank], raw_pads[rank:]
-        # Only spatial dimensions (after N, C) can fold into Conv pads.
-        if any(p != 0 for p in begins[:2] + ends[:2]) or any(p < 0 for p in raw_pads):
-            continue
-        spatial_rank = rank - 2
-        sp_pads = begins[2:] + ends[2:]
-        existing = list(conv_node.attrs.get("pads") or [0] * (2 * spatial_rank))
-        if len(existing) != 2 * spatial_rank:
-            continue
-        merged = [existing[j] + sp_pads[j] for j in range(2 * spatial_rank)]
+        merged = [existing[j] + sp_pads[j] for j in range(len(sp_pads))]
 
         conv_node.inputs = [pad_node.inputs[0]] + conv_node.inputs[1:]
         conv_node.attrs["pads"] = merged
@@ -485,16 +489,64 @@ def _rule_fold_pad_into_conv(
     return False, []
 
 
+def _compute_bn_fused_tensors(
+    prev: SpinalIrNode,
+    bn_node: SpinalIrNode,
+    weights: Dict[str, np.ndarray],
+    inits: set,
+) -> Optional[Tuple[np.ndarray, np.ndarray, int, bool]]:
+    if prev.op not in ("Conv", "Gemm"):
+        return None
+    if prev.op == "Gemm":
+        if float(prev.attrs.get("alpha", 1.0)) != 1.0 or float(prev.attrs.get("beta", 1.0)) != 1.0:
+            return None
+    if len(prev.inputs) < 2 or prev.inputs[1] not in inits or prev.inputs[1] not in weights:
+        return None
+    has_bias = len(prev.inputs) >= 3 and bool(prev.inputs[2])
+    if has_bias and (prev.inputs[2] not in inits or prev.inputs[2] not in weights):
+        return None
+
+    _, scale_name, b_bn_name, mean_name, var_name = bn_node.inputs[:5]
+    w = np.asarray(weights[prev.inputs[1]], dtype=np.float64)
+    scale = np.asarray(weights[scale_name], dtype=np.float64).reshape(-1)
+    b_bn = np.asarray(weights[b_bn_name], dtype=np.float64).reshape(-1)
+    mean = np.asarray(weights[mean_name], dtype=np.float64).reshape(-1)
+    var = np.asarray(weights[var_name], dtype=np.float64).reshape(-1)
+    eps = float(bn_node.attrs.get("epsilon", 1e-5))
+    factor = scale / np.sqrt(var + eps)
+    out_c = int(factor.shape[0])
+
+    if prev.op == "Conv":
+        if w.ndim not in (3, 4) or w.shape[0] != out_c:
+            return None
+        bshape = (out_c,) + (1,) * (w.ndim - 1)
+        w_new = (w * factor.reshape(bshape)).astype(np.float32)
+    else:
+        if w.ndim != 2:
+            return None
+        trans_b = int(prev.attrs.get("transB", 0))
+        axis_len = w.shape[0] if trans_b else w.shape[1]
+        if axis_len != out_c:
+            return None
+        fshape = (out_c, 1) if trans_b else (1, out_c)
+        w_new = (w * factor.reshape(fshape)).astype(np.float32)
+
+    b_orig = (
+        np.asarray(weights[prev.inputs[2]], dtype=np.float64).reshape(out_c)
+        if has_bias
+        else np.zeros(out_c, dtype=np.float64)
+    )
+    b_new = ((b_orig - mean) * factor + b_bn).astype(np.float32)
+    return w_new, b_new, out_c, has_bias
+
+
 def _rule_fold_batchnorm(
     graph: SpinalIrGraph,
     weights: Dict[str, np.ndarray],
 ) -> Tuple[bool, List[str]]:
     inits = _init_names(graph)
     consumers = _consumer_counts(graph)
-    prod_map: Dict[str, int] = {}
-    for idx, n in enumerate(graph.nodes):
-        if n.outputs:
-            prod_map[n.outputs[0]] = idx
+    prod_map = {n.outputs[0]: idx for idx, n in enumerate(graph.nodes) if n.outputs}
 
     for i, bn_node in enumerate(graph.nodes):
         if bn_node.op != "BatchNormalization" or len(bn_node.inputs) < 5 or len(bn_node.outputs) != 1:
@@ -510,46 +562,10 @@ def _rule_fold_batchnorm(
         if prev_idx is None:
             continue
         prev = graph.nodes[prev_idx]
-        if prev.op not in ("Conv", "Gemm"):
+        fused = _compute_bn_fused_tensors(prev, bn_node, weights, inits)
+        if fused is None:
             continue
-        if prev.op == "Gemm":
-            if float(prev.attrs.get("alpha", 1.0)) != 1.0 or float(prev.attrs.get("beta", 1.0)) != 1.0:
-                continue
-        if len(prev.inputs) < 2 or prev.inputs[1] not in inits or prev.inputs[1] not in weights:
-            continue
-        has_bias = len(prev.inputs) >= 3 and bool(prev.inputs[2])
-        if has_bias and (prev.inputs[2] not in inits or prev.inputs[2] not in weights):
-            continue
-
-        w = np.asarray(weights[prev.inputs[1]], dtype=np.float64)
-        scale = np.asarray(weights[scale_name], dtype=np.float64).reshape(-1)
-        b_bn = np.asarray(weights[b_bn_name], dtype=np.float64).reshape(-1)
-        mean = np.asarray(weights[mean_name], dtype=np.float64).reshape(-1)
-        var = np.asarray(weights[var_name], dtype=np.float64).reshape(-1)
-        eps = float(bn_node.attrs.get("epsilon", 1e-5))
-        factor = scale / np.sqrt(var + eps)
-        out_c = int(factor.shape[0])
-
-        if prev.op == "Conv":
-            if w.ndim not in (3, 4) or w.shape[0] != out_c:
-                continue
-            bshape = (out_c,) + (1,) * (w.ndim - 1)
-            w_new = (w * factor.reshape(bshape)).astype(np.float32)
-        else:
-            trans_b = int(prev.attrs.get("transB", 0))
-            if w.ndim != 2:
-                continue
-            if trans_b:
-                if w.shape[0] != out_c:
-                    continue
-                w_new = (w * factor.reshape(out_c, 1)).astype(np.float32)
-            else:
-                if w.shape[1] != out_c:
-                    continue
-                w_new = (w * factor.reshape(1, out_c)).astype(np.float32)
-
-        b_orig = np.asarray(weights[prev.inputs[2]], dtype=np.float64).reshape(out_c) if has_bias else np.zeros(out_c, dtype=np.float64)
-        b_new = ((b_orig - mean) * factor + b_bn).astype(np.float32)
+        w_new, b_new, out_c, has_bias = fused
 
         w_out_name = f"{prev.inputs[1]}_bn_fused"
         b_out_name = f"{prev.inputs[2] if has_bias else (prev.name or prev.id)}_bn_bias_fused"
@@ -978,6 +994,74 @@ CANONICALIZE_RULES: List[CanonicalizeRule] = [
 ]
 
 
+_UPSTREAM_QDQ_PASSTHROUGH = {"DequantizeLinear", "QuantizeLinear", "Identity", "Dropout", "Flatten"}
+_DOWNSTREAM_QDQ_PASSTHROUGH = {"QuantizeLinear", "DequantizeLinear", "Relu", "Identity", "Dropout"}
+
+
+def _read_qdq_params(
+    qnode: SpinalIrNode,
+    inits: set,
+    weights: Dict[str, np.ndarray],
+) -> Tuple[Optional[float], Optional[int]]:
+    if len(qnode.inputs) < 2:
+        return None, None
+    s_name = qnode.inputs[1]
+    if s_name not in inits or s_name not in weights:
+        return None, None
+    sc = _scalar_float(weights[s_name])
+    zp: Optional[int] = None
+    if len(qnode.inputs) >= 3 and qnode.inputs[2] and qnode.inputs[2] in inits and qnode.inputs[2] in weights:
+        zp = _scalar_int(weights[qnode.inputs[2]])
+    return sc, zp
+
+
+def _find_upstream_qparams(
+    start: str,
+    prod_map: Dict[str, SpinalIrNode],
+    inits: set,
+    weights: Dict[str, np.ndarray],
+) -> Tuple[Optional[float], Optional[int]]:
+    cur = start
+    seen = set()
+    while cur in prod_map and cur not in seen:
+        seen.add(cur)
+        pn = prod_map[cur]
+        if pn.op in ("DequantizeLinear", "QuantizeLinear"):
+            sc, zp = _read_qdq_params(pn, inits, weights)
+            if sc is not None:
+                return sc, zp
+        if pn.op in _UPSTREAM_QDQ_PASSTHROUGH and pn.inputs:
+            cur = pn.inputs[0]
+        else:
+            break
+    return None, None
+
+
+def _find_downstream_qparams(
+    start: str,
+    consumers_map: Dict[str, List[SpinalIrNode]],
+    inits: set,
+    weights: Dict[str, np.ndarray],
+) -> Tuple[Optional[float], Optional[int]]:
+    cur = start
+    seen = set()
+    while cur not in seen:
+        seen.add(cur)
+        c_list = consumers_map.get(cur, [])
+        if len(c_list) != 1:
+            break
+        cn = c_list[0]
+        if cn.op in ("QuantizeLinear", "DequantizeLinear"):
+            sc, zp = _read_qdq_params(cn, inits, weights)
+            if sc is not None:
+                return sc, zp
+        if cn.op in _DOWNSTREAM_QDQ_PASSTHROUGH and cn.outputs:
+            cur = cn.outputs[0]
+        else:
+            break
+    return None, None
+
+
 def _extract_qdq_activation_qparams(graph: SpinalIrGraph, weights: Dict[str, np.ndarray]) -> None:
     """Propagate scale/zero_point from surrounding QDQ activation nodes into Conv/Gemm/MatMul."""
     inits = _init_names(graph)
@@ -990,65 +1074,22 @@ def _extract_qdq_activation_qparams(graph: SpinalIrGraph, weights: Dict[str, np.
             if inp:
                 consumers_map.setdefault(inp, []).append(n)
 
-    def _read_qdq(qnode: SpinalIrNode) -> Tuple[Optional[float], Optional[int]]:
-        if len(qnode.inputs) < 2:
-            return None, None
-        s_name = qnode.inputs[1]
-        if s_name not in inits or s_name not in weights:
-            return None, None
-        sc = _scalar_float(weights[s_name])
-        zp: Optional[int] = None
-        if len(qnode.inputs) >= 3 and qnode.inputs[2] and qnode.inputs[2] in inits and qnode.inputs[2] in weights:
-            zp = _scalar_int(weights[qnode.inputs[2]])
-        return sc, zp
-
-    upstream_passthrough = {"DequantizeLinear", "QuantizeLinear", "Identity", "Dropout", "Flatten"}
-    downstream_passthrough = {"QuantizeLinear", "DequantizeLinear", "Relu", "Identity", "Dropout"}
-
     for node in graph.nodes:
         if node.op not in ("Conv", "Gemm", "MatMul") or not node.inputs or not node.outputs:
             continue
         qp = dict(node.attrs.get("_qparams", {}))
-
         if "in_scale" not in qp:
-            cur = node.inputs[0]
-            seen = set()
-            while cur in prod_map and cur not in seen:
-                seen.add(cur)
-                pn = prod_map[cur]
-                if pn.op in ("DequantizeLinear", "QuantizeLinear"):
-                    sc, zp = _read_qdq(pn)
-                    if sc is not None:
-                        qp["in_scale"] = sc
-                        if zp is not None:
-                            qp["in_zp"] = zp
-                        break
-                if pn.op in upstream_passthrough and pn.inputs:
-                    cur = pn.inputs[0]
-                else:
-                    break
-
+            sc, zp = _find_upstream_qparams(node.inputs[0], prod_map, inits, weights)
+            if sc is not None:
+                qp["in_scale"] = sc
+                if zp is not None:
+                    qp["in_zp"] = zp
         if "out_scale" not in qp:
-            cur = node.outputs[0]
-            seen = set()
-            while cur not in seen:
-                seen.add(cur)
-                c_list = consumers_map.get(cur, [])
-                if len(c_list) != 1:
-                    break
-                cn = c_list[0]
-                if cn.op in ("QuantizeLinear", "DequantizeLinear"):
-                    sc, zp = _read_qdq(cn)
-                    if sc is not None:
-                        qp["out_scale"] = sc
-                        if zp is not None:
-                            qp["out_zp"] = zp
-                        break
-                if cn.op in downstream_passthrough and cn.outputs:
-                    cur = cn.outputs[0]
-                else:
-                    break
-
+            sc, zp = _find_downstream_qparams(node.outputs[0], consumers_map, inits, weights)
+            if sc is not None:
+                qp["out_scale"] = sc
+                if zp is not None:
+                    qp["out_zp"] = zp
         if qp:
             node.attrs["_qparams"] = qp
 

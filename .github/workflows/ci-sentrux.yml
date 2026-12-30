@@ -2,7 +2,9 @@ name: CI - Code Health (Sentrux)
 
 on:
   push:
+    branches: [ "main" ]
   pull_request:
+    branches: [ "main" ]
   workflow_dispatch:
 
 concurrency:
