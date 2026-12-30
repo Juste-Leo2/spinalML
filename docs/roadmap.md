@@ -24,11 +24,14 @@ SpinalML has moved beyond single-layer spatial prototypes into an end-to-end ONN
 ### 1. Remove `GemmFolded` Memory & Area Bottlenecks
 *(Context: concrete bottlenecks measured during the 64×64 vision bring-up in [`rps_64x64_limits_feedback_2026-12-23.md`](rps_64x64_limits_feedback_2026-12-23.md).)*
 
-- [x] **Spatial `mTile` DDR3 streaming**: `BandTiling` in `FoldedPlanner.scala` (enabled by default in `EngineConfig` via `spatialTiling = true`) streams horizontal row bands between `sramA` and DDR3 for `Conv2D` (including `stride > 1`), `MaxPool2D`, and `AvgPool2D`, including unaligned row widths (`rowBytes % 4 == 0`) via DMA head-skip and byte-level `WSTRB` stores with zero read-modify-write.
-  - [ ] Remaining polish: optionally extend streaming to `Conv1D` / `Add` / `Concat`.
+- [x] **Spatial `mTile` DDR3 streaming**: `BandTiling` in `FoldedPlanner.scala` (enabled by default in `EngineConfig` via `spatialTiling = true`) streams horizontal row bands between `sramA` and DDR3 for `Conv2D` (including `stride > 1`), `MaxPool2D`, `AvgPool2D`, channel-axis `Concat`, dense unpadded input tensors (`C % macK != 0`, aligned rows), and streamed `GlobalAveragePool` (`AvgPool2D(H, W)` via `int32` partial sums in `SRAM_A`).
+  - [ ] Remaining polish: extend streamed `GlobalAveragePool` to `I16` / `I8(macK=8)` (`aWordBits >= 32`, small change) and later to float dtypes (`BF16`/`FP8`/`FP4`), plus optional streaming for `Conv1D` / `Add` and zero-copy DDR3-strided `Concat`.
 - [x] **`SramArena` defragmentation / ping-pong placement**: implemented in PR #27 (`FoldedPlanner.scala`).
 - [ ] **Early resource fit check**: verify estimated BSRAM/LUT usage against `boards/<slug>.json` `limits` during Scala/CLI planning *before* running a 10-minute Yosys/`nextpnr` build.
-- [ ] **Leaner DDR3 weight packing**: reduce beat-alignment/tile padding overhead in `weights.bin` on 128-bit DDR targets.
+- [x] **Deduplicate weights across `mStart` spatial tiles**: `FoldedPlanner` + `FoldedWeightPacker` + `GemmFoldedEngine` pack weights once per `(nStart, kt)` and reuse cached banks (`SqueezeNet 1.0`: `13.75 MB -> 1.39 MB`, `~9.9x` smaller).
+- [ ] **Leaner DDR3 weight packing**: reduce remaining beat-alignment/tile padding overhead in `weights.bin` on 128-bit DDR targets.
+- [ ] **DDR3 instruction streaming (`instrRom`)**: stream `FoldedHwInstr` descriptors from DDR3 instead of an on-chip ROM (`SqueezeNet 1.0`: frees ~16 of 43 BSRAM on GW2A-18).
+- [ ] **Engine LUT trimming for GW2A-18**: replace wide dynamic barrel shifters/muxes in `gapAccReg` (704 LUT), `rowNormPhase` (702 LUT), `wAxiBuf` (512 LUT), and `inWordBuf` (324 LUT) to fit full `224×224` SqueezeNet-class models inside `nextpnr`.
 
 ### 2. Broaden ONNX & Operator Coverage (`GemmFolded` + `onnx_bridge`)
 - [ ] Depthwise and grouped convolutions (`groups > 1`) to unlock MobileNet-class vision models.
