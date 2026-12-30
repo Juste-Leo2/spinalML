@@ -27,6 +27,7 @@ run_all_formal.sh
 # Python
 .venv/
 __pycache__/
+tests/onnx/.cache/
 
 # Hardware FPGA build artifacts
 hw_build/

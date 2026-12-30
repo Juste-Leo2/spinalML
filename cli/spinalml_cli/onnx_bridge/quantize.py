@@ -102,74 +102,36 @@ def _quantize_layer_fp32_to_i8(
     )
 
 
-def calibrate_onnx_activations(
-    model_path: Path,
-    samples_path: Path,
-    layer_output_tensors: Dict[int, str],
-) -> Tuple[float, Dict[int, float]]:
-    """Measure real activation ranges via ONNX Runtime CPU without modifying the ONNX file.
-
-    `samples_path` points to a `.npy` array containing either one sample `[C, H, W]`
-    (or `[K]`) or a batch `[N, C, H, W]` (or `[N, K]`).
-    Returns `(input_scale, {layer_idx: out_scale})`.
-    """
-    import onnx  # type: ignore
-    import onnxruntime as ort  # type: ignore
-
-    raw_samples = np.load(str(samples_path)).astype(np.float32)
-    model = onnx.load(str(model_path))
-    inp_info = model.graph.input[0]
-    inp_name = inp_info.name
-    expected_rank = len(inp_info.type.tensor_type.shape.dim)
-
-    if raw_samples.ndim == expected_rank - 1:
-        samples = raw_samples[None, ...]
-    elif raw_samples.ndim == expected_rank:
-        samples = raw_samples
-    else:
-        raise ValueError(
-            f"Calibration array shape {list(raw_samples.shape)} incompatible with ONNX input rank {expected_rank}"
-        )
-
-    existing_outputs = {o.name for o in model.graph.output}
-    target_names: List[str] = []
-    for lidx in sorted(layer_output_tensors.keys()):
-        t_name = layer_output_tensors[lidx]
-        if t_name not in target_names:
-            target_names.append(t_name)
-        if t_name not in existing_outputs:
-            model.graph.output.append(onnx.helper.make_tensor_value_info(t_name, onnx.TensorProto.FLOAT, None))
-            existing_outputs.add(t_name)
-
-    sess = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"])
-    in_max = float(np.max(np.abs(samples)))
-    input_scale = max(in_max / 127.0, 1e-6)
-
-    layer_max: Dict[str, float] = {n: 0.0 for n in target_names}
-    for i in range(samples.shape[0]):
-        outs = sess.run(target_names, {inp_name: samples[i:i + 1]})
-        for name, arr in zip(target_names, outs):
-            cur = float(np.max(np.abs(arr)))
-            if cur > layer_max[name]:
-                layer_max[name] = cur
-
-    output_scales = {
-        lidx: max(layer_max[t_name] / 127.0, 1e-6)
-        for lidx, t_name in layer_output_tensors.items()
-    }
-    return input_scale, output_scales
-
-
 def quantize_layers_i8(
     layer_weights: Dict[int, Dict[str, Any]],
     input_scale: float = 1.0 / 32.0,
     output_scales: Optional[Dict[int, float]] = None,
+    layer_parents: Optional[Dict[int, Optional[int]]] = None,
+    layer_qparams: Optional[Dict[int, Dict[str, Any]]] = None,
 ) -> Dict[int, QuantizedLayerEntry]:
-    """Quantize all Conv/Linear entries emitted by `generate_model_scala` into INT8 params."""
+    """Quantize all Conv/Linear entries emitted by `generate_model_scala` into INT8 params.
+
+    When `layer_parents` is provided ({layer_idx: parent_weighted_layer_idx or None}),
+    each layer reads its input scale from its actual graph parent instead of assuming
+    a purely sequential chain. Embedded `layer_qparams` extracted from QLinear* nodes
+    take precedence over fallback estimates when explicit `output_scales` are absent.
+    """
     out_scales = output_scales or {}
+    qparams_map = layer_qparams or {}
     result: Dict[int, QuantizedLayerEntry] = {}
     cur_scale = input_scale
     for lidx in sorted(layer_weights.keys()):
+        qp = qparams_map.get(lidx, {})
+        if "in_scale" in qp:
+            in_sc = float(qp["in_scale"])
+        elif layer_parents is not None and lidx in layer_parents:
+            parent_idx = layer_parents[lidx]
+            in_sc = result[parent_idx].out_scale if (parent_idx is not None and parent_idx in result) else input_scale
+        else:
+            in_sc = cur_scale
+        eff_out_sc = out_scales.get(lidx)
+        if eff_out_sc is None and "out_scale" in qp:
+            eff_out_sc = float(qp["out_scale"])
         entry = layer_weights[lidx]
         w = np.asarray(entry["w"])
         b = np.asarray(entry["b"]) if "b" in entry else None
@@ -177,8 +139,8 @@ def quantize_layers_i8(
             layer_idx=lidx,
             w_fp32=w,
             b_fp32=b,
-            in_scale=cur_scale,
-            out_scale=out_scales.get(lidx),
+            in_scale=in_sc,
+            out_scale=eff_out_sc,
         )
         result[lidx] = q
         cur_scale = q.out_scale

@@ -115,6 +115,15 @@ def load_board_config(board_name_or_path: str) -> Dict[str, Any]:
     default_sdc_path = _resolve_board_asset(raw_build.get("default_sdc"))
 
 
+    board_target = raw_flash.get("board_target", target_file.stem.replace("-", ""))
+    is_tang_board = str(board_target).lower().startswith("tang")
+    default_vid = "0x0403" if is_tang_board else None
+    default_pid = "0x6010" if is_tang_board else None
+    default_iface = 0 if is_tang_board else None
+    usb_vid = raw_flash.get("usb_vid", default_vid)
+    usb_pid = raw_flash.get("usb_pid", default_pid)
+    raw_iface = raw_flash.get("usb_interface", default_iface)
+
     config = {
         "name": data.get("name", target_file.stem),
         "vendor": data.get("vendor", "Unknown"),
@@ -155,7 +164,10 @@ def load_board_config(board_name_or_path: str) -> Dict[str, Any]:
         },
         "flash": {
             "programmer": raw_flash.get("programmer", "openFPGALoader"),
-            "board_target": raw_flash.get("board_target", target_file.stem.replace("-", ""))
+            "board_target": board_target,
+            "usb_vid": usb_vid,
+            "usb_pid": usb_pid,
+            "usb_interface": int(raw_iface) if raw_iface is not None else 0,
         },
         "limits": {
             "lut": int(raw_limits.get("lut", 0)),

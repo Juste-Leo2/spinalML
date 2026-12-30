@@ -12,6 +12,9 @@ BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).parent.parent.resolve(
 CLI_DIR = Path(__file__).parent.parent.resolve()
 TOOLS_DIR = Path.home() / ".spinalml_tools"
 
+DEFAULT_BOARD = "tang-primer-20k"
+DEFAULT_DDR_BOARD = "tang-primer-20k-ddr3"
+
 def get_project_root() -> Path:
     """
     Returns the active project/workspace root directory.
@@ -118,6 +121,13 @@ def get_uv_url(config: dict) -> str:
     urls = config["tools"].get("uv", {})
     if os_arch not in urls:
         raise ValueError(f"No uv build found for {os_arch}")
+    return urls[os_arch]
+
+def get_wdi_simple_url(config: dict) -> str:
+    os_arch = get_os_arch()
+    urls = config["tools"].get("wdi-simple", {})
+    if os_arch not in urls:
+        raise ValueError(f"No wdi-simple build found for {os_arch}")
     return urls[os_arch]
 
 def get_bin_path(tool_name: str) -> Path:

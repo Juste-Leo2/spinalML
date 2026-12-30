@@ -1,26 +1,185 @@
 # Copyright (c) 2026 Léonard Adamo (Juste-Leo2) - SPDX-License-Identifier: MIT
 
 import os
+import shutil
 import sys
 import time
 import hashlib
 import subprocess
 from pathlib import Path
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, Tuple
 
 from rich.console import Console
 from rich.panel import Panel
 from rich.text import Text
 
-from .config import CLI_DIR, TOOLS_DIR, get_bin_path, get_project_root
+from .config import CLI_DIR, DEFAULT_BOARD, TOOLS_DIR, get_bin_path, get_project_root, load_config
 from .board import load_board_config
 from .build_runner import get_eda_env
+from .installer import ensure_wdi_simple
+from .usb_driver import (
+    ERROR_CANCELLED,
+    LINUX_UDEV_RULE_PATH,
+    build_linux_udev_rule,
+    check_winusb_needed,
+    get_windows_usb_services,
+    has_linux_udev_rule,
+    install_linux_udev_rule,
+    install_winusb_elevated,
+    is_linux_usb_permission_error,
+    parse_usb_id,
+)
 
 console = Console()
 
+
+def _run_programmer_streaming(cmd: list[str], cwd: Path, env: dict) -> Tuple[int, str]:
+    """Runs the programmer, streaming stdout/stderr live while capturing text for diagnostics."""
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+    )
+    lines: list[str] = []
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+        lines.append(line)
+    proc.wait()
+    return proc.returncode, "".join(lines)
+
+
+def _resolve_flash_usb_ids(flash_cfg: Dict[str, Any]) -> Optional[Tuple[int, int, int]]:
+    vid_raw = flash_cfg.get("usb_vid")
+    pid_raw = flash_cfg.get("usb_pid")
+    if not vid_raw or not pid_raw:
+        return None
+    return parse_usb_id(vid_raw), parse_usb_id(pid_raw), int(flash_cfg.get("usb_interface", 0))
+
+
+def _try_auto_install_winusb(flash_cfg: Dict[str, Any]) -> bool:
+    """Attempts to install WinUSB on the board's JTAG interface (MI_00) on Windows."""
+    ids = _resolve_flash_usb_ids(flash_cfg)
+    if ids is None:
+        return False
+    vid, pid, interface = ids
+
+    needed, reason = check_winusb_needed(vid, pid, interface)
+    if not needed:
+        if reason == "device_not_connected":
+            console.print(
+                f"[yellow]USB device {vid:04X}:{pid:04X} (Interface {interface}) is not currently connected; "
+                "check that the board USB cable is plugged in.[/yellow]"
+            )
+        return False
+
+    console.print(
+        f"\n[bold yellow]Windows USB driver fix:[/bold yellow] "
+        f"device [cyan]{vid:04X}:{pid:04X} (Interface {interface})[/cyan] is not bound to [green]WinUSB[/green] "
+        f"({reason})."
+    )
+    console.print(
+        "[dim]Only Interface 0 (JTAG) will be switched to WinUSB; Interface 1 (UART COM port) stays untouched.[/dim]"
+    )
+
+    try:
+        cfg = load_config()
+        wdi_exe = ensure_wdi_simple(cfg, console=console)
+        with console.status("[cyan]Installing WinUSB driver (approve the Windows UAC prompt)...[/cyan]"):
+            rc = install_winusb_elevated(
+                wdi_exe,
+                vid=vid,
+                pid=pid,
+                interface=interface,
+                desc=f"JTAG Debugger (Interface {interface})",
+                rescan_first=(reason == "interface_missing"),
+            )
+    except Exception as e:
+        console.print(f"[bold red]Automatic WinUSB install failed:[/bold red] {e}")
+        return False
+
+    if rc == ERROR_CANCELLED:
+        console.print("[yellow]Driver installation cancelled by user (UAC prompt declined).[/yellow]")
+        return False
+
+    # Wait briefly for Windows PnP to finish binding the new WinUSB driver.
+    time.sleep(1.0)
+    services = get_windows_usb_services(vid, pid, interface)
+    if rc == 0 or (services and all(s.lower() == "winusb" for s in services)):
+        console.print(f"[bold green][✓] WinUSB installed on {vid:04X}:{pid:04X} (Interface {interface})![/bold green]")
+        return True
+
+    console.print(
+        f"[bold red][✗] wdi-simple.exe exited with code {rc} "
+        f"(active service: {', '.join(services) or '<none>'}).[/bold red]"
+    )
+    return False
+
+
+def _try_auto_install_linux_udev(flash_cfg: Dict[str, Any], output: str) -> bool:
+    """Shows the exact udev rule & sudo command and asks [y/N] in the same terminal."""
+    if not is_linux_usb_permission_error(output):
+        return False
+
+    ids = _resolve_flash_usb_ids(flash_cfg)
+    if ids is None:
+        return False
+    vid, pid, _interface = ids
+
+    if has_linux_udev_rule(vid, pid):
+        console.print(
+            f"[yellow]A udev rule for {vid:04x}:{pid:04x} already exists under /etc/udev/rules.d/. "
+            "Try unplugging and replugging the board USB cable.[/yellow]"
+        )
+        return False
+
+    rule_line = build_linux_udev_rule(vid, pid)
+    manual_cmd = f'echo \'{rule_line}\' | sudo tee {LINUX_UDEV_RULE_PATH} && sudo udevadm control --reload-rules && sudo udevadm trigger'
+
+    console.print(
+        f"\n[bold yellow]Linux USB permission fix:[/bold yellow] "
+        f"access to [cyan]{vid:04x}:{pid:04x}[/cyan] requires a one-time udev rule:"
+    )
+    console.print(f"  [dim]File   :[/dim] {LINUX_UDEV_RULE_PATH}")
+    console.print(f"  [dim]Rule   :[/dim] {rule_line}")
+    console.print(f"  [dim]Reload :[/dim] sudo udevadm control --reload-rules && sudo udevadm trigger")
+
+    if not sys.stdin.isatty() or not shutil.which("sudo"):
+        console.print("\n[yellow]Run this manually in a terminal, then replug the board:[/yellow]")
+        console.print(f"  {manual_cmd}")
+        return False
+
+    try:
+        answer = input("\nInstall this udev rule now using sudo? [y/N]: ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        console.print("\n[yellow]Skipped udev setup.[/yellow]")
+        return False
+
+    if answer not in ("y", "yes", "o", "oui"):
+        console.print("[yellow]No changes made. You can run it yourself anytime:[/yellow]")
+        console.print(f"  {manual_cmd}")
+        return False
+
+    rc = install_linux_udev_rule(vid, pid, rule_path=LINUX_UDEV_RULE_PATH)
+    if rc != 0:
+        console.print(f"[bold red][✗] udev setup failed (exit code {rc}).[/bold red]")
+        return False
+
+    time.sleep(1.0)
+    console.print(f"[bold green][✓] udev rule installed at {LINUX_UDEV_RULE_PATH}![/bold green]")
+    return True
+
+
 def run_flash(
     bitstream: Optional[Path] = None,
-    board: str = "tang-primer-20k",
+    board: str = DEFAULT_BOARD,
     sram: bool = True,
     flash_mem: bool = False
 ) -> int:
@@ -29,9 +188,10 @@ def run_flash(
     - Auto-resolves bitstream from hw_build/<board>/<bitstream_name> if not specified.
     - Default mode is SRAM (fast volatile, -m).
     - Optional mode is Flash (SPI non-volatile, -f).
+    - On Windows, if openFPGALoader fails and the target JTAG interface isn't bound to WinUSB,
+      automatically runs wdi-simple.exe (via UAC) and retries once.
     """
     project_root = get_project_root()
-
 
     # 1. Load board configuration
     try:
@@ -121,16 +281,33 @@ def run_flash(
 
     try:
         console.print(f"[bold yellow]Connecting to probe and flashing {target_bitstream.name}...[/bold yellow]")
-        result = subprocess.run(cmd, cwd=str(project_root), env=eda_env)
+        returncode, _output = _run_programmer_streaming(cmd, cwd=project_root, env=eda_env)
+
+        if returncode != 0 and prog_tool.lower() == "openfpgaloader":
+            fixed = False
+            if os.name == "nt":
+                fixed = _try_auto_install_winusb(flash_cfg)
+            elif sys.platform.startswith("linux"):
+                fixed = _try_auto_install_linux_udev(flash_cfg, _output)
+            if fixed:
+                console.print(f"\n[bold yellow]Retrying flash of {target_bitstream.name}...[/bold yellow]")
+                t0 = time.time()
+                returncode, _output = _run_programmer_streaming(cmd, cwd=project_root, env=eda_env)
+
         elapsed = time.time() - t0
 
-        if result.returncode == 0:
+        if returncode == 0:
             console.print(f"\n[bold green][✓] FPGA configured successfully in {elapsed:.1f}s! Board is live.[/bold green]")
             return 0
         else:
-            console.print(f"\n[bold red][✗] Programming failed with returncode {result.returncode}.[/bold red]")
-            console.print("[yellow]Hint: Ensure your board USB cable is connected and probe permissions/drivers are installed.[/yellow]")
-            return result.returncode
+            console.print(f"\n[bold red][✗] Programming failed with returncode {returncode}.[/bold red]")
+            if os.name == "nt":
+                console.print("[yellow]Hint: Ensure your board USB cable is connected. If WinUSB setup failed, you can also use Zadig manually on Interface 0.[/yellow]")
+            elif sys.platform.startswith("linux"):
+                console.print("[yellow]Hint: Ensure your board USB cable is connected. If udev rules were just installed, try unplugging and replugging the board.[/yellow]")
+            else:
+                console.print("[yellow]Hint: Ensure your board USB cable is connected and probe permissions are configured.[/yellow]")
+            return returncode
     except KeyboardInterrupt:
         console.print("\n[yellow]Programming interrupted by user.[/yellow]")
         return 130

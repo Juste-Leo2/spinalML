@@ -213,6 +213,30 @@ def install_oss_cad_suite(url: str, debug: bool, console=None, force: bool = Fal
     manifest["oss-cad-suite"] = url
     _save_manifest(manifest)
 
+def ensure_wdi_simple(config: dict, debug: bool = False, console=None, force: bool = False) -> Path:
+    """Lazily downloads wdi-simple.exe (libwdi CLI) on Windows when WinUSB setup is needed."""
+    from .config import get_wdi_simple_url
+
+    url = get_wdi_simple_url(config)
+    wdi_bin = TOOLS_DIR / "wdi-simple.exe"
+    manifest = _load_manifest()
+
+    if wdi_bin.is_file() and not force and manifest.get("wdi-simple") == url:
+        return wdi_bin
+
+    TOOLS_DIR.mkdir(parents=True, exist_ok=True)
+    msg = "Downloading wdi-simple.exe (automatic USB driver installer)..."
+    if debug:
+        print(msg)
+    elif console:
+        console.print(f"[cyan]{msg}[/cyan]")
+
+    download_file(url, wdi_bin, debug=debug, console=console)
+    manifest["wdi-simple"] = url
+    _save_manifest(manifest)
+    return wdi_bin
+
+
 def install_mill(url: str, debug: bool, console=None, force: bool = False):
     is_win = os.name == "nt"
     mill_bin = TOOLS_DIR / ("mill.bat" if is_win else "mill")

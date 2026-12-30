@@ -95,6 +95,30 @@ def _renumber_nodes(graph: SpinalIrGraph) -> None:
 # Family 1: Constant folding
 # ---------------------------------------------------------------------------
 
+def _rule_constant_to_initializer(
+    graph: SpinalIrGraph,
+    weights: Dict[str, np.ndarray],
+) -> Tuple[bool, List[str]]:
+    for i, node in enumerate(graph.nodes):
+        if node.op != "Constant" or not node.outputs:
+            continue
+        out_name = node.outputs[0]
+        if out_name not in weights:
+            continue
+        arr = np.asarray(weights[out_name])
+        val_attr = node.attrs.get("value")
+        dtype_str = (
+            val_attr.get("tensor_dtype")
+            if isinstance(val_attr, dict) and val_attr.get("tensor_dtype")
+            else graph.value_dtypes.get(out_name, "FLOAT")
+        )
+        _set_initializer(graph, weights, out_name, arr, dtype_str)
+        graph.nodes.pop(i)
+        _renumber_nodes(graph)
+        return True, [f"constant_to_initializer: {node.name or out_name} -> initializer {list(arr.shape)}"]
+    return False, []
+
+
 def _rule_const_fold_reshape(
     graph: SpinalIrGraph,
     weights: Dict[str, np.ndarray],
@@ -131,6 +155,42 @@ def _rule_const_fold_reshape(
     return False, []
 
 
+def _dequantize_array(
+    arr: np.ndarray,
+    scale: np.ndarray,
+    zp: Optional[np.ndarray] = None,
+    axis: int = 1,
+) -> np.ndarray:
+    a = np.asarray(arr, dtype=np.float32)
+    s = np.asarray(scale, dtype=np.float32)
+    z = np.asarray(zp, dtype=np.float32) if zp is not None else np.zeros((), dtype=np.float32)
+    if s.size == 1:
+        s = s.reshape(())
+    elif s.ndim == 1 and a.ndim > 1:
+        ax = axis + a.ndim if axis < 0 else axis
+        bshape = [1] * a.ndim
+        bshape[ax] = int(s.shape[0])
+        s = s.reshape(bshape)
+    if z.size == 1:
+        z = z.reshape(())
+    elif z.ndim == 1 and a.ndim > 1:
+        ax = axis + a.ndim if axis < 0 else axis
+        bshape = [1] * a.ndim
+        bshape[ax] = int(z.shape[0])
+        z = z.reshape(bshape)
+    return ((a - z) * s).astype(np.float32)
+
+
+def _scalar_float(arr: np.ndarray) -> Optional[float]:
+    a = np.asarray(arr, dtype=np.float64)
+    return float(a.reshape(())) if a.size == 1 else None
+
+
+def _scalar_int(arr: np.ndarray) -> Optional[int]:
+    a = np.asarray(arr)
+    return int(a.reshape(())) if a.size == 1 else None
+
+
 def _rule_const_fold_dequantize(
     graph: SpinalIrGraph,
     weights: Dict[str, np.ndarray],
@@ -148,29 +208,12 @@ def _rule_const_fold_dequantize(
         if zp_name is not None and (zp_name not in inits or zp_name not in weights):
             continue
 
-        arr = weights[x_name].astype(np.float32)
-        scale = weights[scale_name].astype(np.float32)
-        zp = weights[zp_name].astype(np.float32) if zp_name is not None else np.zeros((), dtype=np.float32)
-        if scale.size == 1:
-            scale = scale.reshape(())
-        elif scale.ndim == 1 and arr.ndim > 1:
-            axis = int(node.attrs.get("axis", 1))
-            if axis < 0:
-                axis += arr.ndim
-            bshape = [1] * arr.ndim
-            bshape[axis] = int(scale.shape[0])
-            scale = scale.reshape(bshape)
-        if zp.size == 1:
-            zp = zp.reshape(())
-        elif zp.ndim == 1 and arr.ndim > 1:
-            axis = int(node.attrs.get("axis", 1))
-            if axis < 0:
-                axis += arr.ndim
-            bshape = [1] * arr.ndim
-            bshape[axis] = int(zp.shape[0])
-            zp = zp.reshape(bshape)
-
-        folded = ((arr - zp) * scale).astype(np.float32)
+        folded = _dequantize_array(
+            weights[x_name],
+            weights[scale_name],
+            weights[zp_name] if zp_name is not None else None,
+            axis=int(node.attrs.get("axis", 1)),
+        )
         out_name = node.outputs[0]
         _set_initializer(graph, weights, out_name, folded, "FLOAT")
         graph.nodes.pop(i)
@@ -345,15 +388,435 @@ def _rule_fuse_matmul_bias_add(
         _set_initializer(graph, weights, flat_bias_name, flat_bias, dtype_str)
 
         new_out = node.outputs[0]
+        merged_attrs = {"alpha": 1.0, "beta": 1.0, "transA": 0, "transB": 0}
+        if "_qparams" in mm_node.attrs:
+            qp = dict(mm_node.attrs["_qparams"])
+            if "_qparams" in node.attrs:
+                add_qp = node.attrs["_qparams"]
+                if "out_scale" in add_qp:
+                    qp["out_scale"] = add_qp["out_scale"]
+                if "out_zp" in add_qp:
+                    qp["out_zp"] = add_qp["out_zp"]
+            merged_attrs["_qparams"] = qp
         mm_node.op = "Gemm"
         mm_node.inputs = [mm_node.inputs[0], mm_node.inputs[1], flat_bias_name]
-        mm_node.attrs = {"alpha": 1.0, "beta": 1.0, "transA": 0, "transB": 0}
+        mm_node.attrs = merged_attrs
         mm_node.outputs = [new_out]
         mm_node.out_shapes = dict(node.out_shapes) or mm_node.out_shapes
         mm_node.out_dtypes = dict(node.out_dtypes) or mm_node.out_dtypes
         graph.nodes.pop(i)
         _renumber_nodes(graph)
         return True, [f"fuse_matmul_bias_add: {mm_node.name or mm_idx} + {node.name or new_out} -> Gemm(bias=[{out_n}])"]
+    return False, []
+
+
+def _extract_spatial_pad(
+    pad_node: SpinalIrNode,
+    inits: set,
+    weights: Dict[str, np.ndarray],
+) -> Optional[List[int]]:
+    if pad_node.op != "Pad" or not pad_node.inputs:
+        return None
+    if str(pad_node.attrs.get("mode", "constant")) != "constant":
+        return None
+
+    # Opset >= 11 stores pads/constant_value as inputs; opset <= 10 uses attrs.
+    if len(pad_node.inputs) >= 2 and pad_node.inputs[1]:
+        pads_in = pad_node.inputs[1]
+        if pads_in not in inits or pads_in not in weights:
+            return None
+        raw_pads = [int(v) for v in np.asarray(weights[pads_in]).reshape(-1)]
+    elif "pads" in pad_node.attrs:
+        raw_pads = [int(v) for v in pad_node.attrs["pads"]]
+    else:
+        return None
+
+    const_val = 0.0
+    if len(pad_node.inputs) >= 3 and pad_node.inputs[2]:
+        cv_in = pad_node.inputs[2]
+        if cv_in not in inits or cv_in not in weights:
+            return None
+        const_arr = np.asarray(weights[cv_in], dtype=np.float64)
+        if const_arr.size != 1:
+            return None
+        const_val = float(const_arr.reshape(()))
+    elif "value" in pad_node.attrs:
+        const_val = float(pad_node.attrs["value"])
+    if const_val != 0.0 or len(raw_pads) % 2 != 0:
+        return None
+
+    rank = len(raw_pads) // 2
+    if rank not in (3, 4):
+        return None
+    begins, ends = raw_pads[:rank], raw_pads[rank:]
+    # Only spatial dimensions (after N, C) can fold into Conv pads.
+    if any(p != 0 for p in begins[:2] + ends[:2]) or any(p < 0 for p in raw_pads):
+        return None
+    return begins[2:] + ends[2:]
+
+
+def _rule_fold_pad_into_conv(
+    graph: SpinalIrGraph,
+    weights: Dict[str, np.ndarray],
+) -> Tuple[bool, List[str]]:
+    inits = _init_names(graph)
+    consumers = _consumer_counts(graph)
+    prod_map = {n.outputs[0]: idx for idx, n in enumerate(graph.nodes) if n.outputs}
+
+    for conv_node in graph.nodes:
+        if conv_node.op != "Conv" or not conv_node.inputs:
+            continue
+        if conv_node.attrs.get("auto_pad", "NOTSET") not in (None, "NOTSET"):
+            continue
+        pad_name = conv_node.inputs[0]
+        pad_idx = prod_map.get(pad_name)
+        if pad_idx is None or consumers[pad_name] != 1:
+            continue
+        pad_node = graph.nodes[pad_idx]
+        sp_pads = _extract_spatial_pad(pad_node, inits, weights)
+        if sp_pads is None:
+            continue
+        existing = list(conv_node.attrs.get("pads") or [0] * len(sp_pads))
+        if len(existing) != len(sp_pads):
+            continue
+        merged = [existing[j] + sp_pads[j] for j in range(len(sp_pads))]
+
+        conv_node.inputs = [pad_node.inputs[0]] + conv_node.inputs[1:]
+        conv_node.attrs["pads"] = merged
+        graph.nodes.pop(pad_idx)
+        _renumber_nodes(graph)
+        return True, [f"fold_pad_into_conv: {pad_node.name or pad_name} + {conv_node.name or conv_node.id} -> pads={merged}"]
+    return False, []
+
+
+def _compute_bn_fused_tensors(
+    prev: SpinalIrNode,
+    bn_node: SpinalIrNode,
+    weights: Dict[str, np.ndarray],
+    inits: set,
+) -> Optional[Tuple[np.ndarray, np.ndarray, int, bool]]:
+    if prev.op not in ("Conv", "Gemm"):
+        return None
+    if prev.op == "Gemm":
+        if float(prev.attrs.get("alpha", 1.0)) != 1.0 or float(prev.attrs.get("beta", 1.0)) != 1.0:
+            return None
+    if len(prev.inputs) < 2 or prev.inputs[1] not in inits or prev.inputs[1] not in weights:
+        return None
+    has_bias = len(prev.inputs) >= 3 and bool(prev.inputs[2])
+    if has_bias and (prev.inputs[2] not in inits or prev.inputs[2] not in weights):
+        return None
+
+    _, scale_name, b_bn_name, mean_name, var_name = bn_node.inputs[:5]
+    w = np.asarray(weights[prev.inputs[1]], dtype=np.float64)
+    scale = np.asarray(weights[scale_name], dtype=np.float64).reshape(-1)
+    b_bn = np.asarray(weights[b_bn_name], dtype=np.float64).reshape(-1)
+    mean = np.asarray(weights[mean_name], dtype=np.float64).reshape(-1)
+    var = np.asarray(weights[var_name], dtype=np.float64).reshape(-1)
+    eps = float(bn_node.attrs.get("epsilon", 1e-5))
+    factor = scale / np.sqrt(var + eps)
+    out_c = int(factor.shape[0])
+
+    if prev.op == "Conv":
+        if w.ndim not in (3, 4) or w.shape[0] != out_c:
+            return None
+        bshape = (out_c,) + (1,) * (w.ndim - 1)
+        w_new = (w * factor.reshape(bshape)).astype(np.float32)
+    else:
+        if w.ndim != 2:
+            return None
+        trans_b = int(prev.attrs.get("transB", 0))
+        axis_len = w.shape[0] if trans_b else w.shape[1]
+        if axis_len != out_c:
+            return None
+        fshape = (out_c, 1) if trans_b else (1, out_c)
+        w_new = (w * factor.reshape(fshape)).astype(np.float32)
+
+    b_orig = (
+        np.asarray(weights[prev.inputs[2]], dtype=np.float64).reshape(out_c)
+        if has_bias
+        else np.zeros(out_c, dtype=np.float64)
+    )
+    b_new = ((b_orig - mean) * factor + b_bn).astype(np.float32)
+    return w_new, b_new, out_c, has_bias
+
+
+def _rule_fold_batchnorm(
+    graph: SpinalIrGraph,
+    weights: Dict[str, np.ndarray],
+) -> Tuple[bool, List[str]]:
+    inits = _init_names(graph)
+    consumers = _consumer_counts(graph)
+    prod_map = {n.outputs[0]: idx for idx, n in enumerate(graph.nodes) if n.outputs}
+
+    for i, bn_node in enumerate(graph.nodes):
+        if bn_node.op != "BatchNormalization" or len(bn_node.inputs) < 5 or len(bn_node.outputs) != 1:
+            continue
+        if int(bn_node.attrs.get("training_mode", 0)) != 0:
+            continue
+        x_name, scale_name, b_bn_name, mean_name, var_name = bn_node.inputs[:5]
+        if any(n not in inits or n not in weights for n in (scale_name, b_bn_name, mean_name, var_name)):
+            continue
+        if consumers[x_name] != 1:
+            continue
+        prev_idx = prod_map.get(x_name)
+        if prev_idx is None:
+            continue
+        prev = graph.nodes[prev_idx]
+        fused = _compute_bn_fused_tensors(prev, bn_node, weights, inits)
+        if fused is None:
+            continue
+        w_new, b_new, out_c, has_bias = fused
+
+        w_out_name = f"{prev.inputs[1]}_bn_fused"
+        b_out_name = f"{prev.inputs[2] if has_bias else (prev.name or prev.id)}_bn_bias_fused"
+        _set_initializer(graph, weights, w_out_name, w_new, "FLOAT")
+        _set_initializer(graph, weights, b_out_name, b_new, "FLOAT")
+
+        new_out = bn_node.outputs[0]
+        prev.inputs = [prev.inputs[0], w_out_name, b_out_name]
+        prev.outputs = [new_out]
+        prev.out_shapes = dict(bn_node.out_shapes) or prev.out_shapes
+        prev.out_dtypes = dict(bn_node.out_dtypes) or prev.out_dtypes
+        graph.nodes.pop(i)
+        _renumber_nodes(graph)
+        return True, [f"fold_batchnorm: {prev.name or prev_idx} + {bn_node.name or new_out} -> {prev.op}(bias=[{out_c}])"]
+    return False, []
+
+
+def _rule_clip_to_relu(
+    graph: SpinalIrGraph,
+    weights: Dict[str, np.ndarray],
+) -> Tuple[bool, List[str]]:
+    inits = _init_names(graph)
+    for node in graph.nodes:
+        if node.op != "Clip" or not node.inputs:
+            continue
+
+        min_val: Optional[float] = None
+        max_val: Optional[float] = None
+        if len(node.inputs) >= 2 and node.inputs[1]:
+            if node.inputs[1] not in inits or node.inputs[1] not in weights:
+                continue
+            arr = np.asarray(weights[node.inputs[1]], dtype=np.float64)
+            if arr.size != 1:
+                continue
+            min_val = float(arr.reshape(()))
+        elif "min" in node.attrs:
+            min_val = float(node.attrs["min"])
+
+        if len(node.inputs) >= 3 and node.inputs[2]:
+            if node.inputs[2] not in inits or node.inputs[2] not in weights:
+                continue
+            arr = np.asarray(weights[node.inputs[2]], dtype=np.float64)
+            if arr.size != 1:
+                continue
+            max_val = float(arr.reshape(()))
+        elif "max" in node.attrs:
+            max_val = float(node.attrs["max"])
+
+        is_zero_min = min_val is not None and min_val == 0.0
+        is_unbounded_max = max_val is None or bool(np.isposinf(max_val))
+        if not (is_zero_min and is_unbounded_max):
+            continue
+
+        node.op = "Relu"
+        node.inputs = [node.inputs[0]]
+        node.attrs = {}
+        return True, [f"clip_to_relu: {node.name or node.outputs[0]} Clip(0, +inf) -> Relu"]
+    return False, []
+
+
+def _maybe_insert_implicit_relu(
+    graph: SpinalIrGraph,
+    node_idx: int,
+    node: SpinalIrNode,
+    y_zp_dtype: str,
+    y_zp: Optional[int],
+) -> bool:
+    """UINT8 output with zero_point=0 guarantees y >= 0, i.e. a fused ReLU."""
+    if y_zp_dtype != "UINT8" or y_zp != 0 or not node.outputs:
+        return False
+    orig_out = node.outputs[0]
+    pre_relu = f"{orig_out}_pre_relu"
+    node.outputs = [pre_relu]
+    out_sh = dict(node.out_shapes)
+    out_dt = dict(node.out_dtypes)
+    if orig_out in graph.value_shapes:
+        graph.value_shapes[pre_relu] = list(graph.value_shapes[orig_out])
+    if orig_out in graph.value_dtypes:
+        graph.value_dtypes[pre_relu] = graph.value_dtypes[orig_out]
+    node.out_shapes = {pre_relu: graph.value_shapes[pre_relu]} if pre_relu in graph.value_shapes else {}
+    node.out_dtypes = {pre_relu: graph.value_dtypes[pre_relu]} if pre_relu in graph.value_dtypes else {}
+    relu_node = SpinalIrNode(
+        id=node_idx + 1,
+        name=f"{node.name or orig_out}_implicit_relu",
+        op="Relu",
+        domain="ai.onnx",
+        inputs=[pre_relu],
+        outputs=[orig_out],
+        attrs={},
+        out_shapes=out_sh,
+        out_dtypes=out_dt,
+        subgraphs=[],
+    )
+    graph.nodes.insert(node_idx + 1, relu_node)
+    _renumber_nodes(graph)
+    return True
+
+
+def _rule_lower_qlinear_conv(
+    graph: SpinalIrGraph,
+    weights: Dict[str, np.ndarray],
+) -> Tuple[bool, List[str]]:
+    inits = _init_names(graph)
+    for i, node in enumerate(graph.nodes):
+        if node.op != "QLinearConv" or len(node.inputs) < 8:
+            continue
+        x_name, xs_name, xzp_name, w_name, ws_name, wzp_name, ys_name, yzp_name = node.inputs[:8]
+        b_name = node.inputs[8] if len(node.inputs) >= 9 and node.inputs[8] else None
+        req = [xs_name, xzp_name, w_name, ws_name, wzp_name, ys_name, yzp_name]
+        if b_name is not None:
+            req.append(b_name)
+        if any(n not in inits or n not in weights for n in req):
+            continue
+
+        x_scale = _scalar_float(weights[xs_name])
+        y_scale = _scalar_float(weights[ys_name])
+        x_zp = _scalar_int(weights[xzp_name])
+        y_zp = _scalar_int(weights[yzp_name])
+        if x_scale is None or y_scale is None:
+            continue
+
+        w_f = _dequantize_array(weights[w_name], weights[ws_name], weights[wzp_name], axis=0)
+        w_out = f"{w_name}_deq"
+        _set_initializer(graph, weights, w_out, w_f, "FLOAT")
+
+        new_inputs = [x_name, w_out]
+        if b_name is not None:
+            b_arr = np.asarray(weights[b_name], dtype=np.float32).reshape(-1)
+            ws_arr = np.asarray(weights[ws_name], dtype=np.float32).reshape(-1)
+            b_scale = x_scale * (ws_arr if ws_arr.size == b_arr.size else float(ws_arr.reshape(())))
+            b_f = (b_arr * b_scale).astype(np.float32)
+            b_out = f"{b_name}_deq"
+            _set_initializer(graph, weights, b_out, b_f, "FLOAT")
+            new_inputs.append(b_out)
+
+        qparams = {"in_scale": x_scale, "out_scale": y_scale}
+        if x_zp is not None:
+            qparams["in_zp"] = x_zp
+        if y_zp is not None:
+            qparams["out_zp"] = y_zp
+
+        y_zp_dtype = graph.value_dtypes.get(yzp_name, "")
+        node.op = "Conv"
+        node.domain = "ai.onnx"
+        node.inputs = new_inputs
+        node.attrs["_qparams"] = qparams
+        added_relu = _maybe_insert_implicit_relu(graph, i, node, y_zp_dtype, y_zp)
+        tag = "Conv + Relu" if added_relu else "Conv"
+        return True, [f"lower_qlinear_conv: {node.name or node.outputs[0]} -> {tag}"]
+    return False, []
+
+
+def _rule_lower_qlinear_matmul(
+    graph: SpinalIrGraph,
+    weights: Dict[str, np.ndarray],
+) -> Tuple[bool, List[str]]:
+    inits = _init_names(graph)
+    for i, node in enumerate(graph.nodes):
+        if node.op != "QLinearMatMul" or len(node.inputs) < 8:
+            continue
+        a_name, as_name, azp_name, b_name, bs_name, bzp_name, ys_name, yzp_name = node.inputs[:8]
+        req = [as_name, azp_name, b_name, bs_name, bzp_name, ys_name, yzp_name]
+        if any(n not in inits or n not in weights for n in req):
+            continue
+
+        a_scale = _scalar_float(weights[as_name])
+        y_scale = _scalar_float(weights[ys_name])
+        a_zp = _scalar_int(weights[azp_name])
+        y_zp = _scalar_int(weights[yzp_name])
+        if a_scale is None or y_scale is None:
+            continue
+
+        b_arr = np.asarray(weights[b_name])
+        if b_arr.ndim != 2:
+            continue
+        # Per-channel MatMul RHS scale matches output dimension (axis=1).
+        b_f = _dequantize_array(b_arr, weights[bs_name], weights[bzp_name], axis=1)
+        b_out = f"{b_name}_deq"
+        _set_initializer(graph, weights, b_out, b_f, "FLOAT")
+
+        qparams = {"in_scale": a_scale, "out_scale": y_scale}
+        if a_zp is not None:
+            qparams["in_zp"] = a_zp
+        if y_zp is not None:
+            qparams["out_zp"] = y_zp
+
+        y_zp_dtype = graph.value_dtypes.get(yzp_name, "")
+        node.op = "MatMul"
+        node.domain = "ai.onnx"
+        node.inputs = [a_name, b_out]
+        node.attrs["_qparams"] = qparams
+        added_relu = _maybe_insert_implicit_relu(graph, i, node, y_zp_dtype, y_zp)
+        tag = "MatMul + Relu" if added_relu else "MatMul"
+        return True, [f"lower_qlinear_matmul: {node.name or node.outputs[0]} -> {tag}"]
+    return False, []
+
+
+def _rule_lower_qlinear_add(
+    graph: SpinalIrGraph,
+    weights: Dict[str, np.ndarray],
+) -> Tuple[bool, List[str]]:
+    inits = _init_names(graph)
+    for node in graph.nodes:
+        if node.op != "QLinearAdd" or len(node.inputs) < 8:
+            continue
+        a_name, as_name, azp_name, b_name, bs_name, bzp_name, cs_name, czp_name = node.inputs[:8]
+        if cs_name not in inits or cs_name not in weights or czp_name not in inits or czp_name not in weights:
+            continue
+
+        if a_name in inits and b_name not in inits:
+            act_name, init_name, init_s, init_zp = b_name, a_name, as_name, azp_name
+        elif b_name in inits and a_name not in inits:
+            act_name, init_name, init_s, init_zp = a_name, b_name, bs_name, bzp_name
+        else:
+            continue
+
+        if any(n not in inits or n not in weights for n in (init_name, init_s, init_zp)):
+            continue
+
+        c_scale = _scalar_float(weights[cs_name])
+        c_zp = _scalar_int(weights[czp_name])
+        if c_scale is None:
+            continue
+
+        init_f = _dequantize_array(weights[init_name], weights[init_s], weights[init_zp], axis=0)
+        init_out = f"{init_name}_deq"
+        _set_initializer(graph, weights, init_out, init_f, "FLOAT")
+
+        qparams = {"out_scale": c_scale}
+        if c_zp is not None:
+            qparams["out_zp"] = c_zp
+
+        node.op = "Add"
+        node.domain = "ai.onnx"
+        node.inputs = [act_name, init_out]
+        node.attrs["_qparams"] = qparams
+        return True, [f"lower_qlinear_add: {node.name or node.outputs[0]} -> Add"]
+    return False, []
+
+
+def _rule_lower_qlinear_global_avg_pool(
+    graph: SpinalIrGraph,
+    weights: Dict[str, np.ndarray],
+) -> Tuple[bool, List[str]]:
+    for node in graph.nodes:
+        if node.op != "QLinearGlobalAveragePool" or not node.inputs:
+            continue
+        node.op = "GlobalAveragePool"
+        node.domain = "ai.onnx"
+        node.inputs = [node.inputs[0]]
+        return True, [f"lower_qlinear_global_avg_pool: {node.name or node.outputs[0]} -> GlobalAveragePool"]
     return False, []
 
 
@@ -417,6 +880,14 @@ def _rule_normalize_conv_auto_pad(
 
 CANONICALIZE_RULES: List[CanonicalizeRule] = [
     CanonicalizeRule(
+        name="constant_to_initializer",
+        family="constant_folding",
+        source_ops=("Constant",),
+        target="initializer",
+        preconditions="Constant node payload already extracted into weights",
+        apply=_rule_constant_to_initializer,
+    ),
+    CanonicalizeRule(
         name="const_fold_dequantize",
         family="constant_folding",
         source_ops=("DequantizeLinear",),
@@ -431,6 +902,38 @@ CANONICALIZE_RULES: List[CanonicalizeRule] = [
         target="initializer",
         preconditions="Both data and target shape inputs are static initializers",
         apply=_rule_const_fold_reshape,
+    ),
+    CanonicalizeRule(
+        name="lower_qlinear_conv",
+        family="quantization_lowering",
+        source_ops=("QLinearConv",),
+        target="Conv",
+        preconditions="Static quantized weights, scales, zero-points, and optional int32 bias",
+        apply=_rule_lower_qlinear_conv,
+    ),
+    CanonicalizeRule(
+        name="lower_qlinear_matmul",
+        family="quantization_lowering",
+        source_ops=("QLinearMatMul",),
+        target="MatMul",
+        preconditions="Static quantized 2D RHS, scales, and zero-points",
+        apply=_rule_lower_qlinear_matmul,
+    ),
+    CanonicalizeRule(
+        name="lower_qlinear_add",
+        family="quantization_lowering",
+        source_ops=("QLinearAdd",),
+        target="Add",
+        preconditions="One operand is a static quantized initializer (cascades into bias fusion)",
+        apply=_rule_lower_qlinear_add,
+    ),
+    CanonicalizeRule(
+        name="lower_qlinear_global_avg_pool",
+        family="quantization_lowering",
+        source_ops=("QLinearGlobalAveragePool",),
+        target="GlobalAveragePool",
+        preconditions="Quantized global average pooling lowered to canonical GlobalAveragePool",
+        apply=_rule_lower_qlinear_global_avg_pool,
     ),
     CanonicalizeRule(
         name="reshape_to_flatten",
@@ -457,6 +960,30 @@ CANONICALIZE_RULES: List[CanonicalizeRule] = [
         apply=_rule_fuse_matmul_bias_add,
     ),
     CanonicalizeRule(
+        name="fold_batchnorm",
+        family="algebraic_fusion",
+        source_ops=("Conv", "Gemm", "BatchNormalization"),
+        target="Conv/Gemm(folded BN)",
+        preconditions="Inference BatchNormalization with static params after single-consumer Conv/Gemm",
+        apply=_rule_fold_batchnorm,
+    ),
+    CanonicalizeRule(
+        name="fold_pad_into_conv",
+        family="attribute_normalization",
+        source_ops=("Pad", "Conv"),
+        target="Conv(explicit pads)",
+        preconditions="Constant zero Pad on spatial axes only, single consumer Conv with auto_pad=NOTSET",
+        apply=_rule_fold_pad_into_conv,
+    ),
+    CanonicalizeRule(
+        name="clip_to_relu",
+        family="attribute_normalization",
+        source_ops=("Clip",),
+        target="Relu",
+        preconditions="Static min=0 and max omitted or +inf",
+        apply=_rule_clip_to_relu,
+    ),
+    CanonicalizeRule(
         name="normalize_conv_auto_pad",
         family="attribute_normalization",
         source_ops=("Conv",),
@@ -467,18 +994,149 @@ CANONICALIZE_RULES: List[CanonicalizeRule] = [
 ]
 
 
+_UPSTREAM_QDQ_PASSTHROUGH = {"DequantizeLinear", "QuantizeLinear", "Identity", "Dropout", "Flatten"}
+_DOWNSTREAM_QDQ_PASSTHROUGH = {"QuantizeLinear", "DequantizeLinear", "Relu", "Identity", "Dropout"}
+
+
+def _read_qdq_params(
+    qnode: SpinalIrNode,
+    inits: set,
+    weights: Dict[str, np.ndarray],
+) -> Tuple[Optional[float], Optional[int]]:
+    if len(qnode.inputs) < 2:
+        return None, None
+    s_name = qnode.inputs[1]
+    if s_name not in inits or s_name not in weights:
+        return None, None
+    sc = _scalar_float(weights[s_name])
+    zp: Optional[int] = None
+    if len(qnode.inputs) >= 3 and qnode.inputs[2] and qnode.inputs[2] in inits and qnode.inputs[2] in weights:
+        zp = _scalar_int(weights[qnode.inputs[2]])
+    return sc, zp
+
+
+def _find_upstream_qparams(
+    start: str,
+    prod_map: Dict[str, SpinalIrNode],
+    inits: set,
+    weights: Dict[str, np.ndarray],
+) -> Tuple[Optional[float], Optional[int]]:
+    cur = start
+    seen = set()
+    while cur in prod_map and cur not in seen:
+        seen.add(cur)
+        pn = prod_map[cur]
+        if pn.op in ("DequantizeLinear", "QuantizeLinear"):
+            sc, zp = _read_qdq_params(pn, inits, weights)
+            if sc is not None:
+                return sc, zp
+        if pn.op in _UPSTREAM_QDQ_PASSTHROUGH and pn.inputs:
+            cur = pn.inputs[0]
+        else:
+            break
+    return None, None
+
+
+def _find_downstream_qparams(
+    start: str,
+    consumers_map: Dict[str, List[SpinalIrNode]],
+    inits: set,
+    weights: Dict[str, np.ndarray],
+) -> Tuple[Optional[float], Optional[int]]:
+    cur = start
+    seen = set()
+    while cur not in seen:
+        seen.add(cur)
+        c_list = consumers_map.get(cur, [])
+        if len(c_list) != 1:
+            break
+        cn = c_list[0]
+        if cn.op in ("QuantizeLinear", "DequantizeLinear"):
+            sc, zp = _read_qdq_params(cn, inits, weights)
+            if sc is not None:
+                return sc, zp
+        if cn.op in _DOWNSTREAM_QDQ_PASSTHROUGH and cn.outputs:
+            cur = cn.outputs[0]
+        else:
+            break
+    return None, None
+
+
+def _extract_qdq_activation_qparams(graph: SpinalIrGraph, weights: Dict[str, np.ndarray]) -> None:
+    """Propagate scale/zero_point from surrounding QDQ activation nodes into Conv/Gemm/MatMul."""
+    inits = _init_names(graph)
+    consumers_map: Dict[str, List[SpinalIrNode]] = {}
+    prod_map: Dict[str, SpinalIrNode] = {}
+    for n in graph.nodes:
+        if n.outputs:
+            prod_map[n.outputs[0]] = n
+        for inp in n.inputs:
+            if inp:
+                consumers_map.setdefault(inp, []).append(n)
+
+    for node in graph.nodes:
+        if node.op not in ("Conv", "Gemm", "MatMul") or not node.inputs or not node.outputs:
+            continue
+        qp = dict(node.attrs.get("_qparams", {}))
+        if "in_scale" not in qp:
+            sc, zp = _find_upstream_qparams(node.inputs[0], prod_map, inits, weights)
+            if sc is not None:
+                qp["in_scale"] = sc
+                if zp is not None:
+                    qp["in_zp"] = zp
+        if "out_scale" not in qp:
+            sc, zp = _find_downstream_qparams(node.outputs[0], consumers_map, inits, weights)
+            if sc is not None:
+                qp["out_scale"] = sc
+                if zp is not None:
+                    qp["out_zp"] = zp
+        if qp:
+            node.attrs["_qparams"] = qp
+
+
+def _collect_referenced_names(graph: SpinalIrGraph) -> set:
+    refs: set = {out.name for out in graph.outputs if out.name}
+    for node in graph.nodes:
+        for inp in node.inputs:
+            if inp:
+                refs.add(inp)
+        for sg in node.subgraphs:
+            refs.update(_collect_referenced_names(sg))
+    return refs
+
+
+def _prune_unused_initializers(graph: SpinalIrGraph, weights: Dict[str, np.ndarray]) -> int:
+    refs = _collect_referenced_names(graph)
+    io_names = {t.name for t in graph.inputs} | {t.name for t in graph.outputs}
+    kept: List[SpinalIrTensor] = []
+    removed = 0
+    for init in graph.initializers:
+        if init.name in refs:
+            kept.append(init)
+            continue
+        removed += 1
+        weights.pop(init.name, None)
+        if init.name not in io_names:
+            graph.value_shapes.pop(init.name, None)
+            graph.value_dtypes.pop(init.name, None)
+    if removed:
+        graph.initializers = kept
+    return removed
+
+
 def canonicalize_graph(
     graph: SpinalIrGraph,
     weights: Optional[Dict[str, np.ndarray]] = None,
     rules: Optional[List[CanonicalizeRule]] = None,
-    max_iterations: int = 64,
+    max_iterations: Optional[int] = None,
 ) -> CanonicalizeResult:
     """Apply canonicalization rules until fixed point (in-place on `graph` and `weights`)."""
     active_rules = rules if rules is not None else CANONICALIZE_RULES
     w_dict = weights if weights is not None else {}
+    eff_max = max(256, 8 * len(graph.nodes)) if max_iterations is None else max_iterations
     res = CanonicalizeResult()
 
-    for it in range(1, max_iterations + 1):
+    for it in range(1, eff_max + 1):
         changed_any = False
         for rule in active_rules:
             changed, msgs = rule.apply(graph, w_dict)
@@ -490,6 +1148,8 @@ def canonicalize_graph(
         if not changed_any:
             break
     else:
-        res.warnings.append(f"canonicalize_graph hit max_iterations={max_iterations}")
+        res.warnings.append(f"canonicalize_graph hit max_iterations={eff_max}")
 
+    _extract_qdq_activation_qparams(graph, w_dict)
+    _prune_unused_initializers(graph, w_dict)
     return res

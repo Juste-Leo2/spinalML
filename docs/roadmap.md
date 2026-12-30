@@ -11,7 +11,7 @@ SpinalML has moved beyond single-layer spatial prototypes into an end-to-end ONN
 - **Dual Execution Backends**:
   - `backends/dataflow/` — Spatial streaming pipeline (`Sequential`) for ultra-compact BRAM models.
   - `backends/folded/` — Bounded-area time-multiplexed `GemmFoldedEngine` (`PreQuant` → `GEMM` → `PostQuant` + `VectorSfuCore` + DDR3 spill).
-- **ONNX Bridge (`spinalml import`)**: Automatic graph canonicalization, PTQ INT8 calibration (`--calib`), static QDQ weight/bias folding, `Model.scala` codegen, and weight packing (`--pack`).
+- **ONNX Bridge (`spinalml import`)**: Automatic graph canonicalization, `QLinear*` / QDQ embedded scale extraction, static weight/bias folding, `Model.scala` codegen, and weight packing (`--pack`).
 - **Physical Hardware Demos (Tang Primer 20K)**:
   - **MNIST W4A8 (`examples/Mnist/`)** — On-chip BRAM @ `40.5 MHz` / `1.5 Mbaud` UART (~151 FPS, bit-exact with NumPy).
   - **Rock-Paper-Scissors `64×64` ONNX INT8 (`examples/RockPaperScissors/`)** — External 128 MB DDR3 @ `27 MHz` / `1.5 Mbaud` UART (~13 FPS live webcam bbox + classification).
@@ -32,9 +32,12 @@ SpinalML has moved beyond single-layer spatial prototypes into an end-to-end ONN
 
 ### 2. Broaden ONNX & Operator Coverage (`GemmFolded` + `onnx_bridge`)
 - [ ] Depthwise and grouped convolutions (`groups > 1`) to unlock MobileNet-class vision models.
+- [ ] Strided `Conv2D` / `Conv1D` (`stride > 1`) in `LayerSpec` / `GemmFoldedEngine` / `ModelReplica` (required by SqueezeNet, ResNet, MobileNet).
+- [ ] Non-power-of-2 `AvgPool2D` window sizes (currently requires `isPow2(poolSize*poolSize)` shift-based division in `LayerSpec.scala`).
 - [ ] Decoder / segmentation ops: `ConvTranspose2d` and `Resize` / `Upsample`.
 - [ ] Modern activations (`SiLU`, `GELU`, `HardSwish`) in `VectorSfuCore` / `PostQuant`.
-- [ ] Consume QDQ activation `scale` / `zero_point` directly from quantized ONNX graphs without always requiring `--calib`.
+- [x] Consume `QLinear*` and QDQ activation `scale` / `zero_point` directly from quantized ONNX graphs, and remove `--calib` + runtime `onnxruntime` from the CLI (`onnxruntime` kept for `tests/onnx/` only).
+- [ ] Support asymmetric `UINT8` (`zp_in` / `zp_out`, `[0, 255]` clamp) in `GemmFoldedEngine` (`PreQuant` / `PostQuant`) for bit-exact silicon parity with ONNX `QLinear*` models.
 
 ### 3. Open-Source `nextpnr` Board Expansion
 - [ ] Add and silicon-validate board profiles (`boards/<slug>.json` + constraints) across Gowin, AMD/Xilinx 7-Series, and Lattice ECP5/iCE40. See [`roadmap_board.md`](roadmap_board.md) and [`CONTRIBUTING.md`](../CONTRIBUTING.md).

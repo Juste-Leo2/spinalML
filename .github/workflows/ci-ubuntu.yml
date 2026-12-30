@@ -1,0 +1,216 @@
+name: CI - Ubuntu (GitHub-hosted)
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+    inputs:
+      test_python:
+        description: "1. Python ONNX Rules, Architectures & CLI Tests"
+        type: boolean
+        default: true
+      test_simulations:
+        description: "2. ScalaTest Simulations"
+        type: boolean
+        default: true
+      test_universal:
+        description: "3. Universal Bit-Exact SoC Tests"
+        type: boolean
+        default: true
+      test_formal:
+        description: "4. SymbiYosys Formal Proofs"
+        type: boolean
+        default: true
+      test_oracle:
+        description: "5. PyTorch CPU Oracle Tests"
+        type: boolean
+        default: true
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUNBUFFERED: "1"
+  FORCE_COLOR: "1"
+  JAVA_OPTS: "-Xmx8G"
+
+jobs:
+  # =========================================================================
+  # 1. PYTHON ONNX RULES, ARCHITECTURES & CLI TESTS (fast, no toolchain)
+  # =========================================================================
+  python-tests:
+    name: Python ONNX & CLI Tests
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.test_python }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest numpy onnx onnxruntime typer rich requests
+
+      - name: Run ONNX rules, architectures, and CLI tests
+        run: pytest tests/onnx/ tests/cli/ -v
+
+  # =========================================================================
+  # 2. SCALATEST DYNAMIC SIMULATIONS
+  # =========================================================================
+  simulation-tests:
+    name: ScalaTest Dynamic Simulations
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.test_simulations }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - name: Cache spinalML toolchain & Coursier
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.spinalml_tools
+            ~/.cache/coursier
+          key: spinalml-ubuntu-x64-${{ hashFiles('cli/config.json') }}
+          restore-keys: |
+            spinalml-ubuntu-x64-
+
+      - name: Setup toolchain
+        run: |
+          python cli/main.py setup
+          echo "$HOME/.spinalml_tools" >> "$GITHUB_PATH"
+          echo "$HOME/.spinalml_tools/oss-cad-suite/bin" >> "$GITHUB_PATH"
+
+      - name: Run Dynamic Hardware Simulations
+        run: python cli/main.py test-all -v --ci 3
+
+  # =========================================================================
+  # 3. UNIVERSAL BIT-EXACT SOC SIMULATIONS
+  # =========================================================================
+  universal-tests:
+    name: Universal Bit-Exact SoC Simulations
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.test_universal }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - name: Cache spinalML toolchain & Coursier
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.spinalml_tools
+            ~/.cache/coursier
+          key: spinalml-ubuntu-x64-${{ hashFiles('cli/config.json') }}
+          restore-keys: |
+            spinalml-ubuntu-x64-
+
+      - name: Setup toolchain
+        run: |
+          python cli/main.py setup
+          echo "$HOME/.spinalml_tools" >> "$GITHUB_PATH"
+          echo "$HOME/.spinalml_tools/oss-cad-suite/bin" >> "$GITHUB_PATH"
+
+      - name: Run Universal Bit-Exact SoC Tests
+        run: python cli/main.py test tests/universal --ci 3 --retry 1
+
+  # =========================================================================
+  # 4. SYMBIYOSYS FORMAL VERIFICATION
+  # =========================================================================
+  formal-proofs:
+    name: SymbiYosys Formal Proofs
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.test_formal }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - name: Cache spinalML toolchain & Coursier
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.spinalml_tools
+            ~/.cache/coursier
+          key: spinalml-ubuntu-x64-${{ hashFiles('cli/config.json') }}
+          restore-keys: |
+            spinalml-ubuntu-x64-
+
+      - name: Setup toolchain
+        run: |
+          python cli/main.py setup
+          echo "$HOME/.spinalml_tools" >> "$GITHUB_PATH"
+          echo "$HOME/.spinalml_tools/oss-cad-suite/bin" >> "$GITHUB_PATH"
+
+      - name: Run Formal Verification Proofs
+        run: python cli/main.py test-all-formal -v --ci 3
+
+  # =========================================================================
+  # 5. PYTORCH CPU ORACLE VERIFICATION
+  # =========================================================================
+  oracle-tests:
+    name: PyTorch CPU Oracle Tests
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.test_oracle }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - name: Cache spinalML toolchain & Coursier
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.spinalml_tools
+            ~/.cache/coursier
+          key: spinalml-ubuntu-x64-${{ hashFiles('cli/config.json') }}
+          restore-keys: |
+            spinalml-ubuntu-x64-
+
+      - name: Setup toolchain
+        run: |
+          python cli/main.py setup
+          echo "$HOME/.spinalml_tools" >> "$GITHUB_PATH"
+          echo "$HOME/.spinalml_tools/oss-cad-suite/bin" >> "$GITHUB_PATH"
+
+      - name: Run PyTorch CPU Oracle Tests
+        run: python cli/main.py test-all-oracle -v
