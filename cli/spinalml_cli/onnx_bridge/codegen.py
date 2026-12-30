@@ -357,7 +357,9 @@ def _lower_node(state: _CodegenState, node: SpinalIrNode) -> None:
     if op == "Constant":
         return
     if op in ("QuantizeLinear", "DequantizeLinear"):
-        state.warnings.append(f"{op} ({node.name or node.id}) treated as pass-through in structural Model.scala")
+        if not node.attrs.get("_qdq_absorbed"):
+            reason = node.attrs.get("_qdq_warn_reason") or "treated as pass-through in structural Model.scala"
+            state.warnings.append(f"{op} ({node.name or node.id}) {reason}")
         _bind_passthrough(state, node, node.inputs[0])
         return
 
