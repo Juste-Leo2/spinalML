@@ -186,6 +186,12 @@ def _check_node_constraints(
         if axis != 1:
             errors.append(f"{label}: Flatten axis={axis} unsupported (expected axis=1)")
             ok = False
+    elif node.op == "Clip":
+        errors.append(f"{label}: Clip was not canonicalized to Relu (only Clip(min=0, max=+inf) is lowered)")
+        ok = False
+    elif node.op == "Pad":
+        errors.append(f"{label}: Pad could not be folded into a downstream Conv (only zero constant spatial Pad folds)")
+        ok = False
     elif node.op == "MatMul":
         if len(node.inputs) == 2:
             init_names = {t.name for t in graph.initializers}
