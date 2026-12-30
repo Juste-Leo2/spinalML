@@ -87,6 +87,9 @@ def _check_node_constraints(
     ok = True
     label = f"{node.op} ({node.name or f'node#{node.id}'})"
     if node.op == "Concat":
+        if len(node.inputs) != 2:
+            errors.append(f"{label}: Concat currently supports exactly 2 inputs, got {len(node.inputs)}")
+            ok = False
         axis = node.attrs.get("axis", 0)
         in_shape = graph.value_shapes.get(node.inputs[0], []) if node.inputs else []
         if in_shape:
@@ -119,6 +122,14 @@ def _check_node_constraints(
         if len(ks) not in (0, 1, 2):
             errors.append(f"{label}: only 1D/2D Conv supported, got kernel_shape={ks}")
             ok = False
+        elif len(ks) == 2 and ks[0] != ks[1]:
+            errors.append(f"{label}: Conv2D requires square kernel, got kernel_shape={ks}")
+            ok = False
+        elif len(node.inputs) >= 2:
+            w_sh = graph.value_shapes.get(node.inputs[1], [])
+            if len(w_sh) == 4 and w_sh[2] != w_sh[3]:
+                errors.append(f"{label}: Conv2D requires square kernel, got weight shape={w_sh}")
+                ok = False
         auto_pad = node.attrs.get("auto_pad", "NOTSET")
         pads = node.attrs.get("pads", [])
         if auto_pad in ("SAME_UPPER", "SAME_LOWER"):
@@ -132,11 +143,55 @@ def _check_node_constraints(
         strides = node.attrs.get("strides", [])
         if any(s != 1 for s in strides):
             warnings.append(f"{label}: strides={strides} not yet exposed in LayerSpec.Conv2D")
+    elif node.op in ("MaxPool", "AveragePool"):
+        ks = node.attrs.get("kernel_shape", [])
+        st = node.attrs.get("strides", ks)
+        if len(ks) not in (0, 1, 2):
+            errors.append(f"{label}: only 1D/2D pooling supported, got kernel_shape={ks}")
+            ok = False
+        elif len(ks) == 2 and ks[0] != ks[1]:
+            errors.append(f"{label}: {node.op} requires square kernel, got kernel_shape={ks}")
+            ok = False
+        if len(st) == 2 and st[0] != st[1]:
+            errors.append(f"{label}: {node.op} requires equal H/W strides, got strides={st}")
+            ok = False
+        auto_pad = node.attrs.get("auto_pad", "NOTSET")
+        pads = node.attrs.get("pads", [])
+        if auto_pad in ("SAME_UPPER", "SAME_LOWER") or any(p != 0 for p in pads):
+            errors.append(f"{label}: padded {node.op} (auto_pad={auto_pad}, pads={pads}) is not yet lowered")
+            ok = False
+    elif node.op in ("GlobalAveragePool", "GlobalMaxPool"):
+        if node.inputs:
+            in_sh = graph.value_shapes.get(node.inputs[0], [])
+            if len(in_sh) == 4 and in_sh[2] > 0 and in_sh[3] > 0 and in_sh[2] != in_sh[3]:
+                errors.append(f"{label}: {node.op} requires square spatial shape, got {in_sh}")
+                ok = False
+    elif node.op == "Add":
+        if len(node.inputs) != 2:
+            errors.append(f"{label}: Add expects exactly 2 inputs, got {len(node.inputs)}")
+            ok = False
+        else:
+            init_names = {t.name for t in graph.initializers}
+            a, b = node.inputs
+            if a in init_names or b in init_names:
+                errors.append(f"{label}: Add with unfused initializer input is not lowered in codegen")
+                ok = False
+            sh_a = graph.value_shapes.get(a, [])
+            sh_b = graph.value_shapes.get(b, [])
+            if sh_a and sh_b and sh_a != sh_b:
+                errors.append(f"{label}: broadcasting Add ({sh_a} vs {sh_b}) is not lowered in codegen")
+                ok = False
+    elif node.op == "Flatten":
+        axis = int(node.attrs.get("axis", 1))
+        if axis != 1:
+            errors.append(f"{label}: Flatten axis={axis} unsupported (expected axis=1)")
+            ok = False
     elif node.op == "MatMul":
         if len(node.inputs) == 2:
             init_names = {t.name for t in graph.initializers}
             if node.inputs[1] not in init_names:
-                warnings.append(f"{label}: activation x activation MatMul (RHS is not an initializer); requires ops.matmul lowering")
+                errors.append(f"{label}: activation x activation MatMul (RHS '{node.inputs[1]}' is not an initializer) is ops_only and not lowered in codegen")
+                ok = False
     return ok
 
 
@@ -149,6 +204,12 @@ def check_graph(graph: SpinalIrGraph, engine: str = "folded") -> CheckReport:
     errors: List[str] = []
     warnings: List[str] = list(graph.warnings)
     engine_issues: Dict[Tuple[str, str], bool] = {}
+
+    for inp in graph.inputs:
+        if len(inp.shape) >= 2 and inp.shape[0] != 1:
+            errors.append(
+                f"Graph input '{inp.name}' shape={inp.shape} requires static batch size 1"
+            )
 
     for node in all_nodes:
         domain = node.domain or "ai.onnx"

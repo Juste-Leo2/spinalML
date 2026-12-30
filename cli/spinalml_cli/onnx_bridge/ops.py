@@ -72,8 +72,6 @@ OP_REGISTRY: Dict[Tuple[str, str], OpMapping] = {
         _m("Cast", OpStatus.DIRECT, "Cast"),
         _m("QuantizeLinear", OpStatus.DIRECT, "Cast / Requantize", note="QDQ graph quantization boundary"),
         _m("DequantizeLinear", OpStatus.DIRECT, "Cast / Requantize", note="QDQ graph dequantization boundary"),
-        _m("QLinearConv", OpStatus.DIRECT, "Conv1D / Conv2D (I8)"),
-        _m("QLinearMatMul", OpStatus.DIRECT, "Linear (I8)"),
 
         # --- Folded offline / no-op at inference ---
         _m("Identity", OpStatus.FOLDED, "(no-op)", note="Bypassed during lowering"),
@@ -84,10 +82,7 @@ OP_REGISTRY: Dict[Tuple[str, str], OpMapping] = {
         # --- Decomposed into existing LayerSpec ops ---
         _m("GlobalAveragePool", OpStatus.DECOMPOSED, "AvgPool2D/1D(H, W)", note="Pool window = full spatial size"),
         _m("GlobalMaxPool", OpStatus.DECOMPOSED, "MaxPool2D/1D(H, W)", note="Pool window = full spatial size"),
-        _m("QLinearAdd", OpStatus.DECOMPOSED, "Add + Requantize"),
-        _m("QLinearConcat", OpStatus.DECOMPOSED, "Concat"),
-        _m("Clip", OpStatus.DECOMPOSED, "ReLU + clamp", note="ReLU6 / clamped range"),
-        _m("HardSigmoid", OpStatus.DECOMPOSED, "PWL / Sigmoid approx"),
+        _m("Clip", OpStatus.DECOMPOSED, "ReLU", note="Clip(min=0, max=None/+inf) canonicalizes to ReLU"),
 
         # --- Present in spinalML/ops/ or attention/, not yet universal LayerSpec ---
         _m("Attention", OpStatus.OPS_ONLY, "ClassicalAttention", dataflow=True, folded=False,
@@ -149,6 +144,11 @@ OP_REGISTRY: Dict[Tuple[str, str], OpMapping] = {
         _m("LRN", OpStatus.UNSUPPORTED, "-", False, False),
         _m("ConvInteger", OpStatus.UNSUPPORTED, "-", False, False),
         _m("MatMulInteger", OpStatus.UNSUPPORTED, "-", False, False),
+        _m("QLinearConv", OpStatus.UNSUPPORTED, "-", False, False, "Not yet lowered in canonicalize/codegen"),
+        _m("QLinearMatMul", OpStatus.UNSUPPORTED, "-", False, False, "Not yet lowered in canonicalize/codegen"),
+        _m("QLinearAdd", OpStatus.UNSUPPORTED, "-", False, False, "Not yet lowered in canonicalize/codegen"),
+        _m("QLinearConcat", OpStatus.UNSUPPORTED, "-", False, False, "Not yet lowered in canonicalize/codegen"),
+        _m("HardSigmoid", OpStatus.UNSUPPORTED, "-", False, False, "Not yet lowered in canonicalize/codegen"),
         _m("DynamicQuantizeLinear", OpStatus.UNSUPPORTED, "-", False, False),
         _m("LSTM", OpStatus.UNSUPPORTED, "-", False, False),
         _m("GRU", OpStatus.UNSUPPORTED, "-", False, False),
