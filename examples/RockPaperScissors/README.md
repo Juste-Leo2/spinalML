@@ -6,21 +6,21 @@ Real-time hand gesture recognition (`empty`, `rock`, `paper`, `scissors`) and bo
 
 ## Model & Hardware Stats
 
-Input: 64x64 grayscale I8 (4,096 B) -> 6 Conv2d (4, 12, 16, 48, 64, 64) + MaxPool2d + Linear (1024 -> 128 -> 8) -> 8 I8 outputs (4 classes, 4 box * 10).  
-Bundle: tang-primer-20k-ddr3, 1,500,000 baud, weights.bin = 648,832 B, DDR3 spill = 0 B, hardware test (37 val frames): 37/37 (100%), 75.6 ms RTT (13.2 FPS).
+Input: 64x64 grayscale I8 (4,096 B, `in_scale = 0.006696`) -> 6 Conv2d (4, 12, 16, 48, 64, 64) + MaxPool2d + Linear (1024 -> 128 -> 8) -> 8 I8 outputs (4 classes, 4 box * 10, `out_scale = 0.086873`).  
+Bundle: tang-primer-20k-ddr3, 1,500,000 baud, weights.bin = 232,064 B, DDR3 spill = 102,400 B (`@ 0x04000000`), hardware test (732 images): 732/732 (100% agreement vs ORT & labels, 94.5% exact / max 1 LSB vs ORT, 30/30 bit-exact vs integer ref), 77.05 ms RTT (12.98 FPS).
 
 | Resource | Used | Capacity | Utilization |
 | :--- | :---: | :---: | :---: |
-| Logic (LUT4) | 12,823 | 20,736 | 61.8% |
-| Registers (FF) | 6,528 | 15,552 | 42.0% |
-| Block RAM (BSRAM) | 28 | 46 | 60.9% |
-| DSP (MULT) | 23 | 48 | 47.9% |
+| Logic (LUT4) | 13,121 | 20,736 | 63.3% |
+| Registers (FF) | 6,580 | 15,552 | 42.3% |
+| Block RAM (BSRAM) | 20 | 46 | 43.5% |
+| DSP (MULT) | 22 | 48 | 45.8% |
 
 | Clock Domain | Target | Max (nextpnr) | Margin |
 | :--- | :---: | :---: | :---: |
-| SoC (io_sys_clk) | 27.00 MHz | 48.71 MHz | +21.71 MHz |
-| DDR3 Bridge (io_pclk) | 75.94 MHz | 97.16 MHz | +21.22 MHz |
-| DDR3 PHY (io_fclk) | 303.77 MHz | 623.83 MHz | +320.06 MHz |
+| SoC (io_sys_clk) | 27.00 MHz | 71.93 MHz | +44.93 MHz |
+| DDR3 Bridge (io_pclk) | 75.94 MHz | 91.91 MHz | +15.97 MHz |
+| DDR3 PHY (io_fclk) | 303.77 MHz | 391.24 MHz | +87.47 MHz |
 
 ## Quick Start
 
