@@ -1907,10 +1907,12 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
               }
             }
           } else {
-            val shifted = (wAxiBuf | (word32.resize(axiDataW) |<< (wChunkCnt.resize(log2Up(axiDataW)) * U(32)))).resize(axiDataW)
-            val strbNew = (wAxiStrb | (B(0xF, axiBytes bits) |<< (wChunkCnt.resize(log2Up(axiBytes)) * U(4)))).resize(axiBytes)
-            wAxiBuf  := shifted
-            wAxiStrb := strbNew
+            for (c <- 0 until axiChunksPerBeat) {
+              when(wChunkCnt === U(c)) {
+                wAxiBuf(c * 32, 32 bits) := word32
+                wAxiStrb(c * 4, 4 bits)  := B(0xF, 4 bits)
+              }
+            }
             val isLastWordChunk = (cntA === (targetWords - 1).resized) && (a32Cnt === U(a32PerWord - 1))
             when(wChunkCnt === U(axiChunksPerBeat - 1) || isLastWordChunk) {
               wChunkCnt := 0
@@ -2141,8 +2143,11 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
                 }
               }
             } else {
-              val shifted = (wAxiBuf | (word32.resize(axiDataW) |<< (wChunkCnt.resize(log2Up(axiDataW)) * U(32)))).resize(axiDataW)
-              wAxiBuf := shifted
+              for (c <- 0 until axiChunksPerBeat) {
+                when(wChunkCnt === U(c)) {
+                  wAxiBuf(c * 32, 32 bits) := word32
+                }
+              }
               val isLastWordChunk = (cntA === (targetWords - 1).resized) && (a32Cnt === U(a32PerWord - 1))
               when(wChunkCnt === U(axiChunksPerBeat - 1) || isLastWordChunk) {
                 wChunkCnt := 0
