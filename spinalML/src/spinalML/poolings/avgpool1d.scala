@@ -12,10 +12,12 @@ import spinalML.{RoundingConfig, RoundingMode}
 case class AvgPool1DOp[T <: Data](dataType: HardType[T], L: Int, channels: Int, poolSize: Int, stride: Int,
                                   rounding: RoundingMode = RoundingConfig.current) extends Component {
   require(L >= poolSize, "Sequence length L must be >= poolSize")
-  require(isPow2(poolSize), "poolSize must be a power of 2 for AvgPool (shift based)")
+  require(poolSize >= 1, "poolSize must be >= 1 for AvgPool")
   
   val L_out = (L - poolSize) / stride + 1
+  val accExtraBits = log2Up(poolSize)
   val shift = log2Up(poolSize)
+  val isPow2Window = isPow2(poolSize)
   // ACT-01: elements left unconsumed by the last window. They belong to the
   // current frame and MUST be drained before the next frame starts, otherwise
   // every following sequence is shifted by `residue` elements.
@@ -53,27 +55,32 @@ case class AvgPool1DOp[T <: Data](dataType: HardType[T], L: Int, channels: Int, 
   for (ch <- 0 until channels) {
     shiftRegs(ch)(0) match {
       case _: SInt => 
-        val resizedNodes = shiftRegs(ch).map(_.asInstanceOf[SInt].resize(dataType.getBitsWidth + shift))
+        val resizedNodes = shiftRegs(ch).map(_.asInstanceOf[SInt].resize(dataType.getBitsWidth + accExtraBits))
         val acc = buildAdderTree(resizedNodes).asInstanceOf[SInt]
         io.c.stream.payload(ch).assignFrom(
-          RequantizeMath.shiftSaturate(acc, shift, dataType.getBitsWidth, rounding).asInstanceOf[T])
+          RequantizeMath.divByConstSInt(acc, poolSize, dataType.getBitsWidth, rounding).asInstanceOf[T])
       case _: UInt =>
-        val resizedNodes = shiftRegs(ch).map(_.asInstanceOf[UInt].resize(dataType.getBitsWidth + shift))
+        val resizedNodes = shiftRegs(ch).map(_.asInstanceOf[UInt].resize(dataType.getBitsWidth + accExtraBits))
         val acc = buildAdderTree(resizedNodes).asInstanceOf[UInt]
         io.c.stream.payload(ch).assignFrom(
-          RequantizeMath.shiftRound(acc, shift, dataType.getBitsWidth, rounding).asInstanceOf[T])
+          RequantizeMath.divByConstUInt(acc, poolSize, dataType.getBitsWidth, rounding).asInstanceOf[T])
       case f: spinalML.dtypes.FloatML =>
         val acc = buildAdderTree(shiftRegs(ch).toSeq).asInstanceOf[spinalML.dtypes.FloatML]
-        val avg = spinalML.dtypes.FloatML(f.expBits, f.mantBits)
-        avg.sign := acc.sign
-        avg.mantissa := acc.mantissa
-        val shiftedExp = acc.exponent.intoSInt - shift
-        when(shiftedExp <= 0 || acc.exponent === 0) {
-          avg.exponent := 0
-          avg.mantissa := 0
-          avg.sign := False
-        } otherwise {
-          avg.exponent := shiftedExp.asUInt.resized
+        val avg = if (isPow2Window) {
+          val res = spinalML.dtypes.FloatML(f.expBits, f.mantBits)
+          res.sign := acc.sign
+          res.mantissa := acc.mantissa
+          val shiftedExp = acc.exponent.intoSInt - shift
+          when(shiftedExp <= 0 || acc.exponent === 0) {
+            res.exponent := 0
+            res.mantissa := 0
+            res.sign := False
+          } otherwise {
+            res.exponent := shiftedExp.asUInt.resized
+          }
+          res
+        } else {
+          spinalML.utils.Float.mul(acc, RequantizeMath.floatInvConst(poolSize, f.expBits, f.mantBits))
         }
         io.c.stream.payload(ch).assignFrom(avg.asInstanceOf[T])
       case _ => 

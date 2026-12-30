@@ -76,10 +76,6 @@ def _iter_all_nodes(graph: SpinalIrGraph):
             yield from _iter_all_nodes(sg)
 
 
-def _is_pow2(n: int) -> bool:
-    return n > 0 and (n & (n - 1)) == 0
-
-
 def _check_concat(
     node: SpinalIrNode,
     graph: SpinalIrGraph,
@@ -183,9 +179,6 @@ def _check_pool(
     if auto_pad in ("SAME_UPPER", "SAME_LOWER") or any(p != 0 for p in pads):
         errors.append(f"[HW_CONSTRAINT] {label}: padded {node.op} (auto_pad={auto_pad}, pads={pads}) is not yet lowered")
         ok = False
-    if node.op == "AveragePool" and len(ks) == 2 and ks[0] == ks[1] and not _is_pow2(ks[0] * ks[1]):
-        errors.append(f"[HW_CONSTRAINT] {label}: AvgPool2D requires power-of-2 window area (got {ks[0]}x{ks[1]}={ks[0] * ks[1]})")
-        ok = False
     return ok
 
 
@@ -204,9 +197,6 @@ def _check_global_pool(
         return True
     if in_sh[2] != in_sh[3]:
         errors.append(f"[HW_CONSTRAINT] {label}: {node.op} requires square spatial shape, got {in_sh}")
-        return False
-    if node.op == "GlobalAveragePool" and not _is_pow2(in_sh[2] * in_sh[3]):
-        errors.append(f"[HW_CONSTRAINT] {label}: GlobalAveragePool lowers to AvgPool2D requiring power-of-2 area (got {in_sh[2]}x{in_sh[3]}={in_sh[2] * in_sh[3]})")
         return False
     return True
 

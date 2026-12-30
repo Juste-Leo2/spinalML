@@ -241,6 +241,8 @@ object FoldedPlanner {
     isFloat: Boolean,
     elemBits: Int,
     accBits: Int,
+    expBits: Int,
+    mantBits: Int,
     logBase: Double,
     sramAWords: Int
   ) {
@@ -266,8 +268,33 @@ object FoldedPlanner {
     var maxKW       = 1
     var maxPadTop   = 2
     var maxPadLeft  = 2
-    var maxRowElems = engineCfg.vecLanes
-    var maxRows     = 1
+    var maxRowElems    = engineCfg.vecLanes
+    var maxRows        = 1
+    var maxLogWindow   = 8
+    var needNonPow2Avg = false
+    var maxAvgMulBits  = 1
+    var maxAvgShift    = 8
+
+    def avgParams(divisor: Int): (BigInt, Int) = {
+      require(divisor >= 1, s"FoldedPlanner.avgParams expects divisor >= 1, got $divisor")
+      maxLogWindow = maxLogWindow max log2Up(divisor)
+      if (isPow2(divisor)) {
+        (BigInt(0), log2Up(divisor))
+      } else if (isFloat) {
+        val (ae, am) = if (mantBits > 4) (8, 23) else (expBits, mantBits)
+        val invBits = spinalML.ops.RequantizeMath.floatInvBits(divisor, ae, am)
+        needNonPow2Avg = true
+        maxAvgMulBits = maxAvgMulBits max (1 + ae + am)
+        (invBits, 0)
+      } else {
+        val maxAbs = (BigInt(1) << elemBits) * BigInt(divisor)
+        val p = spinalML.ops.RequantizeMath.reciprocalParams(divisor, maxAbs, engineCfg.rounding)
+        needNonPow2Avg = true
+        maxAvgMulBits = maxAvgMulBits max p.mulBits
+        maxAvgShift = maxAvgShift max p.shift
+        (p.mul, p.shift)
+      }
+    }
 
     private val macK = engineCfg.macK
     private val vecLanes = engineCfg.vecLanes
@@ -319,13 +346,13 @@ object FoldedPlanner {
       case _: Add         => aluOps += VecAluOp.Add; recordFlatRows(shOut)
       case _: Requantize  => needRequant = true
       case p: MaxPool2D   => recordPool(p.poolSize, p.poolSize, ReduceOpKind.Max)
-      case p: AvgPool2D   => recordPool(p.poolSize, p.poolSize, ReduceOpKind.Sum)
+      case p: AvgPool2D   => recordPool(p.poolSize, p.poolSize, ReduceOpKind.Sum); avgParams(p.poolSize * p.poolSize)
       case p: MaxPool1D   => recordPool(1, p.poolSize, ReduceOpKind.Max)
-      case p: AvgPool1D   => recordPool(1, p.poolSize, ReduceOpKind.Sum)
+      case p: AvgPool1D   => recordPool(1, p.poolSize, ReduceOpKind.Sum); avgParams(p.poolSize)
       case _: Sigmoid     => sfuFuncs += SfuFunc.Sigmoid; recordFlatRows(shOut)
       case _: Tanh        => sfuFuncs += SfuFunc.Tanh; recordFlatRows(shOut)
       case _: Softmax     => recordSoftmax(shIn)
-      case l: LayerNorm1D => recordLayerNorm(shIn, l.features)
+      case l: LayerNorm1D => recordLayerNorm(shIn, l.features); avgParams(l.features)
       case _              =>
     }
 
@@ -382,17 +409,18 @@ object FoldedPlanner {
         enableZeroPointOut = false, outFmts = Seq(QuantFmt.I8), rounding = engineCfg.rounding
       )
       val vecCfg = VectorSfuCoreConfig(
-        vecLanes = vecLanes, maxRowElems = maxRowElems, maxRows = maxRows max 2, maxLogWindow = 8,
+        vecLanes = vecLanes, maxRowElems = maxRowElems, maxRows = maxRows max 2, maxLogWindow = maxLogWindow,
         enabledAluOps = effAluOps, enabledSfuFuncs = effSfuFuncs, enabledReduceKinds = effRedOps,
         enableSoftmax = enSoftmax || !engineCfg.pruneUnusedOps,
         enableLayerNorm = enLayerNorm || !engineCfg.pruneUnusedOps,
+        enableNonPow2Avg = needNonPow2Avg, avgMulBits = maxAvgMulBits, maxAvgShift = maxAvgShift,
         logBase = logBase, rounding = engineCfg.rounding, dspConfig = engineCfg.dspConfig
       )
       FoldedHwProfile(
         engineCfg = engineCfg, elemBits = elemBits, accBits = accBits,
         isFloat = isFloat, expBits = expBits, mantBits = mantBits, wStorageBits = wStorageBits,
         sramAWords = sramAWords, maxBiasEntries = maxBias, maxRowElems = maxRowElems, maxRows = maxRows,
-        maxLogWindow = 8, addrCfg = addrCfg, postQuantCfg = pqCfg, vecCfg = vecCfg,
+        maxLogWindow = maxLogWindow, addrCfg = addrCfg, postQuantCfg = pqCfg, vecCfg = vecCfg,
         needW4 = needW4, needVpu = needVpu, needPool2d = needPool2d, needCompact = needCompact,
         needSpillDma = spillUsed, needBiasScaleLoad = needBias || needRequant, needLnParamLoad = enLayerNorm
       )
@@ -582,13 +610,15 @@ object FoldedPlanner {
         case _: Conv2D | _: Conv1D | _: Linear =>
           emitGemm(idx, inNode, outNodeId, spec, inShape)
         case mp: MaxPool2D =>
-          emitPool(idx, inNode, outNodeId, inShape, outShape, isAvg = false, avgShift = 0, hIn = inShape(0), wIn = inShape(1), hOut = outShape(0), wOut = outShape(1), kH = mp.poolSize, kW = mp.poolSize, stride = mp.stride); idx + 1
+          emitPool(idx, inNode, outNodeId, inShape, outShape, isAvg = false, avgShift = 0, avgMul = BigInt(0), hIn = inShape(0), wIn = inShape(1), hOut = outShape(0), wOut = outShape(1), kH = mp.poolSize, kW = mp.poolSize, stride = mp.stride); idx + 1
         case ap: AvgPool2D =>
-          emitPool(idx, inNode, outNodeId, inShape, outShape, isAvg = true, avgShift = log2Up(ap.poolSize * ap.poolSize), hIn = inShape(0), wIn = inShape(1), hOut = outShape(0), wOut = outShape(1), kH = ap.poolSize, kW = ap.poolSize, stride = ap.stride); idx + 1
+          val (mul, sh) = features.avgParams(ap.poolSize * ap.poolSize)
+          emitPool(idx, inNode, outNodeId, inShape, outShape, isAvg = true, avgShift = sh, avgMul = mul, hIn = inShape(0), wIn = inShape(1), hOut = outShape(0), wOut = outShape(1), kH = ap.poolSize, kW = ap.poolSize, stride = ap.stride); idx + 1
         case mp: MaxPool1D =>
-          emitPool(idx, inNode, outNodeId, inShape, outShape, isAvg = false, avgShift = 0, hIn = 1, wIn = inShape(0), hOut = 1, wOut = outShape(0), kH = 1, kW = mp.poolSize, stride = mp.stride); idx + 1
+          emitPool(idx, inNode, outNodeId, inShape, outShape, isAvg = false, avgShift = 0, avgMul = BigInt(0), hIn = 1, wIn = inShape(0), hOut = 1, wOut = outShape(0), kH = 1, kW = mp.poolSize, stride = mp.stride); idx + 1
         case ap: AvgPool1D =>
-          emitPool(idx, inNode, outNodeId, inShape, outShape, isAvg = true, avgShift = log2Up(ap.poolSize), hIn = 1, wIn = inShape(0), hOut = 1, wOut = outShape(0), kH = 1, kW = ap.poolSize, stride = ap.stride); idx + 1
+          val (mul, sh) = features.avgParams(ap.poolSize)
+          emitPool(idx, inNode, outNodeId, inShape, outShape, isAvg = true, avgShift = sh, avgMul = mul, hIn = 1, wIn = inShape(0), hOut = 1, wOut = outShape(0), kH = 1, kW = ap.poolSize, stride = ap.stride); idx + 1
         case _: Add =>
           val a = inNodes(0)
           val b = inNodes(1)
@@ -687,7 +717,7 @@ object FoldedPlanner {
 
     private def emitPool(
       idx: Int, inNode: Int, outNodeId: Int, inShape: Seq[Int], outShape: Seq[Int],
-      isAvg: Boolean, avgShift: Int, hIn: Int, wIn: Int, hOut: Int, wOut: Int, kH: Int, kW: Int, stride: Int
+      isAvg: Boolean, avgShift: Int, avgMul: BigInt, hIn: Int, wIn: Int, hOut: Int, wOut: Int, kH: Int, kW: Int, stride: Int
     ): Unit = {
       val ch       = outShape.last
       val cc       = (ch + macK - 1) / macK
@@ -706,14 +736,14 @@ object FoldedPlanner {
             val bh = (hOut - yOut) min bt.tileH
             val (yInStart, bandHIn, _) = BandTiling.bandInBounds(yOut, bh, hIn, kH, stride, 0)
             passes += DmaSpillPassDesc(false, 0, inDdrBase + yInStart * bt.inRowBytes, bandHIn * bt.inRowWords, inUsePrimary)
-            passes += Pool2dPassDesc(isAvg, avgShift, 0, bandHIn, wIn, cc, dstBase, bh, wOut, kH, kW, stride)
+            passes += Pool2dPassDesc(isAvg, avgShift, 0, bandHIn, wIn, cc, dstBase, bh, wOut, kH, kW, stride, avgMul)
             passes += DmaSpillPassDesc(true, dstBase, outDdrOff + yOut * bt.outRowBytes, bh * bt.outRowWords, false)
             yOut += bh
           }
         case None =>
           val inB  = ensureLoaded(inNode, Set.empty)
           val dstB = allocDst(outWords, outNodeId, Set(inNode))
-          passes += Pool2dPassDesc(isAvg, avgShift, inB, hIn, wIn, cc, dstB, hOut, wOut, kH, kW, stride)
+          passes += Pool2dPassDesc(isAvg, avgShift, inB, hIn, wIn, cc, dstB, hOut, wOut, kH, kW, stride, avgMul)
           nodeWordAddrs(outNodeId) = dstB
           arena.releaseDead(idx)
       }
@@ -730,7 +760,8 @@ object FoldedPlanner {
         ddrCursor += beats * beatB
         (off, beats)
       } else (0, 0)
-      passes += RowNormPassDesc(isLayerNorm, nodeWordAddrs(inNode), dstB, rows, cols, log2Up(cols), paramOff, paramBeats, idx)
+      val (avgMul, avgShift) = if (isLayerNorm) features.avgParams(cols) else (BigInt(0), log2Up(cols))
+      passes += RowNormPassDesc(isLayerNorm, nodeWordAddrs(inNode), dstB, rows, cols, avgShift, paramOff, paramBeats, idx, avgMul)
       nodeWordAddrs(outNodeId) = dstB
       arena.releaseDead(idx)
     }
@@ -871,7 +902,7 @@ object FoldedPlanner {
     val sramAWords  = computeSramAWords(modelSpec, layerInputs, nodeShapes, consumerCounts, budgetWords, inWords, inDense, engineCfg.spatialTiling, macK, wordBytes, axiBytes)
     val inputInDdr  = engineCfg.spatialTiling && !inDense && (inWords > sramAWords)
 
-    val features = new FeatureAccumulator(inputShape, engineCfg, isFloat, elemBits, accBits, logBase, sramAWords)
+    val features = new FeatureAccumulator(inputShape, engineCfg, isFloat, elemBits, accBits, expBits, mantBits, logBase, sramAWords)
     for ((spec, idx) <- modelSpec.zipWithIndex) {
       val inNodes = layerInputs(idx)
       val inShape = nodeShapes(inNodes.head)

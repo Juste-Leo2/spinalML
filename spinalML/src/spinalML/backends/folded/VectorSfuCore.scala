@@ -30,6 +30,9 @@ case class VectorSfuCoreConfig(
   enabledReduceKinds: Seq[ReduceOpKind] = Seq(ReduceOpKind.Max, ReduceOpKind.Sum),
   enableSoftmax: Boolean = true,
   enableLayerNorm: Boolean = true,
+  enableNonPow2Avg: Boolean = false,
+  avgMulBits: Int = 1,
+  maxAvgShift: Int = 8,
   logBase: Double = Math.E,
   sigmoidInputScale: Double = 1.0,
   sigmoidInputZeroPoint: Int = 0,
@@ -46,7 +49,7 @@ case class VectorSfuCoreConfig(
   val rowBeatsW: Int   = log2Up(maxRowBeats + 1)
   val rowAddrW: Int    = log2Up(maxRowBeats max 2)
   val rowsW: Int       = log2Up(maxRows + 1)
-  val shiftW: Int      = log2Up(maxLogWindow + 1) max 5
+  val shiftW: Int      = log2Up((maxLogWindow max maxAvgShift) + 1) max 5
 
   val aluCfg: VectorAluConfig = {
     val reqAlu = scala.collection.mutable.ListBuffer[VecAluOp]()
@@ -78,7 +81,15 @@ case class VectorSfuCoreConfig(
     reqRed ++= enabledReduceKinds
     if (enableSoftmax)   { reqRed += ReduceOpKind.Max; reqRed += ReduceOpKind.Sum }
     if (enableLayerNorm) { reqRed += ReduceOpKind.Sum }
-    ReducePoolConfig(vecLanes = vecLanes, enabledKinds = reqRed.toSeq.distinct, maxLogWindow = maxLogWindow, rounding = rounding)
+    ReducePoolConfig(
+      vecLanes = vecLanes,
+      enabledKinds = reqRed.toSeq.distinct,
+      maxLogWindow = maxLogWindow,
+      enableNonPow2Avg = enableNonPow2Avg,
+      avgMulBits = avgMulBits,
+      maxAvgShift = maxAvgShift,
+      rounding = rounding
+    )
   }
 }
 
@@ -89,7 +100,8 @@ case class VectorSfuCmd(cfg: VectorSfuCoreConfig) extends Bundle {
   val redKindId   = UInt(cfg.reduceCfg.kindIdW bits)
   val numRows     = UInt(cfg.rowsW bits)     // number of rows (for Softmax/LayerNorm) or output items (for ReducePool)
   val rowElems    = UInt(cfg.rowElemsW bits) // elements per row / window beats per reduce item
-  val shift       = UInt(cfg.shiftW bits)    // LeakyReLU shift or AvgPool/LayerNorm log2(N) shift
+  val shift       = UInt(cfg.shiftW bits)    // LeakyReLU shift or AvgPool/LayerNorm shift
+  val avgMul      = UInt(cfg.reduceCfg.avgMulW bits) // 0 for pow2 shift path; else reciprocal mul / float 1/N bits
   val acrossLanes = Bool()                   // ReducePool: collapse vecLanes -> scalar vs per-lane pooling
 }
 
@@ -153,6 +165,7 @@ case class VectorSfuCore[T <: Data](
   cmdReg.numRows.init(1)
   cmdReg.rowElems.init(lanes)
   cmdReg.shift.init(0)
+  cmdReg.avgMul.init(0)
   cmdReg.acrossLanes.init(False)
 
   val rowBeatsReg  = Reg(UInt(cfg.rowBeatsW bits)) init (1)
@@ -226,6 +239,7 @@ case class VectorSfuCore[T <: Data](
   red.io.in.payload.isLast     := False
   red.io.in.payload.acrossLanes := cmdReg.acrossLanes
   red.io.in.payload.avgShift   := cmdReg.shift.resized
+  red.io.in.payload.avgMul     := cmdReg.avgMul
   red.io.out.ready             := False
 
   val cmdReadyReg = Bool()
@@ -363,6 +377,7 @@ case class VectorSfuCore[T <: Data](
         red.io.in.payload.isLast      := isLastB
         red.io.in.payload.acrossLanes := cmdReg.acrossLanes
         red.io.in.payload.avgShift    := cmdReg.shift.resized
+        red.io.in.payload.avgMul      := cmdReg.avgMul
         io.inX.ready                  := issueMore && red.io.in.ready
 
         when(red.io.in.fire) {
@@ -401,6 +416,7 @@ case class VectorSfuCore[T <: Data](
           red.io.in.payload.isLast      := isLastB
           red.io.in.payload.acrossLanes := True
           red.io.in.payload.avgShift    := 0
+          red.io.in.payload.avgMul      := 0
           io.inX.ready                  := red.io.in.ready && (beatCnt < rowBeatsReg)
 
           when(io.inX.fire) {
@@ -458,6 +474,7 @@ case class VectorSfuCore[T <: Data](
           red.io.in.payload.isLast      := expIsLast
           red.io.in.payload.acrossLanes := True
           red.io.in.payload.avgShift    := 0
+          red.io.in.payload.avgMul      := 0
           sfu.io.out.ready              := red.io.in.ready
 
           when(sfu.io.out.fire) {
@@ -553,7 +570,8 @@ case class VectorSfuCore[T <: Data](
           red.io.in.payload.isFirst     := isFirstB
           red.io.in.payload.isLast      := isLastB
           red.io.in.payload.acrossLanes := True
-          red.io.in.payload.avgShift    := cmdReg.shift.resized // log2(channels) -> computes mean directly
+          red.io.in.payload.avgShift    := cmdReg.shift.resized // log2(channels) or reciprocal shift -> mean
+          red.io.in.payload.avgMul      := cmdReg.avgMul
           io.inX.ready                  := red.io.in.ready && (beatCnt < rowBeatsReg)
 
           when(io.inX.fire) {
@@ -639,7 +657,8 @@ case class VectorSfuCore[T <: Data](
           red.io.in.payload.isFirst     := sqIsFirst
           red.io.in.payload.isLast      := sqIsLast
           red.io.in.payload.acrossLanes := True
-          red.io.in.payload.avgShift    := cmdReg.shift.resized // log2(channels) -> computes variance directly
+          red.io.in.payload.avgShift    := cmdReg.shift.resized // log2(channels) or reciprocal shift -> variance
+          red.io.in.payload.avgMul      := cmdReg.avgMul
           alu.io.out.ready              := red.io.in.ready
 
           when(alu.io.out.fire) { outFiredCnt := outFiredCnt + 1 }

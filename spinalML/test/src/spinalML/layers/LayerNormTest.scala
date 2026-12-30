@@ -378,4 +378,67 @@ class LayerNormTest extends AnyFunSuite {
       println("[LayerNormTest] LAY-04 residual: small-variance FP8 frame keeps a finite invStd")
     }
   }
+
+  test("LayerNorm1D non-pow2 channels=6 constant frame on I8") {
+    case class Ln6Comp() extends Component {
+      val x = slave(Tensor(I8(), Seq(2, 6), lanes = 6))
+      val gamma = slave(Tensor(I8(), Seq(6), lanes = 6))
+      val beta = slave(Tensor(I8(), Seq(6), lanes = 6))
+      val y = master(Tensor(I8(), Seq(2, 6), lanes = 6))
+      y <> layernorm(x, gamma, beta)
+    }
+    SimConfig.compile(Ln6Comp()).doSim { dut =>
+      dut.clockDomain.forkStimulus(10)
+      dut.x.stream.valid #= false
+      dut.gamma.stream.valid #= false
+      dut.beta.stream.valid #= false
+      dut.y.stream.ready #= true
+      dut.clockDomain.waitSampling(3)
+
+      for (i <- 0 until 6) dut.gamma.stream.payload(i) #= 1
+      dut.gamma.stream.valid #= true
+      dut.clockDomain.waitSamplingWhere(dut.gamma.stream.ready.toBoolean)
+      dut.gamma.stream.valid #= false
+
+      for (i <- 0 until 6) dut.beta.stream.payload(i) #= 5
+      dut.beta.stream.valid #= true
+      dut.clockDomain.waitSamplingWhere(dut.beta.stream.ready.toBoolean)
+      dut.beta.stream.valid #= false
+
+      val yRows = scala.collection.mutable.ArrayBuffer[Seq[Int]]()
+      fork {
+        while (true) {
+          if (dut.y.stream.valid.toBoolean && dut.y.stream.ready.toBoolean) {
+            yRows += (0 until 6).map(i => dut.y.stream.payload(i).toInt)
+          }
+          dut.clockDomain.waitSampling()
+        }
+      }
+
+      for (_ <- 0 until 2) {
+        for (i <- 0 until 6) dut.x.stream.payload(i) #= 4
+        dut.x.stream.valid #= true
+        dut.clockDomain.waitSamplingWhere(dut.x.stream.ready.toBoolean)
+      }
+      dut.x.stream.valid #= false
+
+      var cyc = 0
+      while (yRows.length < 2 && cyc < 500) { dut.clockDomain.waitSampling(); cyc += 1 }
+      assert(yRows.length >= 2, "LayerNorm1D channels=6 timed out")
+      for (row <- yRows.take(2); v <- row) {
+        assert(v == 5, s"LayerNorm1D channels=6 constant frame expected beta=5, got $v")
+      }
+    }
+  }
+
+  test("LayerNorm1D non-pow2 channels=3 compilation on BF16") {
+    case class Ln3Bf16() extends Component {
+      val x = slave(Tensor(BF16(), Seq(2, 3), lanes = 3))
+      val gamma = slave(Tensor(BF16(), Seq(3), lanes = 3))
+      val beta = slave(Tensor(BF16(), Seq(3), lanes = 3))
+      val y = master(Tensor(BF16(), Seq(2, 3), lanes = 3))
+      y <> layernorm(x, gamma, beta)
+    }
+    SpinalConfig().generateVerilog(Ln3Bf16())
+  }
 }

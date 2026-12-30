@@ -83,7 +83,8 @@ case class Pool2dPassDesc(
   wOut: Int,
   kH: Int,
   kW: Int,
-  stride: Int
+  stride: Int,
+  avgMul: BigInt = BigInt(0)
 ) extends FoldedPassDesc
 
 case class RowNormPassDesc(
@@ -95,7 +96,8 @@ case class RowNormPassDesc(
   log2Elems: Int,
   paramDdrOffsetBytes: Int, // DDR byte offset for LayerNorm1D gamma/beta beats
   paramBeats: Int,
-  srcLayerIdx: Int
+  srcLayerIdx: Int,
+  avgMul: BigInt = BigInt(0)
 ) extends FoldedPassDesc
 
 case class CompactFlattenPassDesc(

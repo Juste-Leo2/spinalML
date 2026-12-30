@@ -6,7 +6,8 @@ import spinal.core._
 import spinal.lib._
 import spinalML.tensors.Tensor
 import spinalML.dtypes.FloatML
-import spinalML.ops.{rsqrt, scale_add, repack}
+import spinalML.ops.{rsqrt, scale_add, repack, RequantizeMath}
+import spinalML.RoundingConfig
 
 case class LayerNorm1D[T <: Data](dataType: HardType[T], channels: Int, seqLen: Int) extends Component {
   val io = new Bundle {
@@ -44,7 +45,7 @@ case class LayerNorm1D[T <: Data](dataType: HardType[T], channels: Int, seqLen: 
   
   val runMode = state === 2
   
-  require(isPow2(channels), "Channels must be a power of 2 for division by shift")
+  require(channels >= 1, "Channels must be >= 1")
   
   def add(a: T, b: T): T = (a, b) match {
     case (vx: SInt, va: SInt) => (vx + va).resized.asInstanceOf[T]
@@ -73,9 +74,14 @@ case class LayerNorm1D[T <: Data](dataType: HardType[T], channels: Int, seqLen: 
   }
 
   def divN(a: T, N: Int): T = a match {
-    case (vx: SInt) => (vx / N).resized.asInstanceOf[T]
-    case (vx: UInt) => (vx / N).resized.asInstanceOf[T]
+    case (vx: SInt) =>
+      if (isPow2(N)) (vx / N).resized.asInstanceOf[T]
+      else RequantizeMath.divByConstSInt(vx, N, vx.getWidth, RoundingConfig.current).asInstanceOf[T]
+    case (vx: UInt) =>
+      if (isPow2(N)) (vx / N).resized.asInstanceOf[T]
+      else RequantizeMath.divByConstUInt(vx, N, vx.getWidth, RoundingConfig.current).asInstanceOf[T]
     case (vx: FloatML) => 
+      if (isPow2(N)) {
         val res = FloatML(vx.expBits, vx.mantBits)
         res.sign := vx.sign
         res.mantissa := vx.mantissa
@@ -89,6 +95,9 @@ case class LayerNorm1D[T <: Data](dataType: HardType[T], channels: Int, seqLen: 
             res.exponent := expSInt.asUInt.resized
         }
         res.asInstanceOf[T]
+      } else {
+        spinalML.utils.Float.mul(vx, RequantizeMath.floatInvConst(N, vx.expBits, vx.mantBits)).asInstanceOf[T]
+      }
     case _ => throw new Exception("Unsupported type")
   }
 

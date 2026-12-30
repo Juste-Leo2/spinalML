@@ -231,6 +231,9 @@ def test_layernorm_matches_pytorch(case):
             max_ulp, atol = 4, 0.25
         elif dtype_name == "FP8_E4M3":
             max_ulp, atol = 2, 0.05
+        elif (channels & (channels - 1)) != 0:
+            # Non-pow2 dataflow LayerNorm multiplies by bf16(1/N) for both mean and variance.
+            max_ulp, atol = 4, 0.02
         else:
             max_ulp, atol = 2, 1e-2
         assert_oracle_match(

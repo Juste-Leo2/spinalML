@@ -33,7 +33,7 @@ SpinalML has moved beyond single-layer spatial prototypes into an end-to-end ONN
 ### 2. Broaden ONNX & Operator Coverage (`GemmFolded` + `onnx_bridge`)
 - [ ] Depthwise and grouped convolutions (`groups > 1`) to unlock MobileNet-class vision models.
 - [ ] Strided `Conv2D` / `Conv1D` (`stride > 1`) in `LayerSpec` / `GemmFoldedEngine` / `ModelReplica` (required by SqueezeNet, ResNet, MobileNet).
-- [ ] Non-power-of-2 `AvgPool2D` window sizes (currently requires `isPow2(poolSize*poolSize)` shift-based division in `LayerSpec.scala`).
+- [x] Non-power-of-2 `AvgPool2D` / `AvgPool1D` window sizes and `LayerNorm1D` channel counts (uses zero-DSP shift when `isPow2`, precomputed reciprocal multiply-shift / float inverse otherwise).
 - [ ] Decoder / segmentation ops: `ConvTranspose2d` and `Resize` / `Upsample`.
 - [ ] Modern activations (`SiLU`, `GELU`, `HardSwish`) in `VectorSfuCore` / `PostQuant`.
 - [x] Consume `QLinear*` and QDQ activation `scale` / `zero_point` directly from quantized ONNX graphs, and remove `--calib` + runtime `onnxruntime` from the CLI (`onnxruntime` kept for `tests/onnx/` only).

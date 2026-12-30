@@ -81,7 +81,7 @@ def test_checker_rejects_non_square_conv_and_pool(tmp_path: Path):
     assert not check_graph(ir_pp, engine="folded").ok
 
 
-    # Non-power-of-2 AvgPool2D and GlobalAveragePool2D
+    # Non-power-of-2 AvgPool2D and GlobalAveragePool2D are now supported via reciprocal multiply-shift / float inverse
     x13 = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 2, 13, 13])
     p_ap = save_model(
         tmp_path,
@@ -91,7 +91,17 @@ def test_checker_rejects_non_square_conv_and_pool(tmp_path: Path):
         [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 2, 1, 1])],
     )
     rep_ap = check_graph(load_and_canonicalize(p_ap)[0], engine="folded")
-    assert not rep_ap.ok and any("[HW_CONSTRAINT]" in e and "power-of-2" in e for e in rep_ap.errors)
+    assert rep_ap.ok, rep_ap.errors
+
+    p_gap = save_model(
+        tmp_path,
+        "gap_non_pow2",
+        [helper.make_node("GlobalAveragePool", ["x"], ["y"])],
+        [x13],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 2, 1, 1])],
+    )
+    rep_gap = check_graph(load_and_canonicalize(p_gap)[0], engine="folded")
+    assert rep_gap.ok, rep_gap.errors
 
     # Strided Conv2D
     p_cs = save_model(

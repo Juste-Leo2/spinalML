@@ -64,6 +64,7 @@ case class FoldedHwInstr(plan: FoldedPlan, axiAddrW: Int) extends Bundle {
   val hOut             = UInt(addrCfg.hOutW bits)
   val poolStride       = UInt(addrCfg.strideHW bits)
   val paramBeats       = UInt(prof.vecCfg.rowBeatsW bits)
+  val avgMul           = UInt(prof.vecCfg.reduceCfg.avgMulW bits)
 }
 
 /**
@@ -1330,6 +1331,7 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
             vpu.io.cmd.payload.numRows     := 1
             vpu.io.cmd.payload.rowElems    := kTotalElems
             vpu.io.cmd.payload.shift       := instrReg.shift.resized
+            vpu.io.cmd.payload.avgMul      := instrReg.avgMul
             vpu.io.cmd.payload.acrossLanes := False
             when(vpu.io.cmd.fire) { poolKy := 0; poolKx := 0; poolPhase := 1 }
           } elsewhen(poolPhase === 1) {
@@ -1492,6 +1494,7 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
             vpu.io.cmd.payload.numRows     := 1
             vpu.io.cmd.payload.rowElems    := instrReg.vpuRowElems
             vpu.io.cmd.payload.shift       := instrReg.shift.resized
+            vpu.io.cmd.payload.avgMul      := instrReg.avgMul
             vpu.io.cmd.payload.acrossLanes := False
             when(vpu.io.cmd.fire) { cntA := 0; cntB := 0; subCnt := 0; rowNormPhase := 1 }
           } elsewhen(rowNormPhase === 1) {
