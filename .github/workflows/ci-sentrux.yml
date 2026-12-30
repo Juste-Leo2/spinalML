@@ -2,23 +2,25 @@ name: CI - Code Health (Sentrux)
 
 on:
   push:
-    branches: [ "main" ] 
-  workflow_dispatch: 
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   health-check:
-    runs-on: [self-hosted, arm64, radxa]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Check and Install sentrux
+      - name: Install sentrux
         run: |
           if ! command -v sentrux &> /dev/null; then
-            echo "sentrux not found, installing globally..."
-            sudo curl -fsSL https://raw.githubusercontent.com/sentrux/sentrux/main/install.sh | sudo sh
-          else
-            echo "sentrux is already installed."
+            curl -fsSL https://raw.githubusercontent.com/sentrux/sentrux/main/install.sh | sudo sh
           fi
 
       - name: Run Sentrux Check
