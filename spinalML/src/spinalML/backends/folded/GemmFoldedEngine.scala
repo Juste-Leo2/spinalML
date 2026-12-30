@@ -1367,22 +1367,41 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
               aWrAddr := (instrReg.srcBBaseWord + (poolCC.resize(sramAddrW) * U(macK)).resize(sramAddrW) + subCnt.resize(sramAddrW)).resize(sramAddrW)
               for (k <- 0 until macK) aWrData(k) := nextAcc.asBits(k * elemBits, elemBits bits)
             } otherwise {
-              val isPow2Div = instrReg.avgMul === 0
-              val effMulS   = Mux(isPow2Div, S(1, mulW + 1 bits), instrReg.avgMul.resize(mulW + 1).intoSInt)
-              val sh        = instrReg.shift
-              val prod      = (nextAcc * effMulS).resize(prodW)
-              val truncated = (prod >> sh).resize(prodW)
-              val shifted   = if (cfg.rounding == spinalML.RoundingMode.Truncate) {
-                val magProd = (nextAcc.abs.resize(32) * Mux(isPow2Div, U(1, mulW bits), instrReg.avgMul.resized)).resize(prodW)
-                val qMag    = (magProd >> sh).resize(prodW)
-                Mux(isPow2Div, truncated, Mux(nextAcc.msb, -qMag.intoSInt, qMag.intoSInt).resize(prodW))
+              val gapShifts = plan.passes.collect { case g: GlobalAvgPassDesc => g.avgShift }.distinct
+              val gapMuls   = plan.passes.collect { case g: GlobalAvgPassDesc => g.avgMul }.distinct
+              val prod      = if (gapMuls.length == 1) {
+                if (gapMuls.head == BigInt(0)) nextAcc.resize(prodW)
+                else (nextAcc * S(gapMuls.head, mulW + 1 bits)).resize(prodW)
               } else {
-                val maskSh   = (U(1, prodW bits) << sh).resize(prodW)
-                val halfMask = (maskSh >> 1).resize(prodW)
-                val guard    = (sh =/= 0) && ((prod.asUInt & halfMask) =/= 0)
-                val sticky   = (sh >= 2) && ((prod.asUInt & (halfMask - 1)) =/= 0)
-                val up       = guard && (sticky || truncated(0))
-                (truncated + Mux(up, S(1, prodW bits), S(0, prodW bits))).resize(prodW)
+                val isPow2Div = instrReg.avgMul === 0
+                val effMulS   = Mux(isPow2Div, S(1, mulW + 1 bits), instrReg.avgMul.resize(mulW + 1).intoSInt)
+                (nextAcc * effMulS).resize(prodW)
+              }
+              val shifted   = if (gapShifts.length == 1) {
+                val shConst = gapShifts.head
+                if (gapMuls.length == 1 && gapMuls.head != BigInt(0) && cfg.rounding == spinalML.RoundingMode.Truncate) {
+                  val magProd = (nextAcc.abs.resize(32) * U(gapMuls.head, mulW bits)).resize(prodW)
+                  val qMag    = (magProd >> shConst).resize(prodW)
+                  Mux(nextAcc.msb, -qMag.intoSInt, qMag.intoSInt).resize(prodW)
+                } else {
+                  spinalML.ops.RequantizeMath.shiftSaturate(prod, shConst, elemBits, cfg.rounding).resize(prodW)
+                }
+              } else {
+                val sh        = instrReg.shift
+                val truncated = (prod >> sh).resize(prodW)
+                if (cfg.rounding == spinalML.RoundingMode.Truncate) {
+                  val isPow2Div = instrReg.avgMul === 0
+                  val magProd   = (nextAcc.abs.resize(32) * Mux(isPow2Div, U(1, mulW bits), instrReg.avgMul.resized)).resize(prodW)
+                  val qMag      = (magProd >> sh).resize(prodW)
+                  Mux(isPow2Div, truncated, Mux(nextAcc.msb, -qMag.intoSInt, qMag.intoSInt).resize(prodW))
+                } else {
+                  val maskSh   = (U(1, prodW bits) << sh).resize(prodW)
+                  val halfMask = (maskSh >> 1).resize(prodW)
+                  val guard    = (sh =/= 0) && ((prod.asUInt & halfMask) =/= 0)
+                  val sticky   = (sh >= 2) && ((prod.asUInt & (halfMask - 1)) =/= 0)
+                  val up       = guard && (sticky || truncated(0))
+                  (truncated + Mux(up, S(1, prodW bits), S(0, prodW bits))).resize(prodW)
+                }
               }
               val maxV = (1 << (elemBits - 1)) - 1
               val minV = -(1 << (elemBits - 1))
