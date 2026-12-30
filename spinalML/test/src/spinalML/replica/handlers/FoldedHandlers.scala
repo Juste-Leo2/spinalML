@@ -270,6 +270,25 @@ object FoldedHandlers {
   private def roundFromFp32(v: F, expBits: Int, mantBits: Int): F =
     fromDouble(decode(v, 8, 23), expBits, mantBits)
 
+  private def divAvgInt(sum: Long, divisor: Int, elemBits: Int, rounding: RoundingMode): Long = {
+    if (spinal.core.isPow2(divisor)) {
+      runtimeShiftRound(BigInt(sum), log2Up(divisor), rounding)
+    } else {
+      val maxAbs = (BigInt(1) << elemBits) * BigInt(divisor)
+      val p = spinalML.ops.RequantizeMath.reciprocalParams(divisor, maxAbs, rounding)
+      if (rounding == RoundingMode.Truncate && sum < 0) {
+        -(((-BigInt(sum)) * p.mul) >> p.shift).toLong
+      } else {
+        runtimeShiftRound(BigInt(sum) * p.mul, p.shift, rounding)
+      }
+    }
+  }
+
+  private def divAvgFloat(sum: F, divisor: Int, expBits: Int, mantBits: Int): F = {
+    if (spinal.core.isPow2(divisor)) scaleFloatExp(sum, log2Up(divisor), expBits, mantBits)
+    else fmul(sum, fromDouble(1.0 / divisor.toDouble, expBits, mantBits), expBits, mantBits)
+  }
+
   def evalPool2D(
     curTensor: ReplicaTensor,
     curShape: Seq[Int],
@@ -278,12 +297,12 @@ object FoldedHandlers {
     isAvg: Boolean,
     rounding: RoundingMode
   ): (Seq[Int], ReplicaTensor) = {
-    val hIn   = curShape(0)
-    val wIn   = curShape(1)
-    val c     = if (curShape.length >= 3) curShape(2) else 1
-    val hOut  = (hIn - poolSize) / stride + 1
-    val wOut  = (wIn - poolSize) / stride + 1
-    val shift = log2Up(poolSize * poolSize)
+    val hIn       = curShape(0)
+    val wIn       = curShape(1)
+    val c         = if (curShape.length >= 3) curShape(2) else 1
+    val hOut      = (hIn - poolSize) / stride + 1
+    val wOut      = (wIn - poolSize) / stride + 1
+    val denom     = poolSize * poolSize
     val nextShape = Seq(hOut, wOut, c)
 
     val nextTensor: ReplicaTensor = curTensor match {
@@ -291,7 +310,7 @@ object FoldedHandlers {
         val grid = toGrid3DInt(it, hIn, wIn, c)
         val out = for (yo <- 0 until hOut; xo <- 0 until wOut; ch <- 0 until c) yield {
           val vals = for (ky <- 0 until poolSize; kx <- 0 until poolSize) yield grid(yo * stride + ky)(xo * stride + kx)(ch)
-          if (isAvg) clampSigned(runtimeShiftRound(BigInt(vals.sum), shift, rounding), it.bitWidth)
+          if (isAvg) clampSigned(divAvgInt(vals.sum, denom, it.bitWidth, rounding), it.bitWidth)
           else vals.max
         }
         IntTensor(nextShape, out, it.bitWidth)
@@ -305,10 +324,10 @@ object FoldedHandlers {
             vals.reduceLeft((a, b) => if (gt(a, b)) a else b)
           } else if (useFp32Acc) {
             val widened = vals.foldLeft(PZERO)((acc, v) => fadd(acc, widenToFp32(v, ft.expBits, ft.mantBits), 8, 23))
-            roundFromFp32(scaleFloatExp(widened, shift, 8, 23), ft.expBits, ft.mantBits)
+            roundFromFp32(divAvgFloat(widened, denom, 8, 23), ft.expBits, ft.mantBits)
           } else {
             val summed = vals.foldLeft(PZERO)((acc, v) => fadd(acc, v, ft.expBits, ft.mantBits))
-            scaleFloatExp(summed, shift, ft.expBits, ft.mantBits)
+            divAvgFloat(summed, denom, ft.expBits, ft.mantBits)
           }
         }
         FloatTensor(nextShape, out, ft.expBits, ft.mantBits)
@@ -327,7 +346,6 @@ object FoldedHandlers {
     val lIn       = curShape(0)
     val c         = if (curShape.length >= 2) curShape(1) else 1
     val lOut      = (lIn - poolSize) / stride + 1
-    val shift     = log2Up(poolSize)
     val nextShape = Seq(lOut, c)
 
     val nextTensor: ReplicaTensor = curTensor match {
@@ -335,7 +353,7 @@ object FoldedHandlers {
         val raw = it.asInts
         val out = for (pos <- 0 until lOut; ch <- 0 until c) yield {
           val vals = for (kk <- 0 until poolSize) yield raw((pos * stride + kk) * c + ch)
-          if (isAvg) clampSigned(runtimeShiftRound(BigInt(vals.sum), shift, rounding), it.bitWidth)
+          if (isAvg) clampSigned(divAvgInt(vals.sum, poolSize, it.bitWidth, rounding), it.bitWidth)
           else vals.max
         }
         IntTensor(nextShape, out, it.bitWidth)
@@ -349,10 +367,10 @@ object FoldedHandlers {
             vals.reduceLeft((a, b) => if (gt(a, b)) a else b)
           } else if (useFp32Acc) {
             val widened = vals.foldLeft(PZERO)((acc, v) => fadd(acc, widenToFp32(v, ft.expBits, ft.mantBits), 8, 23))
-            roundFromFp32(scaleFloatExp(widened, shift, 8, 23), ft.expBits, ft.mantBits)
+            roundFromFp32(divAvgFloat(widened, poolSize, 8, 23), ft.expBits, ft.mantBits)
           } else {
             val summed = vals.foldLeft(PZERO)((acc, v) => fadd(acc, v, ft.expBits, ft.mantBits))
-            scaleFloatExp(summed, shift, ft.expBits, ft.mantBits)
+            divAvgFloat(summed, poolSize, ft.expBits, ft.mantBits)
           }
         }
         FloatTensor(nextShape, out, ft.expBits, ft.mantBits)

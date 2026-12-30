@@ -178,13 +178,21 @@ object LayerReplicas {
     val hOut = (h - poolSize) / stride + 1
     val wOut = (w - poolSize) / stride + 1
     val out = Array.ofDim[F](c, hOut, wOut)
-    val shift = Math.round(Math.log(poolSize * poolSize) / Math.log(2)).toInt
+    val denom = poolSize * poolSize
+    val pow2 = spinal.core.isPow2(denom)
+    val shift = spinal.core.log2Up(denom)
+    val invF = if (pow2) PZERO else fromDouble(1.0 / denom.toDouble, expBits, mantBits)
 
     for (i <- 0 until c; y <- 0 until hOut; x <- 0 until wOut) {
       val nodes = for (r <- 0 until poolSize; k <- 0 until poolSize) yield input(i)(y * stride + r)(x * stride + k)
       val acc = tree(nodes, expBits, mantBits)
-      val shiftedExp = acc.e - shift
-      out(i)(y)(x) = if (shiftedExp <= 0 || acc.e == 0) PZERO else F(acc.s, shiftedExp, acc.m)
+      out(i)(y)(x) =
+        if (pow2) {
+          val shiftedExp = acc.e - shift
+          if (shiftedExp <= 0 || acc.e == 0) PZERO else F(acc.s, shiftedExp, acc.m)
+        } else {
+          fmul(acc, invF, expBits, mantBits)
+        }
     }
     out
   }
@@ -378,13 +386,20 @@ object LayerReplicas {
     val l = input.length; val c = input(0).length
     val lOut = (l - poolSize) / stride + 1
     val out = Array.ofDim[F](lOut, c)
-    val shift = Math.round(Math.log(poolSize) / Math.log(2)).toInt
+    val pow2 = spinal.core.isPow2(poolSize)
+    val shift = spinal.core.log2Up(poolSize)
+    val invF = if (pow2) PZERO else fromDouble(1.0 / poolSize.toDouble, expBits, mantBits)
 
     for (pos <- 0 until lOut; ch <- 0 until c) {
       val nodes = for (k <- 0 until poolSize) yield input(pos * stride + k)(ch)
       val acc = tree(nodes, expBits, mantBits)
-      val shiftedExp = acc.e - shift
-      out(pos)(ch) = if (shiftedExp <= 0 || acc.e == 0) PZERO else F(acc.s, shiftedExp, acc.m)
+      out(pos)(ch) =
+        if (pow2) {
+          val shiftedExp = acc.e - shift
+          if (shiftedExp <= 0 || acc.e == 0) PZERO else F(acc.s, shiftedExp, acc.m)
+        } else {
+          fmul(acc, invF, expBits, mantBits)
+        }
     }
     out
   }
@@ -395,14 +410,19 @@ object LayerReplicas {
     val hOut = (h - poolSize) / stride + 1
     val wOut = (w - poolSize) / stride + 1
     val out = Array.ofDim[Long](c, hOut, wOut)
-    val shift = Math.round(Math.log(poolSize * poolSize) / Math.log(2)).toInt
+    val denom = poolSize * poolSize
+    val accW = outBits + spinal.core.log2Up(denom)
+    val maxAbs = BigInt(1) << (accW - 1)
+    val maxVal = (1L << (outBits - 1)) - 1
+    val minVal = -(1L << (outBits - 1))
 
     for (i <- 0 until c; y <- 0 until hOut; x <- 0 until wOut) {
       var acc = 0L
       for (r <- 0 until poolSize; k <- 0 until poolSize) {
         acc += input(i)(y * stride + r)(x * stride + k)
       }
-      out(i)(y)(x) = requantizeScalar(acc, shift, outBits, rounding)
+      val q = spinalML.ops.RequantizeMath.divByConstScalar(acc, denom, maxAbs, rounding)
+      out(i)(y)(x) = math.max(minVal, math.min(maxVal, q))
     }
     out
   }
@@ -412,14 +432,18 @@ object LayerReplicas {
     val l = input.length; val c = input(0).length
     val lOut = (l - poolSize) / stride + 1
     val out = Array.ofDim[Long](lOut, c)
-    val shift = Math.round(Math.log(poolSize) / Math.log(2)).toInt
+    val accW = outBits + spinal.core.log2Up(poolSize)
+    val maxAbs = BigInt(1) << (accW - 1)
+    val maxVal = (1L << (outBits - 1)) - 1
+    val minVal = -(1L << (outBits - 1))
 
     for (pos <- 0 until lOut; ch <- 0 until c) {
       var acc = 0L
       for (k <- 0 until poolSize) {
         acc += input(pos * stride + k)(ch)
       }
-      out(pos)(ch) = requantizeScalar(acc, shift, outBits, rounding)
+      val q = spinalML.ops.RequantizeMath.divByConstScalar(acc, poolSize, maxAbs, rounding)
+      out(pos)(ch) = math.max(minVal, math.min(maxVal, q))
     }
     out
   }
@@ -582,15 +606,20 @@ object LayerReplicas {
     mantBits: Int
   ): Seq[F] = {
     require(input.length % channels == 0, "LayerNorm1D input length must be multiple of channels")
-    val logN = Math.round(Math.log(channels) / Math.log(2)).toInt
+    val pow2 = spinal.core.isPow2(channels)
+    val logN = spinal.core.log2Up(channels)
+    val invF = if (pow2) PZERO else fromDouble(1.0 / channels.toDouble, expBits, mantBits)
     val seqLen = input.length / channels
     val out = ArrayBuffer[F]()
 
-    def divN(f: F): F = {
-      val expSInt = f.e - logN
-      if (f.e == 0 || expSInt <= 0) PZERO
-      else F(f.s, expSInt, f.m)
-    }
+    def divN(f: F): F =
+      if (pow2) {
+        val expSInt = f.e - logN
+        if (f.e == 0 || expSInt <= 0) PZERO
+        else F(f.s, expSInt, f.m)
+      } else {
+        fmul(f, invF, expBits, mantBits)
+      }
 
     for (t <- 0 until seqLen) {
       val row = input.slice(t * channels, (t + 1) * channels)

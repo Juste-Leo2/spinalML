@@ -158,4 +158,58 @@ class AvgPool2DTest extends AnyFunSuite {
   test("Test AvgPool2D residue compilation on I8") {
     SpinalConfig().generateVerilog(AvgPool2DResidueTestComp(I8()))
   }
+
+  private def runAvgPool2DK3(rounding: RoundingMode, inputs: Seq[Int], expected: Seq[Int]): Unit = {
+    case class K3Comp() extends Component {
+      val io = new Bundle {
+        val a = slave(Tensor(I8(), Seq(3, 3), lanes = 1))
+        val c = master(Tensor(I8(), Seq(1, 1), lanes = 1))
+      }
+      io.c <> spinalML.poolings.avgpool2d(io.a, poolSize = 3, stride = 1, rounding = rounding)
+    }
+    SimConfig.compile(K3Comp()).doSim { dut =>
+      dut.clockDomain.forkStimulus(period = 10)
+      dut.io.a.stream.valid #= false
+      dut.io.c.stream.ready #= true
+      dut.clockDomain.waitSampling()
+
+      fork {
+        for (v <- inputs) {
+          dut.io.a.stream.valid #= true
+          dut.io.a.stream.payload(0) #= v
+          dut.clockDomain.waitSamplingWhere(dut.io.a.stream.ready.toBoolean)
+        }
+        dut.io.a.stream.valid #= false
+      }
+
+      for (o <- expected.indices) {
+        dut.clockDomain.waitSamplingWhere(dut.io.c.stream.valid.toBoolean && dut.io.c.stream.ready.toBoolean)
+        val got = dut.io.c.stream.payload(0).toInt
+        assert(got == expected(o), s"AvgPool2D K=3 output $o: expected ${expected(o)}, got $got (rounding=$rounding)")
+      }
+      dut.clockDomain.waitSampling(5)
+    }
+  }
+
+  test("AvgPool2D non-pow2 K=3 on I8 (RNE & Truncate)") {
+    // sum(1..9) = 45 -> 45/9 = 5 exact
+    runAvgPool2DK3(RoundingMode.Rne, Seq(1, 2, 3, 4, 5, 6, 7, 8, 9), Seq(5))
+    // sum = 14 -> 14/9 = 1.555 -> RNE 2, Truncate 1
+    runAvgPool2DK3(RoundingMode.Rne, Seq(2, 2, 2, 2, 2, 2, 1, 1, 0), Seq(2))
+    runAvgPool2DK3(RoundingMode.Truncate, Seq(2, 2, 2, 2, 2, 2, 1, 1, 0), Seq(1))
+    // sum = -14 -> -14/9 = -1.555 -> RNE -2, Truncate -1
+    runAvgPool2DK3(RoundingMode.Rne, Seq(-2, -2, -2, -2, -2, -2, -1, -1, 0), Seq(-2))
+    runAvgPool2DK3(RoundingMode.Truncate, Seq(-2, -2, -2, -2, -2, -2, -1, -1, 0), Seq(-1))
+  }
+
+  test("AvgPool2D non-pow2 K=3 compilation on BF16") {
+    case class K3Bf16() extends Component {
+      val io = new Bundle {
+        val a = slave(Tensor(BF16(), Seq(3, 3, 2), lanes = 1))
+        val c = master(Tensor(BF16(), Seq(1, 1, 2), lanes = 2))
+      }
+      io.c <> spinalML.poolings.avgpool2d(io.a, poolSize = 3, stride = 1)
+    }
+    SpinalConfig().generateVerilog(K3Bf16())
+  }
 }
