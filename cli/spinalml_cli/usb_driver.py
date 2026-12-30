@@ -6,12 +6,16 @@ from __future__ import annotations
 
 import ctypes
 import os
+import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 from ctypes import wintypes
 from pathlib import Path
 from typing import List, Tuple, Union
+
+LINUX_UDEV_RULE_PATH = Path("/etc/udev/rules.d/99-spinalml-jtag.rules")
 
 
 ERROR_CANCELLED = 1223
@@ -188,3 +192,54 @@ def install_winusb_elevated(
     finally:
         # Elevated wdi-simple.exe may create admin-owned files (e.g. license/); never fail the flow on cleanup.
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def build_linux_udev_rule(vid: int, pid: int) -> str:
+    return (
+        f'SUBSYSTEM=="usb", ATTR{{idVendor}}=="{vid:04x}", ATTR{{idProduct}}=="{pid:04x}", '
+        'MODE="0666", TAG+="uaccess"'
+    )
+
+
+def has_linux_udev_rule(vid: int, pid: int, rules_dir: Path = Path("/etc/udev/rules.d")) -> bool:
+    """Returns True if any .rules file already mentions both VID and PID."""
+    if not rules_dir.is_dir():
+        return False
+    vid_s = f"{vid:04x}"
+    pid_s = f"{pid:04x}"
+    for rule_file in sorted(rules_dir.glob("*.rules")):
+        try:
+            text = rule_file.read_text(encoding="utf-8", errors="ignore").lower()
+        except OSError:
+            continue
+        if vid_s in text and pid_s in text:
+            return True
+    return False
+
+
+def is_linux_usb_permission_error(output: str) -> bool:
+    low = output.lower()
+    markers = (
+        "permission denied",
+        "insufficient permissions",
+        "unable to open ftdi device",
+        "usb_open() failed",
+        "libusb_open",
+        "access denied",
+    )
+    return any(m in low for m in markers)
+
+
+def build_linux_udev_shell_command(vid: int, pid: int, rule_path: Path = LINUX_UDEV_RULE_PATH) -> str:
+    rule_line = build_linux_udev_rule(vid, pid)
+    return (
+        f"printf '%s\\n' {shlex.quote(rule_line)} > {shlex.quote(str(rule_path))} "
+        "&& udevadm control --reload-rules && udevadm trigger"
+    )
+
+
+def install_linux_udev_rule(vid: int, pid: int, rule_path: Path = LINUX_UDEV_RULE_PATH) -> int:
+    """Runs sudo in the current terminal (inheriting TTY) to install the udev rule and reload udev."""
+    shell_cmd = build_linux_udev_shell_command(vid, pid, rule_path=rule_path)
+    res = subprocess.run(["sudo", "sh", "-c", shell_cmd])
+    return res.returncode

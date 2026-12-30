@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Léonard Adamo (Juste-Leo2) - SPDX-License-Identifier: MIT
 
 import os
+import shutil
 import sys
 import time
 import hashlib
@@ -18,9 +19,14 @@ from .build_runner import get_eda_env
 from .installer import ensure_wdi_simple
 from .usb_driver import (
     ERROR_CANCELLED,
+    LINUX_UDEV_RULE_PATH,
+    build_linux_udev_rule,
     check_winusb_needed,
     get_windows_usb_services,
+    has_linux_udev_rule,
+    install_linux_udev_rule,
     install_winusb_elevated,
+    is_linux_usb_permission_error,
     parse_usb_id,
 )
 
@@ -106,6 +112,58 @@ def _try_auto_install_winusb(flash_cfg: Dict[str, Any]) -> bool:
         f"(active service: {', '.join(services) or '<none>'}).[/bold red]"
     )
     return False
+
+
+def _try_auto_install_linux_udev(flash_cfg: Dict[str, Any], output: str) -> bool:
+    """Shows the exact udev rule & sudo command and asks [y/N] in the same terminal."""
+    if not is_linux_usb_permission_error(output):
+        return False
+
+    vid = parse_usb_id(flash_cfg.get("usb_vid", "0x0403"))
+    pid = parse_usb_id(flash_cfg.get("usb_pid", "0x6010"))
+
+    if has_linux_udev_rule(vid, pid):
+        console.print(
+            f"[yellow]A udev rule for {vid:04x}:{pid:04x} already exists under /etc/udev/rules.d/. "
+            "Try unplugging and replugging the board USB cable.[/yellow]"
+        )
+        return False
+
+    rule_line = build_linux_udev_rule(vid, pid)
+    manual_cmd = f'echo \'{rule_line}\' | sudo tee {LINUX_UDEV_RULE_PATH} && sudo udevadm control --reload-rules && sudo udevadm trigger'
+
+    console.print(
+        f"\n[bold yellow]Linux USB permission fix:[/bold yellow] "
+        f"access to [cyan]{vid:04x}:{pid:04x}[/cyan] requires a one-time udev rule:"
+    )
+    console.print(f"  [dim]File   :[/dim] {LINUX_UDEV_RULE_PATH}")
+    console.print(f"  [dim]Rule   :[/dim] {rule_line}")
+    console.print(f"  [dim]Reload :[/dim] sudo udevadm control --reload-rules && sudo udevadm trigger")
+
+    if not sys.stdin.isatty() or not shutil.which("sudo"):
+        console.print("\n[yellow]Run this manually in a terminal, then replug the board:[/yellow]")
+        console.print(f"  {manual_cmd}")
+        return False
+
+    try:
+        answer = input("\nInstall this udev rule now using sudo? [y/N]: ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        console.print("\n[yellow]Skipped udev setup.[/yellow]")
+        return False
+
+    if answer not in ("y", "yes", "o", "oui"):
+        console.print("[yellow]No changes made. You can run it yourself anytime:[/yellow]")
+        console.print(f"  {manual_cmd}")
+        return False
+
+    rc = install_linux_udev_rule(vid, pid, rule_path=LINUX_UDEV_RULE_PATH)
+    if rc != 0:
+        console.print(f"[bold red][✗] udev setup failed (exit code {rc}).[/bold red]")
+        return False
+
+    time.sleep(1.0)
+    console.print(f"[bold green][✓] udev rule installed at {LINUX_UDEV_RULE_PATH}![/bold green]")
+    return True
 
 
 def run_flash(
@@ -214,8 +272,13 @@ def run_flash(
         console.print(f"[bold yellow]Connecting to probe and flashing {target_bitstream.name}...[/bold yellow]")
         returncode, _output = _run_programmer_streaming(cmd, cwd=project_root, env=eda_env)
 
-        if returncode != 0 and os.name == "nt" and prog_tool.lower() == "openfpgaloader":
-            if _try_auto_install_winusb(flash_cfg):
+        if returncode != 0 and prog_tool.lower() == "openfpgaloader":
+            fixed = False
+            if os.name == "nt":
+                fixed = _try_auto_install_winusb(flash_cfg)
+            elif sys.platform.startswith("linux"):
+                fixed = _try_auto_install_linux_udev(flash_cfg, _output)
+            if fixed:
                 console.print(f"\n[bold yellow]Retrying flash of {target_bitstream.name}...[/bold yellow]")
                 t0 = time.time()
                 returncode, _output = _run_programmer_streaming(cmd, cwd=project_root, env=eda_env)
@@ -229,8 +292,10 @@ def run_flash(
             console.print(f"\n[bold red][✗] Programming failed with returncode {returncode}.[/bold red]")
             if os.name == "nt":
                 console.print("[yellow]Hint: Ensure your board USB cable is connected. If WinUSB setup failed, you can also use Zadig manually on Interface 0.[/yellow]")
+            elif sys.platform.startswith("linux"):
+                console.print("[yellow]Hint: Ensure your board USB cable is connected. If udev rules were just installed, try unplugging and replugging the board.[/yellow]")
             else:
-                console.print("[yellow]Hint: Ensure your board USB cable is connected and udev permissions are installed.[/yellow]")
+                console.print("[yellow]Hint: Ensure your board USB cable is connected and probe permissions are configured.[/yellow]")
             return returncode
     except KeyboardInterrupt:
         console.print("\n[yellow]Programming interrupted by user.[/yellow]")
