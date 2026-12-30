@@ -1054,6 +1054,69 @@ object FoldedPlanner {
     })
   }
 
+  private def minBandWordsForLayer(
+    spec: LayerSpec,
+    inNodes: Seq[Int],
+    nodeShapes: Seq[Seq[Int]],
+    shOut: Seq[Int],
+    inDense: Boolean,
+    inDenseAlgn: Boolean,
+    isFloat: Boolean,
+    elemBits: Int,
+    macK: Int,
+    wordBytes: Int,
+    axiBytes: Int
+  ): Option[Int] = {
+    val inNode  = inNodes.head
+    val shIn    = nodeShapes(inNode)
+    val inRowOv = if (inNode == 0 && inDense && inDenseAlgn) Some(shIn(1) * shIn(2) * (elemBits / 8)) else None
+    spec match {
+      case c: Conv2D =>
+        BandTiling.minBandWords(shIn(0), shIn(1), c.inChannels, shOut(0), shOut(1), c.outChannels, c.kernelSize, c.stride, c.padTop, macK, wordBytes, axiBytes, inRowOv)
+      case mp: MaxPool2D =>
+        BandTiling.minBandWords(shIn(0), shIn(1), shIn(2), shOut(0), shOut(1), shOut(2), mp.poolSize, mp.stride, 0, macK, wordBytes, axiBytes, inRowOv)
+      case ap: AvgPool2D =>
+        val isGap = shIn.length == 3 && shOut.length == 3 &&
+          shOut(0) == 1 && shOut(1) == 1 && ap.poolSize == shIn(0) && ap.poolSize == shIn(1) &&
+          !isFloat && elemBits == 8 && wordBytes == 4 && !(inNode == 0 && inDense)
+        if (isGap) {
+          val cc = (shOut(2) + macK - 1) / macK
+          Some(cc * macK + 2 * cc)
+        } else {
+          BandTiling.minBandWords(shIn(0), shIn(1), shIn(2), shOut(0), shOut(1), shOut(2), ap.poolSize, ap.stride, 0, macK, wordBytes, axiBytes, inRowOv)
+        }
+      case cc: Concat =>
+        val shA = nodeShapes(inNodes(0))
+        val shB = nodeShapes(inNodes(1))
+        val effAxis = if (cc.axis < 0) shA.length + cc.axis else cc.axis
+        val ccA = (shA.last + macK - 1) / macK
+        val ccB = (shB.last + macK - 1) / macK
+        val ccO = (shOut.last + macK - 1) / macK
+        if (effAxis != 0 && BandTiling.concatRowAligned(ccA, ccB, ccO, wordBytes, axiBytes)) {
+          Some(ccA + ccB + ccO)
+        } else None
+      case _ => None
+    }
+  }
+
+  private def fullLayerWords(
+    spec: LayerSpec,
+    inNodes: Seq[Int],
+    nodeShapes: Seq[Seq[Int]],
+    shOut: Seq[Int],
+    macK: Int
+  ): Int = {
+    val shIn = nodeShapes(inNodes.head)
+    spec match {
+      case _: Flatten if !(shIn.length == 3 && (shIn(0) * shIn(1) > 1) && (shIn(2) % macK != 0)) =>
+        shapeToSramWords(shIn, macK)
+      case _: Add | _: Concat =>
+        shapeToSramWords(nodeShapes(inNodes(0)), macK) + shapeToSramWords(nodeShapes(inNodes(1)), macK) + shapeToSramWords(shOut, macK)
+      case _ =>
+        shapeToSramWords(shIn, macK) + shapeToSramWords(shOut, macK)
+    }
+  }
+
   private def computeSramAWords(
     modelSpec: Seq[LayerSpec],
     layerInputs: Seq[Seq[Int]],
@@ -1087,46 +1150,10 @@ object FoldedPlanner {
     val minOut   = shapeToSramWords(nodeShapes.last, macK)
     val minLayer = modelSpec.zipWithIndex.collect {
       case (spec, idx) if !isFusedReluAt(idx, modelSpec, layerInputs, consumerCounts) =>
-        val inNodes = layerInputs(idx)
-        val inNode  = inNodes.head
-        val shIn    = nodeShapes(inNode)
-        val shOut   = nodeShapes(idx + 1)
-        val inRowOv = if (inNode == 0 && inDense && inDenseAlgn) Some(shIn(1) * shIn(2) * (elemBits / 8)) else None
-        val fullInOut = spec match {
-          case _: Flatten if !(shIn.length == 3 && (shIn(0) * shIn(1) > 1) && (shIn(2) % macK != 0)) =>
-            shapeToSramWords(shIn, macK)
-          case _: Add | _: Concat =>
-            shapeToSramWords(nodeShapes(inNodes(0)), macK) + shapeToSramWords(nodeShapes(inNodes(1)), macK) + shapeToSramWords(shOut, macK)
-          case _ =>
-            shapeToSramWords(shIn, macK) + shapeToSramWords(shOut, macK)
-        }
-        val bandOpt = spec match {
-          case c: Conv2D =>
-            BandTiling.minBandWords(shIn(0), shIn(1), c.inChannels, shOut(0), shOut(1), c.outChannels, c.kernelSize, c.stride, c.padTop, macK, wordBytes, axiBytes, inRowOv)
-          case mp: MaxPool2D =>
-            BandTiling.minBandWords(shIn(0), shIn(1), shIn(2), shOut(0), shOut(1), shOut(2), mp.poolSize, mp.stride, 0, macK, wordBytes, axiBytes, inRowOv)
-          case ap: AvgPool2D =>
-            val isGap = shIn.length == 3 && shOut.length == 3 &&
-              shOut(0) == 1 && shOut(1) == 1 && ap.poolSize == shIn(0) && ap.poolSize == shIn(1) &&
-              !isFloat && elemBits == 8 && wordBytes == 4 && !(inNode == 0 && inDense)
-            if (isGap) {
-              val cc = (shOut(2) + macK - 1) / macK
-              Some(cc * macK + 2 * cc)
-            } else {
-              BandTiling.minBandWords(shIn(0), shIn(1), shIn(2), shOut(0), shOut(1), shOut(2), ap.poolSize, ap.stride, 0, macK, wordBytes, axiBytes, inRowOv)
-            }
-          case cc: Concat =>
-            val shA = nodeShapes(inNodes(0))
-            val shB = nodeShapes(inNodes(1))
-            val effAxis = if (cc.axis < 0) shA.length + cc.axis else cc.axis
-            val ccA = (shA.last + macK - 1) / macK
-            val ccB = (shB.last + macK - 1) / macK
-            val ccO = (shOut.last + macK - 1) / macK
-            if (effAxis != 0 && BandTiling.concatRowAligned(ccA, ccB, ccO, wordBytes, axiBytes)) {
-              Some(ccA + ccB + ccO)
-            } else None
-          case _ => None
-        }
+        val inNodes   = layerInputs(idx)
+        val shOut     = nodeShapes(idx + 1)
+        val fullInOut = fullLayerWords(spec, inNodes, nodeShapes, shOut, macK)
+        val bandOpt   = minBandWordsForLayer(spec, inNodes, nodeShapes, shOut, inDense, inDenseAlgn, isFloat, elemBits, macK, wordBytes, axiBytes)
         bandOpt.map(_ min fullInOut).getOrElse(fullInOut)
     }.foldLeft(minInput max minOut)(_ max _)
     budgetWords max minLayer
