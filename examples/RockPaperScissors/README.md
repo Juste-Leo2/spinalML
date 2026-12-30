@@ -53,7 +53,7 @@ Press `R` (or pass `--record-mp4`) to record `demo.mp4`. Omit `--fpga COM4` to r
 ## Rebuild From `rps_int8.onnx`
 
 ```bash
-python cli/main.py import examples/RockPaperScissors/rps_int8.onnx -o out/rps --calib calib_rps.npy --pack --package examples.RockPaperScissors --board tang-primer-20k-ddr3
+python cli/main.py import examples/RockPaperScissors/rps_int8.onnx -o out/rps --pack --package examples.RockPaperScissors --board tang-primer-20k-ddr3
 ```
 
 ```bash

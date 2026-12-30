@@ -282,6 +282,7 @@ if req["out_dir"]:
                 layer_parents=cg.layer_parents,
                 layer_qparams=cg.layer_qparams,
             )
+            first_in_scale = q_layers[min(q_layers.keys())].in_scale
             last_out_scale = q_layers[max(q_layers.keys())].out_scale
             p_json, p_raw = write_folded_params_raw(
                 out_dir=out_d,
@@ -289,7 +290,7 @@ if req["out_dir"]:
                 input_shape=cg.input_shape,
                 output_shape=cg.output_shape,
                 quantized=q_layers,
-                input_scale=eff_in_scale,
+                input_scale=first_in_scale,
                 output_scale=last_out_scale,
             )
             artifacts["params"] = str(p_json)
