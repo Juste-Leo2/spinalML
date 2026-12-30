@@ -6,17 +6,107 @@ import time
 import hashlib
 import subprocess
 from pathlib import Path
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, Tuple
 
 from rich.console import Console
 from rich.panel import Panel
 from rich.text import Text
 
-from .config import CLI_DIR, TOOLS_DIR, get_bin_path, get_project_root
+from .config import CLI_DIR, TOOLS_DIR, get_bin_path, get_project_root, load_config
 from .board import load_board_config
 from .build_runner import get_eda_env
+from .installer import ensure_wdi_simple
+from .usb_driver import (
+    ERROR_CANCELLED,
+    check_winusb_needed,
+    get_windows_usb_services,
+    install_winusb_elevated,
+    parse_usb_id,
+)
 
 console = Console()
+
+
+def _run_programmer_streaming(cmd: list[str], cwd: Path, env: dict) -> Tuple[int, str]:
+    """Runs the programmer, streaming stdout/stderr live while capturing text for diagnostics."""
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+    )
+    lines: list[str] = []
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+        lines.append(line)
+    proc.wait()
+    return proc.returncode, "".join(lines)
+
+
+def _try_auto_install_winusb(flash_cfg: Dict[str, Any]) -> bool:
+    """Attempts to install WinUSB on the board's JTAG interface (MI_00) on Windows."""
+    vid = parse_usb_id(flash_cfg.get("usb_vid", "0x0403"))
+    pid = parse_usb_id(flash_cfg.get("usb_pid", "0x6010"))
+    interface = int(flash_cfg.get("usb_interface", 0))
+
+    needed, reason = check_winusb_needed(vid, pid, interface)
+    if not needed:
+        if reason == "device_not_connected":
+            console.print(
+                f"[yellow]USB device {vid:04X}:{pid:04X} (Interface {interface}) is not currently connected; "
+                "check that the board USB cable is plugged in.[/yellow]"
+            )
+        return False
+
+    console.print(
+        f"\n[bold yellow]Windows USB driver fix:[/bold yellow] "
+        f"device [cyan]{vid:04X}:{pid:04X} (Interface {interface})[/cyan] is not bound to [green]WinUSB[/green] "
+        f"({reason})."
+    )
+    console.print(
+        "[dim]Only Interface 0 (JTAG) will be switched to WinUSB; Interface 1 (UART COM port) stays untouched.[/dim]"
+    )
+
+    try:
+        cfg = load_config()
+        wdi_exe = ensure_wdi_simple(cfg, console=console)
+        with console.status("[cyan]Installing WinUSB driver (approve the Windows UAC prompt)...[/cyan]"):
+            rc = install_winusb_elevated(
+                wdi_exe,
+                vid=vid,
+                pid=pid,
+                interface=interface,
+                desc=f"JTAG Debugger (Interface {interface})",
+                rescan_first=(reason == "interface_missing"),
+            )
+    except Exception as e:
+        console.print(f"[bold red]Automatic WinUSB install failed:[/bold red] {e}")
+        return False
+
+    if rc == ERROR_CANCELLED:
+        console.print("[yellow]Driver installation cancelled by user (UAC prompt declined).[/yellow]")
+        return False
+
+    # Wait briefly for Windows PnP to finish binding the new WinUSB driver.
+    time.sleep(1.0)
+    services = get_windows_usb_services(vid, pid, interface)
+    if rc == 0 or (services and all(s.lower() == "winusb" for s in services)):
+        console.print(f"[bold green][✓] WinUSB installed on {vid:04X}:{pid:04X} (Interface {interface})![/bold green]")
+        return True
+
+    console.print(
+        f"[bold red][✗] wdi-simple.exe exited with code {rc} "
+        f"(active service: {', '.join(services) or '<none>'}).[/bold red]"
+    )
+    return False
+
 
 def run_flash(
     bitstream: Optional[Path] = None,
@@ -29,9 +119,10 @@ def run_flash(
     - Auto-resolves bitstream from hw_build/<board>/<bitstream_name> if not specified.
     - Default mode is SRAM (fast volatile, -m).
     - Optional mode is Flash (SPI non-volatile, -f).
+    - On Windows, if openFPGALoader fails and the target JTAG interface isn't bound to WinUSB,
+      automatically runs wdi-simple.exe (via UAC) and retries once.
     """
     project_root = get_project_root()
-
 
     # 1. Load board configuration
     try:
@@ -121,16 +212,26 @@ def run_flash(
 
     try:
         console.print(f"[bold yellow]Connecting to probe and flashing {target_bitstream.name}...[/bold yellow]")
-        result = subprocess.run(cmd, cwd=str(project_root), env=eda_env)
+        returncode, _output = _run_programmer_streaming(cmd, cwd=project_root, env=eda_env)
+
+        if returncode != 0 and os.name == "nt" and prog_tool.lower() == "openfpgaloader":
+            if _try_auto_install_winusb(flash_cfg):
+                console.print(f"\n[bold yellow]Retrying flash of {target_bitstream.name}...[/bold yellow]")
+                t0 = time.time()
+                returncode, _output = _run_programmer_streaming(cmd, cwd=project_root, env=eda_env)
+
         elapsed = time.time() - t0
 
-        if result.returncode == 0:
+        if returncode == 0:
             console.print(f"\n[bold green][✓] FPGA configured successfully in {elapsed:.1f}s! Board is live.[/bold green]")
             return 0
         else:
-            console.print(f"\n[bold red][✗] Programming failed with returncode {result.returncode}.[/bold red]")
-            console.print("[yellow]Hint: Ensure your board USB cable is connected and probe permissions/drivers are installed.[/yellow]")
-            return result.returncode
+            console.print(f"\n[bold red][✗] Programming failed with returncode {returncode}.[/bold red]")
+            if os.name == "nt":
+                console.print("[yellow]Hint: Ensure your board USB cable is connected. If WinUSB setup failed, you can also use Zadig manually on Interface 0.[/yellow]")
+            else:
+                console.print("[yellow]Hint: Ensure your board USB cable is connected and udev permissions are installed.[/yellow]")
+            return returncode
     except KeyboardInterrupt:
         console.print("\n[yellow]Programming interrupted by user.[/yellow]")
         return 130

@@ -155,7 +155,10 @@ def load_board_config(board_name_or_path: str) -> Dict[str, Any]:
         },
         "flash": {
             "programmer": raw_flash.get("programmer", "openFPGALoader"),
-            "board_target": raw_flash.get("board_target", target_file.stem.replace("-", ""))
+            "board_target": raw_flash.get("board_target", target_file.stem.replace("-", "")),
+            "usb_vid": raw_flash.get("usb_vid", "0x0403"),
+            "usb_pid": raw_flash.get("usb_pid", "0x6010"),
+            "usb_interface": int(raw_flash.get("usb_interface", 0)),
         },
         "limits": {
             "lut": int(raw_limits.get("lut", 0)),

@@ -120,6 +120,13 @@ def get_uv_url(config: dict) -> str:
         raise ValueError(f"No uv build found for {os_arch}")
     return urls[os_arch]
 
+def get_wdi_simple_url(config: dict) -> str:
+    os_arch = get_os_arch()
+    urls = config["tools"].get("wdi-simple", {})
+    if os_arch not in urls:
+        raise ValueError(f"No wdi-simple build found for {os_arch}")
+    return urls[os_arch]
+
 def get_bin_path(tool_name: str) -> Path:
     """Returns the absolute path to a tool's executable."""
     import shutil
