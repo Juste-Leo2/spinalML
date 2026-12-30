@@ -14,7 +14,7 @@ from typing import Optional
 from rich.console import Console
 
 from ..board import load_board_config
-from ..config import CLI_DIR, get_active_framework_root, get_bin_path
+from ..config import CLI_DIR, DEFAULT_DDR_BOARD, get_active_framework_root, get_bin_path
 from ..pyenv import ensure_package_group
 from .env import setup_tool_env
 
@@ -159,7 +159,7 @@ def run_onnx_import(
     calib_path: Optional[Path] = None,
     dump_weights: bool = False,
     pack: bool = False,
-    board: str = "tang-primer-20k-ddr3",
+    board: str = DEFAULT_DDR_BOARD,
     baud: Optional[int] = None,
     as_json: bool = False,
     catalog: bool = False,

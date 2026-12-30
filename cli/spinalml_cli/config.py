@@ -12,6 +12,9 @@ BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).parent.parent.resolve(
 CLI_DIR = Path(__file__).parent.parent.resolve()
 TOOLS_DIR = Path.home() / ".spinalml_tools"
 
+DEFAULT_BOARD = "tang-primer-20k"
+DEFAULT_DDR_BOARD = "tang-primer-20k-ddr3"
+
 def get_project_root() -> Path:
     """
     Returns the active project/workspace root directory.

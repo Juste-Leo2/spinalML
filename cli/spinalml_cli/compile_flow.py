@@ -21,7 +21,7 @@ import typer
 from typer.models import ArgumentInfo, OptionInfo
 
 from .board import detect_model_parameters, load_board_config, parse_frequency
-from .config import get_active_framework_root, get_project_root
+from .config import DEFAULT_BOARD, get_active_framework_root, get_project_root
 
 
 def _unwrap(val, default=None):
@@ -54,7 +54,7 @@ def unwrap_options(file, out, chain, soc, board, clk, baud, out_count,
         "out": _unwrap(out, Path("rtl")),
         "chain": _unwrap(chain, True),
         "soc": _unwrap(soc, False),
-        "board": _unwrap(board, "tang-primer-20k"),
+        "board": _unwrap(board, DEFAULT_BOARD),
         "clk": _unwrap(clk, None),
         "baud": _unwrap(baud, None),
         "out_count": _unwrap(out_count, None),

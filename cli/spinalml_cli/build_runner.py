@@ -18,7 +18,7 @@ from rich.live import Live
 from rich.spinner import Spinner
 from rich.text import Text
 
-from .config import CLI_DIR, TOOLS_DIR, get_bin_path, get_project_root
+from .config import CLI_DIR, DEFAULT_BOARD, TOOLS_DIR, get_bin_path, get_project_root
 from .board import load_board_config, resolve_constraints_file, parse_frequency
 from .patches import apply_toolchain_patches
 
@@ -934,7 +934,7 @@ def _execute_bitstream_packing(
 def run_build(
     src: Optional[Path] = None,
     out_dir: Optional[Path] = None,
-    board: str = "tang-primer-20k",
+    board: str = DEFAULT_BOARD,
     cst_override: Optional[Path] = None,
     top_name: Optional[str] = None,
     synth_only: bool = False,

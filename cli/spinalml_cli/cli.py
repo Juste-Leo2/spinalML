@@ -8,7 +8,7 @@ import typer.core
 from typing import List, Optional
 from pathlib import Path
 
-from .config import load_config, get_bin_path, get_project_root, get_active_framework_root
+from .config import DEFAULT_BOARD, DEFAULT_DDR_BOARD, load_config, get_bin_path, get_project_root, get_active_framework_root
 from .installer import ensure_initial_setup, setup_tools
 from .compile_flow import resolve_rounding as _resolve_rounding
 
@@ -211,7 +211,7 @@ def compile(
     out: Path = typer.Option(Path("rtl"), "-o", "--out", help="Output directory for generated Verilog files [default: rtl]"),
     chain: bool = typer.Option(True, "--chain/--no-chain", help="Generate supplementary UART chain Verilog files (UartRx, UartTx, UartBridge, AxiReadMem)"),
     soc: bool = typer.Option(False, "--soc/--no-soc", help="Generate complete turnkey UartSoC top-level wrapping the accelerator"),
-    board: str = typer.Option("tang-primer-20k", "--board", help="Target FPGA board profile from boards/*.json [default: tang-primer-20k]"),
+    board: str = typer.Option(DEFAULT_BOARD, "--board", help=f"Target FPGA board profile from boards/*.json [default: {DEFAULT_BOARD}]"),
     clk: Optional[str] = typer.Option(None, "--clk", help="Clock frequency override (e.g. '27MHz', '50MHz', '100MHz')"),
     baud: Optional[int] = typer.Option(None, "--baud", help="UART baudrate override (default: from board or 115200)"),
     out_count: Optional[int] = typer.Option(None, "--out-count", help="Number of output stream bytes/logits (auto-detected from model if omitted)"),
@@ -683,7 +683,7 @@ def import_onnx(
     calib: Optional[Path] = typer.Option(None, "--calib", help="Optional .npy calibration samples for ORT activation-range PTQ"),
     dump_weights: bool = typer.Option(False, "--dump-weights", help="Also write raw FP32 weights as <model>.weights.npz for Python inspection"),
     pack: bool = typer.Option(False, "--pack", help="Invoke Scala FoldedWeightPacker to emit weights.bin + config.json"),
-    board: str = typer.Option("tang-primer-20k-ddr3", "--board", help="Target board recorded in config.json when --pack is used"),
+    board: str = typer.Option(DEFAULT_DDR_BOARD, "--board", help="Target board recorded in config.json when --pack is used"),
     baud: Optional[int] = typer.Option(None, "--baud", help="UART baudrate recorded in config.json when --pack is used (default: board baud_rate or 115200)"),
     as_json: bool = typer.Option(False, "--json", help="Print report or catalog as JSON"),
     catalog: bool = typer.Option(False, "--catalog", help="Show SpinalML coverage against all ONNX schemas installed in the managed env"),
@@ -719,7 +719,7 @@ def import_onnx(
 def build(
     src: Optional[Path] = typer.Argument(None, help="Source Verilog directory, single .v file, or .scala model [default: rtl/]"),
     out: Optional[Path] = typer.Option(None, "-o", "--out", help="Output directory for build artifacts [default: hw_build/<board>/]"),
-    board: str = typer.Option("tang-primer-20k", "--board", help="Target FPGA board profile from boards/*.json"),
+    board: str = typer.Option(DEFAULT_BOARD, "--board", help="Target FPGA board profile from boards/*.json"),
     cst: Optional[Path] = typer.Option(None, "--cst", "--constraints", help="Custom physical constraints file override (.cst)"),
     top: Optional[str] = typer.Option(None, "--top", help="Top-level module name (auto-detected if omitted: UartSoC, top)"),
     synth_only: bool = typer.Option(False, "--synth-only", "--yosys", help="Stop after Yosys synthesis (quick resource check)"),
@@ -763,7 +763,7 @@ def build(
 @app.command()
 def flash(
     bitstream: Optional[Path] = typer.Argument(None, help="Path to bitstream (.fs, .bit). If omitted, auto-detected in hw_build/<board>/"),
-    board: str = typer.Option("tang-primer-20k", "--board", help="Target FPGA board profile from boards/*.json"),
+    board: str = typer.Option(DEFAULT_BOARD, "--board", help="Target FPGA board profile from boards/*.json"),
     sram: bool = typer.Option(True, "--sram/--no-sram", help="Flash to volatile SRAM (fast load, ~1s) [default: true]"),
     flash_mem: bool = typer.Option(False, "--flash", help="Flash to non-volatile on-board SPI flash memory")
 ):

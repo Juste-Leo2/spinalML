@@ -13,7 +13,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.text import Text
 
-from .config import CLI_DIR, TOOLS_DIR, get_bin_path, get_project_root, load_config
+from .config import CLI_DIR, DEFAULT_BOARD, TOOLS_DIR, get_bin_path, get_project_root, load_config
 from .board import load_board_config
 from .build_runner import get_eda_env
 from .installer import ensure_wdi_simple
@@ -56,11 +56,20 @@ def _run_programmer_streaming(cmd: list[str], cwd: Path, env: dict) -> Tuple[int
     return proc.returncode, "".join(lines)
 
 
+def _resolve_flash_usb_ids(flash_cfg: Dict[str, Any]) -> Optional[Tuple[int, int, int]]:
+    vid_raw = flash_cfg.get("usb_vid")
+    pid_raw = flash_cfg.get("usb_pid")
+    if not vid_raw or not pid_raw:
+        return None
+    return parse_usb_id(vid_raw), parse_usb_id(pid_raw), int(flash_cfg.get("usb_interface", 0))
+
+
 def _try_auto_install_winusb(flash_cfg: Dict[str, Any]) -> bool:
     """Attempts to install WinUSB on the board's JTAG interface (MI_00) on Windows."""
-    vid = parse_usb_id(flash_cfg.get("usb_vid", "0x0403"))
-    pid = parse_usb_id(flash_cfg.get("usb_pid", "0x6010"))
-    interface = int(flash_cfg.get("usb_interface", 0))
+    ids = _resolve_flash_usb_ids(flash_cfg)
+    if ids is None:
+        return False
+    vid, pid, interface = ids
 
     needed, reason = check_winusb_needed(vid, pid, interface)
     if not needed:
@@ -119,8 +128,10 @@ def _try_auto_install_linux_udev(flash_cfg: Dict[str, Any], output: str) -> bool
     if not is_linux_usb_permission_error(output):
         return False
 
-    vid = parse_usb_id(flash_cfg.get("usb_vid", "0x0403"))
-    pid = parse_usb_id(flash_cfg.get("usb_pid", "0x6010"))
+    ids = _resolve_flash_usb_ids(flash_cfg)
+    if ids is None:
+        return False
+    vid, pid, _interface = ids
 
     if has_linux_udev_rule(vid, pid):
         console.print(
@@ -168,7 +179,7 @@ def _try_auto_install_linux_udev(flash_cfg: Dict[str, Any], output: str) -> bool
 
 def run_flash(
     bitstream: Optional[Path] = None,
-    board: str = "tang-primer-20k",
+    board: str = DEFAULT_BOARD,
     sram: bool = True,
     flash_mem: bool = False
 ) -> int:
