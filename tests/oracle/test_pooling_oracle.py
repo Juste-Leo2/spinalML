@@ -12,15 +12,20 @@ MAXPOOL2D_CASES = load_oracle_cases("maxpool2d")
 AVGPOOL2D_CASES = load_oracle_cases("avgpool2d")
 
 
-def _rne_div_pow2(acc: torch.Tensor, shift: int, dtype_name: str) -> torch.Tensor:
-    if shift == 0:
+def _rne_div_const(acc: torch.Tensor, denom: int, dtype_name: str) -> torch.Tensor:
+    if denom == 1:
         out = acc
-    else:
-        denom = 1 << shift
+    elif (denom & (denom - 1)) == 0:
+        shift = int(math.log2(denom))
         q = torch.div(acc, denom, rounding_mode="floor")
         rem = acc - q * denom
         half = 1 << (shift - 1)
         round_up = (rem > half) | ((rem == half) & ((q & 1) != 0))
+        out = torch.where(round_up, q + 1, q)
+    else:
+        q = torch.div(acc, denom, rounding_mode="floor")
+        rem = acc - q * denom
+        round_up = (2 * rem > denom) | ((2 * rem == denom) & ((q & 1) != 0))
         out = torch.where(round_up, q + 1, q)
     width, signed = INT_SPECS[dtype_name]
     if signed:
@@ -67,13 +72,12 @@ def test_avgpool1d_matches_pytorch(case):
     dtype_name = case["dtype"]
     p = case["params"]
     k, stride = int(p["K"]), int(p["stride"])
-    shift = int(math.log2(k))
     a = decode_tensor(case["inputs"]["a"], dtype_name)  # [L, C]
     rtl_c = decode_tensor(case["outputs"]["c"], dtype_name)
 
     if dtype_name in INT_SPECS:
         wins = a.to(torch.int64).unfold(0, k, stride)  # [L_out, C, K]
-        ref = _rne_div_pow2(wins.sum(dim=-1), shift, dtype_name)
+        ref = _rne_div_const(wins.sum(dim=-1), k, dtype_name)
         assert_oracle_match(
             case["case_id"], rtl_c, ref, dtype_name,
             max_ulp=0, atol=0.0, op_name=case["op"], seed=case.get("seed"),
@@ -118,13 +122,12 @@ def test_avgpool2d_matches_pytorch(case):
     dtype_name = case["dtype"]
     p = case["params"]
     k, stride = int(p["K"]), int(p["stride"])
-    shift = int(math.log2(k * k))
     a = decode_tensor(case["inputs"]["a"], dtype_name)  # [H, W, C]
     rtl_c = decode_tensor(case["outputs"]["c"], dtype_name)
 
     if dtype_name in INT_SPECS:
         wins = a.to(torch.int64).unfold(0, k, stride).unfold(1, k, stride)  # [H_out, W_out, C, K, K]
-        ref = _rne_div_pow2(wins.sum(dim=(-2, -1)), shift, dtype_name)
+        ref = _rne_div_const(wins.sum(dim=(-2, -1)), k * k, dtype_name)
         assert_oracle_match(
             case["case_id"], rtl_c, ref, dtype_name,
             max_ulp=0, atol=0.0, op_name=case["op"], seed=case.get("seed"),

@@ -142,7 +142,10 @@ object PoolingOracle {
       OracleSpec("avgpool1d_i8_l8c4_k4s2", "avgpool1d", cfg => runPool1D(cfg, "avgpool1d_i8_l8c4_k4s2", "avgpool1d", "I8", 8, 4, 4, 2)),
       OracleSpec("avgpool1d_fp8_e4m3_l6c1_k2s1", "avgpool1d", cfg => runPool1D(cfg, "avgpool1d_fp8_e4m3_l6c1_k2s1", "avgpool1d", "FP8_E4M3", 6, 1, 2, 1)),
       OracleSpec("avgpool1d_fp8_e4m3_l7c3_k2s2_res", "avgpool1d", cfg => runPool1D(cfg, "avgpool1d_fp8_e4m3_l7c3_k2s2_res", "avgpool1d", "FP8_E4M3", 7, 3, 2, 2)),
-      OracleSpec("avgpool1d_fp8_e4m3_l8c4_k4s2", "avgpool1d", cfg => runPool1D(cfg, "avgpool1d_fp8_e4m3_l8c4_k4s2", "avgpool1d", "FP8_E4M3", 8, 4, 4, 2))
+      OracleSpec("avgpool1d_fp8_e4m3_l8c4_k4s2", "avgpool1d", cfg => runPool1D(cfg, "avgpool1d_fp8_e4m3_l8c4_k4s2", "avgpool1d", "FP8_E4M3", 8, 4, 4, 2)),
+      OracleSpec("avgpool1d_i8_l7c2_k3s1", "avgpool1d", cfg => runPool1D(cfg, "avgpool1d_i8_l7c2_k3s1", "avgpool1d", "I8", 7, 2, 3, 1)),
+      OracleSpec("avgpool1d_u8_l7c2_k3s1", "avgpool1d", cfg => runPool1D(cfg, "avgpool1d_u8_l7c2_k3s1", "avgpool1d", "U8", 7, 2, 3, 1)),
+      OracleSpec("avgpool1d_bf16_l7c2_k3s1", "avgpool1d", cfg => runPool1D(cfg, "avgpool1d_bf16_l7c2_k3s1", "avgpool1d", "BF16", 7, 2, 3, 1))
     )
 
   private val maxPool2DSpecs: Seq[OracleSpec] =
@@ -162,7 +165,10 @@ object PoolingOracle {
       OracleSpec("avgpool2d_i8_4x4c1_k2s1", "avgpool2d", cfg => runPool2D(cfg, "avgpool2d_i8_4x4c1_k2s1", "avgpool2d", "I8", 4, 4, 1, 2, 1)),
       OracleSpec("avgpool2d_i8_5x5c2_k2s2_res", "avgpool2d", cfg => runPool2D(cfg, "avgpool2d_i8_5x5c2_k2s2_res", "avgpool2d", "I8", 5, 5, 2, 2, 2)),
       OracleSpec("avgpool2d_fp8_e4m3_4x4c1_k2s1", "avgpool2d", cfg => runPool2D(cfg, "avgpool2d_fp8_e4m3_4x4c1_k2s1", "avgpool2d", "FP8_E4M3", 4, 4, 1, 2, 1)),
-      OracleSpec("avgpool2d_fp8_e4m3_5x5c2_k2s2_res", "avgpool2d", cfg => runPool2D(cfg, "avgpool2d_fp8_e4m3_5x5c2_k2s2_res", "avgpool2d", "FP8_E4M3", 5, 5, 2, 2, 2))
+      OracleSpec("avgpool2d_fp8_e4m3_5x5c2_k2s2_res", "avgpool2d", cfg => runPool2D(cfg, "avgpool2d_fp8_e4m3_5x5c2_k2s2_res", "avgpool2d", "FP8_E4M3", 5, 5, 2, 2, 2)),
+      OracleSpec("avgpool2d_i8_5x5c2_k3s1", "avgpool2d", cfg => runPool2D(cfg, "avgpool2d_i8_5x5c2_k3s1", "avgpool2d", "I8", 5, 5, 2, 3, 1)),
+      OracleSpec("avgpool2d_u8_5x5c2_k3s1", "avgpool2d", cfg => runPool2D(cfg, "avgpool2d_u8_5x5c2_k3s1", "avgpool2d", "U8", 5, 5, 2, 3, 1)),
+      OracleSpec("avgpool2d_bf16_5x5c2_k3s1", "avgpool2d", cfg => runPool2D(cfg, "avgpool2d_bf16_5x5c2_k3s1", "avgpool2d", "BF16", 5, 5, 2, 3, 1))
     )
 
   val specs: Seq[OracleSpec] = maxPool1DSpecs ++ avgPool1DSpecs ++ maxPool2DSpecs ++ avgPool2DSpecs

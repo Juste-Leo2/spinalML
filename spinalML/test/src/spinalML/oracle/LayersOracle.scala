@@ -588,6 +588,8 @@ object LayersOracle {
     OracleSpec("layernorm_fp8_e4m3_c8l2", "layernorm", cfg => runLayerNormFloat(cfg, "layernorm_fp8_e4m3_c8l2", "FP8_E4M3", 4, 3, () => FP8_E4M3(), 2, 8)),
     OracleSpec("layernorm_bf16_c2l4", "layernorm", cfg => runLayerNormFloat(cfg, "layernorm_bf16_c2l4", "BF16", 8, 7, () => BF16(), 4, 2)),
     OracleSpec("layernorm_bf16_c8l2", "layernorm", cfg => runLayerNormFloat(cfg, "layernorm_bf16_c8l2", "BF16", 8, 7, () => BF16(), 2, 8)),
+    OracleSpec("layernorm_bf16_c6l2", "layernorm", cfg => runLayerNormFloat(cfg, "layernorm_bf16_c6l2", "BF16", 8, 7, () => BF16(), 2, 6)),
+    OracleSpec("layernorm_fp8_e4m3_c3l2", "layernorm", cfg => runLayerNormFloat(cfg, "layernorm_fp8_e4m3_c3l2", "FP8_E4M3", 4, 3, () => FP8_E4M3(), 2, 3)),
     OracleSpec("layernorm_i8_c4l3", "layernorm", cfg => runLayerNormIntUnitVar(cfg, "layernorm_i8_c4l3", "I8", 8, true, () => HardType(I8()), 3, 4)),
     OracleSpec("layernorm_i16_c4l3", "layernorm", cfg => runLayerNormIntUnitVar(cfg, "layernorm_i16_c4l3", "I16", 16, true, () => HardType(I16()), 3, 4))
   )
