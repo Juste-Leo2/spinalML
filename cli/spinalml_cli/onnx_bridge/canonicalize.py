@@ -723,18 +723,49 @@ CANONICALIZE_RULES: List[CanonicalizeRule] = [
 ]
 
 
+def _collect_referenced_names(graph: SpinalIrGraph) -> set:
+    refs: set = {out.name for out in graph.outputs if out.name}
+    for node in graph.nodes:
+        for inp in node.inputs:
+            if inp:
+                refs.add(inp)
+        for sg in node.subgraphs:
+            refs.update(_collect_referenced_names(sg))
+    return refs
+
+
+def _prune_unused_initializers(graph: SpinalIrGraph, weights: Dict[str, np.ndarray]) -> int:
+    refs = _collect_referenced_names(graph)
+    io_names = {t.name for t in graph.inputs} | {t.name for t in graph.outputs}
+    kept: List[SpinalIrTensor] = []
+    removed = 0
+    for init in graph.initializers:
+        if init.name in refs:
+            kept.append(init)
+            continue
+        removed += 1
+        weights.pop(init.name, None)
+        if init.name not in io_names:
+            graph.value_shapes.pop(init.name, None)
+            graph.value_dtypes.pop(init.name, None)
+    if removed:
+        graph.initializers = kept
+    return removed
+
+
 def canonicalize_graph(
     graph: SpinalIrGraph,
     weights: Optional[Dict[str, np.ndarray]] = None,
     rules: Optional[List[CanonicalizeRule]] = None,
-    max_iterations: int = 64,
+    max_iterations: Optional[int] = None,
 ) -> CanonicalizeResult:
     """Apply canonicalization rules until fixed point (in-place on `graph` and `weights`)."""
     active_rules = rules if rules is not None else CANONICALIZE_RULES
     w_dict = weights if weights is not None else {}
+    eff_max = max(256, 8 * len(graph.nodes)) if max_iterations is None else max_iterations
     res = CanonicalizeResult()
 
-    for it in range(1, max_iterations + 1):
+    for it in range(1, eff_max + 1):
         changed_any = False
         for rule in active_rules:
             changed, msgs = rule.apply(graph, w_dict)
@@ -746,6 +777,7 @@ def canonicalize_graph(
         if not changed_any:
             break
     else:
-        res.warnings.append(f"canonicalize_graph hit max_iterations={max_iterations}")
+        res.warnings.append(f"canonicalize_graph hit max_iterations={eff_max}")
 
+    _prune_unused_initializers(graph, w_dict)
     return res
