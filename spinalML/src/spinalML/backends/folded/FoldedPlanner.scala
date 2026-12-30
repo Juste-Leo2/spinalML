@@ -492,6 +492,14 @@ object FoldedPlanner {
       None
     }
 
+    def concatRowAligned(cChunksA: Int, cChunksB: Int, cChunksOut: Int, wordBytes: Int, axiBytes: Int): Boolean = {
+      val aB = cChunksA * wordBytes
+      val bB = cChunksB * wordBytes
+      val oB = cChunksOut * wordBytes
+      if (wordBytes % 4 == 0) (aB % 4 == 0) && (bB % 4 == 0) && (oB % 4 == 0)
+      else (aB % axiBytes == 0) && (bB % axiBytes == 0) && (oB % axiBytes == 0)
+    }
+
     def minBandWords(
       hIn: Int, wIn: Int, inC: Int, hOut: Int, wOut: Int, outC: Int,
       kH: Int, strideH: Int, padTop: Int, macK: Int, wordBytes: Int, axiBytes: Int
@@ -635,45 +643,7 @@ object FoldedPlanner {
           passes += VpuAluPassDesc(VecAluOp.Add, nodeWordAddrs(a), nodeWordAddrs(b), dstB, shapeToSramWords(outShape, macK), outShape.product, 0)
           nodeWordAddrs(outNodeId) = dstB; arena.releaseDead(idx); idx + 1
         case cc: Concat =>
-          val a = inNodes(0)
-          val b = inNodes(1)
-          val shA = nodeShapes(a)
-          val shB = nodeShapes(b)
-          val effAxis = if (cc.axis < 0) shA.length + cc.axis else cc.axis
-          ensureLoaded(a, Set(b))
-          ensureLoaded(b, Set(a))
-          val dstB = allocDst(shapeToSramWords(outShape, macK), outNodeId, Set(a, b))
-          if (effAxis == 0) {
-            passes += ConcatPassDesc(
-              isChannelAxis = false,
-              srcABaseWord = nodeWordAddrs(a),
-              srcBBaseWord = nodeWordAddrs(b),
-              dstBaseWord = dstB,
-              countA = shapeToSramWords(shA, macK),
-              countB = shapeToSramWords(shB, macK),
-              cChunksA = 1,
-              chA = 1,
-              chB = 1
-            )
-          } else {
-            val numRows = if (shA.length >= 2) shA.dropRight(1).product else 1
-            val chA = shA.last
-            val chB = shB.last
-            val cChunksA = (chA + macK - 1) / macK
-            val cChunksB = (chB + macK - 1) / macK
-            passes += ConcatPassDesc(
-              isChannelAxis = true,
-              srcABaseWord = nodeWordAddrs(a),
-              srcBBaseWord = nodeWordAddrs(b),
-              dstBaseWord = dstB,
-              countA = numRows,
-              countB = cChunksB,
-              cChunksA = cChunksA,
-              chA = chA,
-              chB = chB
-            )
-          }
-          nodeWordAddrs(outNodeId) = dstB; arena.releaseDead(idx); idx + 1
+          emitConcat(idx, inNodes(0), inNodes(1), outNodeId, cc, outShape); idx + 1
         case lr: LeakyReLU =>
           ensureLoaded(inNode, Set.empty)
           emitUnaryAlu(idx, inNode, outNodeId, outShape, VecAluOp.LeakyRelu, lr.shift); idx + 1
@@ -695,6 +665,79 @@ object FoldedPlanner {
           emitRowNorm(idx, inNode, outNodeId, inShape, outShape, isLayerNorm = true, ln.features); idx + 1
         case other =>
           throw new IllegalArgumentException(s"FoldedPlanner: unsupported LayerSpec ${other.getClass.getSimpleName}")
+      }
+    }
+
+    private def emitConcat(idx: Int, a: Int, b: Int, outNodeId: Int, cc: Concat, outShape: Seq[Int]): Unit = {
+      val shA = nodeShapes(a)
+      val shB = nodeShapes(b)
+      val effAxis = if (cc.axis < 0) shA.length + cc.axis else cc.axis
+      val inAWords = shapeToSramWords(shA, macK)
+      val inBWords = shapeToSramWords(shB, macK)
+      val outWords = shapeToSramWords(outShape, macK)
+      if (effAxis == 0) {
+        ensureLoaded(a, Set(b))
+        ensureLoaded(b, Set(a))
+        val dstB = allocDst(outWords, outNodeId, Set(a, b))
+        passes += ConcatPassDesc(false, nodeWordAddrs(a), nodeWordAddrs(b), dstB, inAWords, inBWords, 1, 1, 1)
+        nodeWordAddrs(outNodeId) = dstB
+        arena.releaseDead(idx)
+        return
+      }
+
+      val numRows    = if (shA.length >= 2) shA.dropRight(1).product else 1
+      val chA        = shA.last
+      val chB        = shB.last
+      val chOut      = outShape.last
+      val cChunksA   = (chA + macK - 1) / macK
+      val cChunksB   = (chB + macK - 1) / macK
+      val cChunksOut = (chOut + macK - 1) / macK
+      val canTile    = engineCfg.spatialTiling && (inAWords + inBWords + outWords > sramAWords) &&
+        BandTiling.concatRowAligned(cChunksA, cChunksB, cChunksOut, wordBytes, axiBytes)
+
+      if (!canTile) {
+        ensureLoaded(a, Set(b))
+        ensureLoaded(b, Set(a))
+        val dstB = allocDst(outWords, outNodeId, Set(a, b))
+        passes += ConcatPassDesc(true, nodeWordAddrs(a), nodeWordAddrs(b), dstB, numRows, cChunksB, cChunksA, chA, chB)
+        nodeWordAddrs(outNodeId) = dstB
+        arena.releaseDead(idx)
+        return
+      }
+
+      arena.evictAll(onEvict)
+      val aUsePrimary = (a == 0) && inputInDdr
+      val bUsePrimary = (b == 0) && inputInDdr
+      val ddrA = if (aUsePrimary) 0 else spilledSlots.getOrElse(a,
+        throw new IllegalStateException(s"Tiled Concat input node $a missing from DDR slots"))._1
+      val ddrB = if (bUsePrimary) 0 else spilledSlots.getOrElse(b,
+        throw new IllegalStateException(s"Tiled Concat input node $b missing from DDR slots"))._1
+      val outDdrOff = spillCursor
+      spillCursor += alignUp(outWords * wordBytes, axiBytes)
+      spillUsed = true
+      spilledSlots(outNodeId) = (outDdrOff, outWords)
+      nodeWordAddrs(outNodeId) = 0
+
+      val rowWordsTot = cChunksA + cChunksB + cChunksOut
+      val rowsPerBand = (sramAWords / rowWordsTot) min numRows
+      require(rowsPerBand >= 1, s"FoldedPlanner: sramAWords=$sramAWords too small for 1 Concat row ($rowWordsTot words)")
+      val rowBytesA   = cChunksA * wordBytes
+      val rowBytesB   = cChunksB * wordBytes
+      val rowBytesOut = cChunksOut * wordBytes
+      var r = 0
+      while (r < numRows) {
+        val br    = (numRows - r) min rowsPerBand
+        val wA    = br * cChunksA
+        val wB    = br * cChunksB
+        val wOut  = br * cChunksOut
+        val aBase = 0
+        val bBase = wA
+        val oBase = wA + wB
+        passes += DmaSpillPassDesc(false, aBase, ddrA + r * rowBytesA, wA, aUsePrimary)
+        passes += DmaSpillPassDesc(false, bBase, ddrB + r * rowBytesB, wB, bUsePrimary)
+        passes += ConcatPassDesc(true, aBase, bBase, oBase, br, cChunksB, cChunksA, chA, chB)
+        passes += DmaSpillPassDesc(true, oBase, outDdrOff + r * rowBytesOut, wOut, false)
+        r += br
       }
     }
 
@@ -1002,6 +1045,16 @@ object FoldedPlanner {
             BandTiling.minBandWords(shIn(0), shIn(1), shIn(2), shOut(0), shOut(1), shOut(2), mp.poolSize, mp.stride, 0, macK, wordBytes, axiBytes)
           case ap: AvgPool2D =>
             BandTiling.minBandWords(shIn(0), shIn(1), shIn(2), shOut(0), shOut(1), shOut(2), ap.poolSize, ap.stride, 0, macK, wordBytes, axiBytes)
+          case cc: Concat =>
+            val shA = nodeShapes(inNodes(0))
+            val shB = nodeShapes(inNodes(1))
+            val effAxis = if (cc.axis < 0) shA.length + cc.axis else cc.axis
+            val ccA = (shA.last + macK - 1) / macK
+            val ccB = (shB.last + macK - 1) / macK
+            val ccO = (shOut.last + macK - 1) / macK
+            if (effAxis != 0 && BandTiling.concatRowAligned(ccA, ccB, ccO, wordBytes, axiBytes)) {
+              Some(ccA + ccB + ccO)
+            } else None
           case _ => None
         }
         bandOpt.map(_ min fullInOut).getOrElse(fullInOut)

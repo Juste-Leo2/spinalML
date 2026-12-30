@@ -425,4 +425,65 @@ class FoldedSpatialTilingTest extends AnyFunSuite {
       timeoutCycles = 250000
     )
   }
+
+  test("Spatial tiling Verilator bit-exact: band-tiled channel-axis Concat stays bounded in SRAM_A") {
+    val axiCfg = Axi4Config(addressWidth = 32, dataWidth = 128, idWidth = 4)
+    val engCfg = EngineConfig.GemmFolded(
+      macN = 4, macK = 4, vecLanes = 1, tileMax = (16, 8, 64),
+      onChipSramBudgetBytes = 1024, // sramAWords = 170w < (12*12*2 + 12*12*2 + 12*12*4 = 1152w)
+      spatialTiling = true,
+      rounding = RoundingMode.Rne
+    )
+    // Fire-like DAG: 12x12x4 -> branchA(Conv 1x1 -> 8ch) + branchB(Conv 1x1 -> 8ch) -> Concat(16ch) -> MaxPool(6x6x16=144w? wait 12/3=4 -> 4x4x16=64w)
+    val graph = DagGraph(Seq(12, 12, 4)) { x =>
+      val a = x.conv2d(outChannels = 8, kernelSize = 1, customWeightType = Some(I4())).relu()
+      val b = x.conv2d(outChannels = 8, kernelSize = 1, customWeightType = Some(I4())).relu()
+      a.concat(b, axis = -1).maxPool2d(poolSize = 3, stride = 3)
+    }
+    val rng = new Random(0xCA7C)
+    val wA  = Seq.fill(8 * 4)(signExtend4(rng.nextInt(16)))
+    val bA  = Seq.fill(8)(rng.nextInt(9) - 4)
+    val mA  = Seq.fill(8)(160)
+    val wB  = Seq.fill(8 * 4)(signExtend4(rng.nextInt(16)))
+    val bB  = Seq.fill(8)(rng.nextInt(9) - 4)
+    val mB  = Seq.fill(8)(150)
+
+    val paramsMap = Map(
+      0 -> FoldedLayerParams(weightsInt = wA, biasesInt = bA, scaleMuls = mA, shift = 9, isW4 = true),
+      2 -> FoldedLayerParams(weightsInt = wB, biasesInt = bB, scaleMuls = mB, shift = 9, isW4 = true)
+    )
+    val plan = FoldedPlanner.planGraph(I8(), graph, paramsMap, engCfg, axiCfg.dataWidth)
+    assert(plan.hwProfile.sramAWords == 170, s"Expected bounded sramA=170w, got ${plan.hwProfile.sramAWords}")
+    val catPasses = plan.passes.collect { case c: ConcatPassDesc => c }
+    assert(catPasses.length >= 4, s"Expected multi-band Concat passes, got ${catPasses.length}")
+    assertPassesInBounds(plan)
+
+    val x = Array.fill(12 * 12 * 4)(rng.nextInt(15) - 7)
+    val yA = conv2dReluRef(x, 12, 12, 4, 8, 1, 0, wA, bA, mA, 9)
+    val yB = conv2dReluRef(x, 12, 12, 4, 8, 1, 0, wB, bB, mB, 9)
+    val yCat = new Array[Int](12 * 12 * 16)
+    for (p <- 0 until 144) {
+      Array.copy(yA, p * 8, yCat, p * 16, 8)
+      Array.copy(yB, p * 8, yCat, p * 16 + 8, 8)
+    }
+    val golden = maxPool2dRef(yCat, 12, 12, 16, 3, 3).map(_.toDouble).toSeq
+
+    val blob    = plan.buildWeightBlob(paramsMap, axiCfg.dataWidth)
+    val memSpec = MemorySpec(capacityBytes = Some(1L << 20), spillBase = Some(0x80000L))
+    val compiled = SimConfig.compile(
+      new Accelerator(
+        dataType = I8(), inputShape = Seq(12, 12, 4), modelGraph = Some(graph),
+        axiConfig = axiCfg, memory = memSpec, engineConfig = engCfg, foldedParams = paramsMap
+      )
+    )
+    UniversalTestHarness.run(
+      compiled = compiled,
+      weightsWords = bytesToWords(blob, 8),
+      imageWords = bytesToWords(x.map(_.toByte), 8),
+      expectedLogits = Some(golden),
+      imgBase = 0x10000L,
+      weightBase = 0x20000L,
+      timeoutCycles = 250000
+    )
+  }
 }
