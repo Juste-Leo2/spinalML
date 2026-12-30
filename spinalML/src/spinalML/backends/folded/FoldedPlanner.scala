@@ -414,12 +414,32 @@ object FoldedPlanner {
         enableRelu = needRelu || !engineCfg.pruneUnusedOps,
         enableZeroPointOut = false, outFmts = Seq(QuantFmt.I8), rounding = engineCfg.rounding
       )
+      // Size ReducePoolUnit non-pow2 divider strictly from passes executed by VectorSfuCore;
+      // streamed GlobalAvgPassDesc runs outside VectorSfuCore with its own constant params.
+      var vpuNonPow2Avg = false
+      var vpuAvgMulBits = 1
+      var vpuAvgShift   = 8
+      for (p <- passes) p match {
+        case ap: Pool2dPassDesc if ap.isAvg =>
+          if (ap.avgMul != BigInt(0)) {
+            vpuNonPow2Avg = true
+            vpuAvgMulBits = vpuAvgMulBits max (ap.avgMul.bitLength max 1)
+          }
+          vpuAvgShift = vpuAvgShift max ap.avgShift
+        case rn: RowNormPassDesc if rn.isLayerNorm =>
+          if (rn.avgMul != BigInt(0)) {
+            vpuNonPow2Avg = true
+            vpuAvgMulBits = vpuAvgMulBits max (rn.avgMul.bitLength max 1)
+          }
+          vpuAvgShift = vpuAvgShift max rn.log2Elems
+        case _ =>
+      }
       val vecCfg = VectorSfuCoreConfig(
         vecLanes = vecLanes, maxRowElems = maxRowElems, maxRows = maxRows max 2, maxLogWindow = maxLogWindow,
         enabledAluOps = effAluOps, enabledSfuFuncs = effSfuFuncs, enabledReduceKinds = effRedOps,
         enableSoftmax = enSoftmax || !engineCfg.pruneUnusedOps,
         enableLayerNorm = enLayerNorm || !engineCfg.pruneUnusedOps,
-        enableNonPow2Avg = needNonPow2Avg, avgMulBits = maxAvgMulBits, maxAvgShift = maxAvgShift,
+        enableNonPow2Avg = vpuNonPow2Avg, avgMulBits = vpuAvgMulBits, maxAvgShift = vpuAvgShift,
         logBase = logBase, rounding = engineCfg.rounding, dspConfig = engineCfg.dspConfig
       )
       FoldedHwProfile(

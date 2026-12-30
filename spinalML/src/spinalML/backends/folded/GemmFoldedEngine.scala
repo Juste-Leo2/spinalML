@@ -1334,8 +1334,9 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
       whenIsActive {
         val isFirst = instrReg.vpuSubOp(0)
         val isLast  = instrReg.vpuSubOp(1)
-        val mulW    = prof.vecCfg.reduceCfg.avgMulW max 1
-        val prodW   = 32 + mulW + 1
+        val gapMulsAll = plan.passes.collect { case g: GlobalAvgPassDesc => g.avgMul }
+        val mulW       = gapMulsAll.map(_.bitLength).foldLeft(prof.vecCfg.reduceCfg.avgMulW)(_ max _) max 1
+        val prodW      = 32 + mulW + 1
         when(poolPhase === 0) {
           when(isFirst) {
             gapAccReg := 0
