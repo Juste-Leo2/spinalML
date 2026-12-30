@@ -155,6 +155,42 @@ def _rule_const_fold_reshape(
     return False, []
 
 
+def _dequantize_array(
+    arr: np.ndarray,
+    scale: np.ndarray,
+    zp: Optional[np.ndarray] = None,
+    axis: int = 1,
+) -> np.ndarray:
+    a = np.asarray(arr, dtype=np.float32)
+    s = np.asarray(scale, dtype=np.float32)
+    z = np.asarray(zp, dtype=np.float32) if zp is not None else np.zeros((), dtype=np.float32)
+    if s.size == 1:
+        s = s.reshape(())
+    elif s.ndim == 1 and a.ndim > 1:
+        ax = axis + a.ndim if axis < 0 else axis
+        bshape = [1] * a.ndim
+        bshape[ax] = int(s.shape[0])
+        s = s.reshape(bshape)
+    if z.size == 1:
+        z = z.reshape(())
+    elif z.ndim == 1 and a.ndim > 1:
+        ax = axis + a.ndim if axis < 0 else axis
+        bshape = [1] * a.ndim
+        bshape[ax] = int(z.shape[0])
+        z = z.reshape(bshape)
+    return ((a - z) * s).astype(np.float32)
+
+
+def _scalar_float(arr: np.ndarray) -> Optional[float]:
+    a = np.asarray(arr, dtype=np.float64)
+    return float(a.reshape(())) if a.size == 1 else None
+
+
+def _scalar_int(arr: np.ndarray) -> Optional[int]:
+    a = np.asarray(arr)
+    return int(a.reshape(())) if a.size == 1 else None
+
+
 def _rule_const_fold_dequantize(
     graph: SpinalIrGraph,
     weights: Dict[str, np.ndarray],
@@ -172,29 +208,12 @@ def _rule_const_fold_dequantize(
         if zp_name is not None and (zp_name not in inits or zp_name not in weights):
             continue
 
-        arr = weights[x_name].astype(np.float32)
-        scale = weights[scale_name].astype(np.float32)
-        zp = weights[zp_name].astype(np.float32) if zp_name is not None else np.zeros((), dtype=np.float32)
-        if scale.size == 1:
-            scale = scale.reshape(())
-        elif scale.ndim == 1 and arr.ndim > 1:
-            axis = int(node.attrs.get("axis", 1))
-            if axis < 0:
-                axis += arr.ndim
-            bshape = [1] * arr.ndim
-            bshape[axis] = int(scale.shape[0])
-            scale = scale.reshape(bshape)
-        if zp.size == 1:
-            zp = zp.reshape(())
-        elif zp.ndim == 1 and arr.ndim > 1:
-            axis = int(node.attrs.get("axis", 1))
-            if axis < 0:
-                axis += arr.ndim
-            bshape = [1] * arr.ndim
-            bshape[axis] = int(zp.shape[0])
-            zp = zp.reshape(bshape)
-
-        folded = ((arr - zp) * scale).astype(np.float32)
+        folded = _dequantize_array(
+            weights[x_name],
+            weights[scale_name],
+            weights[zp_name] if zp_name is not None else None,
+            axis=int(node.attrs.get("axis", 1)),
+        )
         out_name = node.outputs[0]
         _set_initializer(graph, weights, out_name, folded, "FLOAT")
         graph.nodes.pop(i)
@@ -369,9 +388,19 @@ def _rule_fuse_matmul_bias_add(
         _set_initializer(graph, weights, flat_bias_name, flat_bias, dtype_str)
 
         new_out = node.outputs[0]
+        merged_attrs = {"alpha": 1.0, "beta": 1.0, "transA": 0, "transB": 0}
+        if "_qparams" in mm_node.attrs:
+            qp = dict(mm_node.attrs["_qparams"])
+            if "_qparams" in node.attrs:
+                add_qp = node.attrs["_qparams"]
+                if "out_scale" in add_qp:
+                    qp["out_scale"] = add_qp["out_scale"]
+                if "out_zp" in add_qp:
+                    qp["out_zp"] = add_qp["out_zp"]
+            merged_attrs["_qparams"] = qp
         mm_node.op = "Gemm"
         mm_node.inputs = [mm_node.inputs[0], mm_node.inputs[1], flat_bias_name]
-        mm_node.attrs = {"alpha": 1.0, "beta": 1.0, "transA": 0, "transB": 0}
+        mm_node.attrs = merged_attrs
         mm_node.outputs = [new_out]
         mm_node.out_shapes = dict(node.out_shapes) or mm_node.out_shapes
         mm_node.out_dtypes = dict(node.out_dtypes) or mm_node.out_dtypes
@@ -581,6 +610,156 @@ def _rule_clip_to_relu(
     return False, []
 
 
+def _rule_lower_qlinear_conv(
+    graph: SpinalIrGraph,
+    weights: Dict[str, np.ndarray],
+) -> Tuple[bool, List[str]]:
+    inits = _init_names(graph)
+    for node in graph.nodes:
+        if node.op != "QLinearConv" or len(node.inputs) < 8:
+            continue
+        x_name, xs_name, xzp_name, w_name, ws_name, wzp_name, ys_name, yzp_name = node.inputs[:8]
+        b_name = node.inputs[8] if len(node.inputs) >= 9 and node.inputs[8] else None
+        req = [xs_name, xzp_name, w_name, ws_name, wzp_name, ys_name, yzp_name]
+        if b_name is not None:
+            req.append(b_name)
+        if any(n not in inits or n not in weights for n in req):
+            continue
+
+        x_scale = _scalar_float(weights[xs_name])
+        y_scale = _scalar_float(weights[ys_name])
+        x_zp = _scalar_int(weights[xzp_name])
+        y_zp = _scalar_int(weights[yzp_name])
+        if x_scale is None or y_scale is None:
+            continue
+
+        w_f = _dequantize_array(weights[w_name], weights[ws_name], weights[wzp_name], axis=0)
+        w_out = f"{w_name}_deq"
+        _set_initializer(graph, weights, w_out, w_f, "FLOAT")
+
+        new_inputs = [x_name, w_out]
+        if b_name is not None:
+            b_arr = np.asarray(weights[b_name], dtype=np.float32).reshape(-1)
+            ws_arr = np.asarray(weights[ws_name], dtype=np.float32).reshape(-1)
+            b_scale = x_scale * (ws_arr if ws_arr.size == b_arr.size else float(ws_arr.reshape(())))
+            b_f = (b_arr * b_scale).astype(np.float32)
+            b_out = f"{b_name}_deq"
+            _set_initializer(graph, weights, b_out, b_f, "FLOAT")
+            new_inputs.append(b_out)
+
+        qparams = {"in_scale": x_scale, "out_scale": y_scale}
+        if x_zp is not None:
+            qparams["in_zp"] = x_zp
+        if y_zp is not None:
+            qparams["out_zp"] = y_zp
+
+        node.op = "Conv"
+        node.domain = "ai.onnx"
+        node.inputs = new_inputs
+        node.attrs["_qparams"] = qparams
+        return True, [f"lower_qlinear_conv: {node.name or node.outputs[0]} -> Conv"]
+    return False, []
+
+
+def _rule_lower_qlinear_matmul(
+    graph: SpinalIrGraph,
+    weights: Dict[str, np.ndarray],
+) -> Tuple[bool, List[str]]:
+    inits = _init_names(graph)
+    for node in graph.nodes:
+        if node.op != "QLinearMatMul" or len(node.inputs) < 8:
+            continue
+        a_name, as_name, azp_name, b_name, bs_name, bzp_name, ys_name, yzp_name = node.inputs[:8]
+        req = [as_name, azp_name, b_name, bs_name, bzp_name, ys_name, yzp_name]
+        if any(n not in inits or n not in weights for n in req):
+            continue
+
+        a_scale = _scalar_float(weights[as_name])
+        y_scale = _scalar_float(weights[ys_name])
+        a_zp = _scalar_int(weights[azp_name])
+        y_zp = _scalar_int(weights[yzp_name])
+        if a_scale is None or y_scale is None:
+            continue
+
+        b_arr = np.asarray(weights[b_name])
+        if b_arr.ndim != 2:
+            continue
+        # Per-channel MatMul RHS scale matches output dimension (axis=1).
+        b_f = _dequantize_array(b_arr, weights[bs_name], weights[bzp_name], axis=1)
+        b_out = f"{b_name}_deq"
+        _set_initializer(graph, weights, b_out, b_f, "FLOAT")
+
+        qparams = {"in_scale": a_scale, "out_scale": y_scale}
+        if a_zp is not None:
+            qparams["in_zp"] = a_zp
+        if y_zp is not None:
+            qparams["out_zp"] = y_zp
+
+        node.op = "MatMul"
+        node.domain = "ai.onnx"
+        node.inputs = [a_name, b_out]
+        node.attrs["_qparams"] = qparams
+        return True, [f"lower_qlinear_matmul: {node.name or node.outputs[0]} -> MatMul"]
+    return False, []
+
+
+def _rule_lower_qlinear_add(
+    graph: SpinalIrGraph,
+    weights: Dict[str, np.ndarray],
+) -> Tuple[bool, List[str]]:
+    inits = _init_names(graph)
+    for node in graph.nodes:
+        if node.op != "QLinearAdd" or len(node.inputs) < 8:
+            continue
+        a_name, as_name, azp_name, b_name, bs_name, bzp_name, cs_name, czp_name = node.inputs[:8]
+        if cs_name not in inits or cs_name not in weights or czp_name not in inits or czp_name not in weights:
+            continue
+
+        if a_name in inits and b_name not in inits:
+            act_name, init_name, init_s, init_zp = b_name, a_name, as_name, azp_name
+        elif b_name in inits and a_name not in inits:
+            act_name, init_name, init_s, init_zp = a_name, b_name, bs_name, bzp_name
+        else:
+            continue
+
+        if any(n not in inits or n not in weights for n in (init_name, init_s, init_zp)):
+            continue
+
+        c_scale = _scalar_float(weights[cs_name])
+        c_zp = _scalar_int(weights[czp_name])
+        if c_scale is None:
+            continue
+
+        init_f = _dequantize_array(weights[init_name], weights[init_s], weights[init_zp], axis=0)
+        init_out = f"{init_name}_deq"
+        _set_initializer(graph, weights, init_out, init_f, "FLOAT")
+
+        qparams = {"out_scale": c_scale}
+        if c_zp is not None:
+            qparams["out_zp"] = c_zp
+
+        node.op = "Add"
+        node.domain = "ai.onnx"
+        node.inputs = [act_name, init_out]
+        node.attrs["_qparams"] = qparams
+        return True, [f"lower_qlinear_add: {node.name or node.outputs[0]} -> Add"]
+    return False, []
+
+
+def _rule_lower_qlinear_global_avg_pool(
+    graph: SpinalIrGraph,
+    weights: Dict[str, np.ndarray],
+) -> Tuple[bool, List[str]]:
+    for node in graph.nodes:
+        if node.op != "QLinearGlobalAveragePool" or not node.inputs:
+            continue
+        node.op = "GlobalAveragePool"
+        node.domain = "ai.onnx"
+        node.inputs = [node.inputs[0]]
+        return True, [f"lower_qlinear_global_avg_pool: {node.name or node.outputs[0]} -> GlobalAveragePool"]
+    return False, []
+
+
 # ---------------------------------------------------------------------------
 # Family 5: Attribute normalization
 # ---------------------------------------------------------------------------
@@ -663,6 +842,38 @@ CANONICALIZE_RULES: List[CanonicalizeRule] = [
         target="initializer",
         preconditions="Both data and target shape inputs are static initializers",
         apply=_rule_const_fold_reshape,
+    ),
+    CanonicalizeRule(
+        name="lower_qlinear_conv",
+        family="quantization_lowering",
+        source_ops=("QLinearConv",),
+        target="Conv",
+        preconditions="Static quantized weights, scales, zero-points, and optional int32 bias",
+        apply=_rule_lower_qlinear_conv,
+    ),
+    CanonicalizeRule(
+        name="lower_qlinear_matmul",
+        family="quantization_lowering",
+        source_ops=("QLinearMatMul",),
+        target="MatMul",
+        preconditions="Static quantized 2D RHS, scales, and zero-points",
+        apply=_rule_lower_qlinear_matmul,
+    ),
+    CanonicalizeRule(
+        name="lower_qlinear_add",
+        family="quantization_lowering",
+        source_ops=("QLinearAdd",),
+        target="Add",
+        preconditions="One operand is a static quantized initializer (cascades into bias fusion)",
+        apply=_rule_lower_qlinear_add,
+    ),
+    CanonicalizeRule(
+        name="lower_qlinear_global_avg_pool",
+        family="quantization_lowering",
+        source_ops=("QLinearGlobalAveragePool",),
+        target="GlobalAveragePool",
+        preconditions="Quantized global average pooling lowered to canonical GlobalAveragePool",
+        apply=_rule_lower_qlinear_global_avg_pool,
     ),
     CanonicalizeRule(
         name="reshape_to_flatten",

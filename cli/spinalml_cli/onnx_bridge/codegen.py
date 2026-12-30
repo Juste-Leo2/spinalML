@@ -33,6 +33,8 @@ class CodegenResult:
     layer_output_tensors: Dict[int, str] = field(default_factory=dict)
     # {layer_idx: upstream weighted layer_idx or None for graph input}
     layer_parents: Dict[int, Optional[int]] = field(default_factory=dict)
+    # {layer_idx: {"in_scale": float, "out_scale": float, "out_zp": int}} from QLinear* nodes
+    layer_qparams: Dict[int, Dict[str, Any]] = field(default_factory=dict)
     warnings: List[str] = field(default_factory=list)
 
 
@@ -53,6 +55,7 @@ class _CodegenState:
     layer_weights: Dict[int, Dict[str, Any]] = field(default_factory=dict)
     layer_output_tensors: Dict[int, str] = field(default_factory=dict)
     layer_parents: Dict[int, Optional[int]] = field(default_factory=dict)
+    layer_qparams: Dict[int, Dict[str, Any]] = field(default_factory=dict)
     layer_idx: int = 0
     last_var: str = "x"
 
@@ -177,6 +180,8 @@ def _lower_conv(state: _CodegenState, node: SpinalIrNode, in0: str, in_var: str,
     else:
         raise ValueError(f"Conv ({node.name}) expects 3D or 4D weights, got {w_shape}")
 
+    if "_qparams" in node.attrs:
+        state.layer_qparams[state.layer_idx] = dict(node.attrs["_qparams"])
     state.layer_parents[state.layer_idx] = state.env_parent_layer.get(in0)
     state.layer_output_tensors[state.layer_idx] = node.outputs[0]
     state.env_parent_layer[node.outputs[0]] = state.layer_idx
@@ -218,6 +223,8 @@ def _lower_linear(state: _CodegenState, node: SpinalIrNode, in0: str, in_var: st
         return w_mat
 
     _record_weight_entry(state, w_name, b_name, has_bias, "O_I", _xform)
+    if "_qparams" in node.attrs:
+        state.layer_qparams[state.layer_idx] = dict(node.attrs["_qparams"])
     state.layer_parents[state.layer_idx] = state.env_parent_layer.get(in0)
     state.layer_output_tensors[state.layer_idx] = node.outputs[0]
     state.env_parent_layer[node.outputs[0]] = state.layer_idx
@@ -456,5 +463,6 @@ object {class_name} {{
         layer_weights=state.layer_weights,
         layer_output_tensors=state.layer_output_tensors,
         layer_parents=state.layer_parents,
+        layer_qparams=state.layer_qparams,
         warnings=state.warnings,
     )

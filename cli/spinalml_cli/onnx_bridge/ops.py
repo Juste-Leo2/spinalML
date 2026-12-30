@@ -83,6 +83,10 @@ OP_REGISTRY: Dict[Tuple[str, str], OpMapping] = {
         _m("GlobalAveragePool", OpStatus.DECOMPOSED, "AvgPool2D/1D(H, W)", note="Pool window = full spatial size"),
         _m("GlobalMaxPool", OpStatus.DECOMPOSED, "MaxPool2D/1D(H, W)", note="Pool window = full spatial size"),
         _m("Clip", OpStatus.DECOMPOSED, "ReLU", note="Clip(min=0, max=None/+inf) canonicalizes to ReLU"),
+        _m("QLinearConv", OpStatus.DECOMPOSED, "Conv1D / Conv2D", note="Dequantizes weights/bias and preserves embedded scales"),
+        _m("QLinearMatMul", OpStatus.DECOMPOSED, "Linear", note="Dequantizes 2D RHS and preserves embedded scales"),
+        _m("QLinearAdd", OpStatus.DECOMPOSED, "Add / Bias", domain="com.microsoft", note="Dequantizes static operand and cascades into bias fusion"),
+        _m("QLinearGlobalAveragePool", OpStatus.DECOMPOSED, "GlobalAveragePool", domain="com.microsoft", note="Lowers to canonical GlobalAveragePool"),
 
         # --- Present in spinalML/ops/ or attention/, not yet universal LayerSpec ---
         _m("Attention", OpStatus.OPS_ONLY, "ClassicalAttention", dataflow=True, folded=False,
@@ -144,8 +148,6 @@ OP_REGISTRY: Dict[Tuple[str, str], OpMapping] = {
         _m("LRN", OpStatus.UNSUPPORTED, "-", False, False),
         _m("ConvInteger", OpStatus.UNSUPPORTED, "-", False, False),
         _m("MatMulInteger", OpStatus.UNSUPPORTED, "-", False, False),
-        _m("QLinearConv", OpStatus.UNSUPPORTED, "-", False, False, "Not yet lowered in canonicalize/codegen"),
-        _m("QLinearMatMul", OpStatus.UNSUPPORTED, "-", False, False, "Not yet lowered in canonicalize/codegen"),
         _m("QLinearAdd", OpStatus.UNSUPPORTED, "-", False, False, "Not yet lowered in canonicalize/codegen"),
         _m("QLinearConcat", OpStatus.UNSUPPORTED, "-", False, False, "Not yet lowered in canonicalize/codegen"),
         _m("HardSigmoid", OpStatus.UNSUPPORTED, "-", False, False, "Not yet lowered in canonicalize/codegen"),

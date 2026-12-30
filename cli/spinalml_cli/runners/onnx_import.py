@@ -299,6 +299,7 @@ if req["out_dir"]:
                 input_scale=eff_in_scale,
                 output_scales=calib_out_scales,
                 layer_parents=cg.layer_parents,
+                layer_qparams=cg.layer_qparams,
             )
             last_out_scale = q_layers[max(q_layers.keys())].out_scale
             p_json, p_raw = write_folded_params_raw(

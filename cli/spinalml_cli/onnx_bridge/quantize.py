@@ -165,22 +165,31 @@ def quantize_layers_i8(
     input_scale: float = 1.0 / 32.0,
     output_scales: Optional[Dict[int, float]] = None,
     layer_parents: Optional[Dict[int, Optional[int]]] = None,
+    layer_qparams: Optional[Dict[int, Dict[str, Any]]] = None,
 ) -> Dict[int, QuantizedLayerEntry]:
     """Quantize all Conv/Linear entries emitted by `generate_model_scala` into INT8 params.
 
     When `layer_parents` is provided ({layer_idx: parent_weighted_layer_idx or None}),
     each layer reads its input scale from its actual graph parent instead of assuming
-    a purely sequential chain.
+    a purely sequential chain. Embedded `layer_qparams` extracted from QLinear* nodes
+    take precedence over fallback estimates when explicit `output_scales` are absent.
     """
     out_scales = output_scales or {}
+    qparams_map = layer_qparams or {}
     result: Dict[int, QuantizedLayerEntry] = {}
     cur_scale = input_scale
     for lidx in sorted(layer_weights.keys()):
-        if layer_parents is not None and lidx in layer_parents:
+        qp = qparams_map.get(lidx, {})
+        if "in_scale" in qp:
+            in_sc = float(qp["in_scale"])
+        elif layer_parents is not None and lidx in layer_parents:
             parent_idx = layer_parents[lidx]
             in_sc = result[parent_idx].out_scale if (parent_idx is not None and parent_idx in result) else input_scale
         else:
             in_sc = cur_scale
+        eff_out_sc = out_scales.get(lidx)
+        if eff_out_sc is None and "out_scale" in qp:
+            eff_out_sc = float(qp["out_scale"])
         entry = layer_weights[lidx]
         w = np.asarray(entry["w"])
         b = np.asarray(entry["b"]) if "b" in entry else None
@@ -189,7 +198,7 @@ def quantize_layers_i8(
             w_fp32=w,
             b_fp32=b,
             in_scale=in_sc,
-            out_scale=out_scales.get(lidx),
+            out_scale=eff_out_sc,
         )
         result[lidx] = q
         cur_scale = q.out_scale
