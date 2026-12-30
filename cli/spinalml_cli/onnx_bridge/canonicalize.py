@@ -95,6 +95,30 @@ def _renumber_nodes(graph: SpinalIrGraph) -> None:
 # Family 1: Constant folding
 # ---------------------------------------------------------------------------
 
+def _rule_constant_to_initializer(
+    graph: SpinalIrGraph,
+    weights: Dict[str, np.ndarray],
+) -> Tuple[bool, List[str]]:
+    for i, node in enumerate(graph.nodes):
+        if node.op != "Constant" or not node.outputs:
+            continue
+        out_name = node.outputs[0]
+        if out_name not in weights:
+            continue
+        arr = np.asarray(weights[out_name])
+        val_attr = node.attrs.get("value")
+        dtype_str = (
+            val_attr.get("tensor_dtype")
+            if isinstance(val_attr, dict) and val_attr.get("tensor_dtype")
+            else graph.value_dtypes.get(out_name, "FLOAT")
+        )
+        _set_initializer(graph, weights, out_name, arr, dtype_str)
+        graph.nodes.pop(i)
+        _renumber_nodes(graph)
+        return True, [f"constant_to_initializer: {node.name or out_name} -> initializer {list(arr.shape)}"]
+    return False, []
+
+
 def _rule_const_fold_reshape(
     graph: SpinalIrGraph,
     weights: Dict[str, np.ndarray],
@@ -357,6 +381,206 @@ def _rule_fuse_matmul_bias_add(
     return False, []
 
 
+def _rule_fold_pad_into_conv(
+    graph: SpinalIrGraph,
+    weights: Dict[str, np.ndarray],
+) -> Tuple[bool, List[str]]:
+    inits = _init_names(graph)
+    consumers = _consumer_counts(graph)
+    prod_map: Dict[str, int] = {}
+    for idx, n in enumerate(graph.nodes):
+        if n.outputs:
+            prod_map[n.outputs[0]] = idx
+
+    for i, conv_node in enumerate(graph.nodes):
+        if conv_node.op != "Conv" or not conv_node.inputs:
+            continue
+        if conv_node.attrs.get("auto_pad", "NOTSET") not in (None, "NOTSET"):
+            continue
+        pad_name = conv_node.inputs[0]
+        pad_idx = prod_map.get(pad_name)
+        if pad_idx is None or consumers[pad_name] != 1:
+            continue
+        pad_node = graph.nodes[pad_idx]
+        if pad_node.op != "Pad" or not pad_node.inputs:
+            continue
+        if str(pad_node.attrs.get("mode", "constant")) != "constant":
+            continue
+
+        # Opset >= 11 stores pads/constant_value as inputs; opset <= 10 uses attrs.
+        if len(pad_node.inputs) >= 2 and pad_node.inputs[1]:
+            pads_in = pad_node.inputs[1]
+            if pads_in not in inits or pads_in not in weights:
+                continue
+            raw_pads = [int(v) for v in np.asarray(weights[pads_in]).reshape(-1)]
+        elif "pads" in pad_node.attrs:
+            raw_pads = [int(v) for v in pad_node.attrs["pads"]]
+        else:
+            continue
+
+        const_val = 0.0
+        if len(pad_node.inputs) >= 3 and pad_node.inputs[2]:
+            cv_in = pad_node.inputs[2]
+            if cv_in not in inits or cv_in not in weights:
+                continue
+            const_arr = np.asarray(weights[cv_in], dtype=np.float64)
+            if const_arr.size != 1:
+                continue
+            const_val = float(const_arr.reshape(()))
+        elif "value" in pad_node.attrs:
+            const_val = float(pad_node.attrs["value"])
+        if const_val != 0.0:
+            continue
+
+        if len(raw_pads) % 2 != 0:
+            continue
+        rank = len(raw_pads) // 2
+        if rank not in (3, 4):
+            continue
+        begins, ends = raw_pads[:rank], raw_pads[rank:]
+        # Only spatial dimensions (after N, C) can fold into Conv pads.
+        if any(p != 0 for p in begins[:2] + ends[:2]) or any(p < 0 for p in raw_pads):
+            continue
+        spatial_rank = rank - 2
+        sp_pads = begins[2:] + ends[2:]
+        existing = list(conv_node.attrs.get("pads") or [0] * (2 * spatial_rank))
+        if len(existing) != 2 * spatial_rank:
+            continue
+        merged = [existing[j] + sp_pads[j] for j in range(2 * spatial_rank)]
+
+        conv_node.inputs = [pad_node.inputs[0]] + conv_node.inputs[1:]
+        conv_node.attrs["pads"] = merged
+        graph.nodes.pop(pad_idx)
+        _renumber_nodes(graph)
+        return True, [f"fold_pad_into_conv: {pad_node.name or pad_name} + {conv_node.name or conv_node.id} -> pads={merged}"]
+    return False, []
+
+
+def _rule_fold_batchnorm(
+    graph: SpinalIrGraph,
+    weights: Dict[str, np.ndarray],
+) -> Tuple[bool, List[str]]:
+    inits = _init_names(graph)
+    consumers = _consumer_counts(graph)
+    prod_map: Dict[str, int] = {}
+    for idx, n in enumerate(graph.nodes):
+        if n.outputs:
+            prod_map[n.outputs[0]] = idx
+
+    for i, bn_node in enumerate(graph.nodes):
+        if bn_node.op != "BatchNormalization" or len(bn_node.inputs) < 5 or len(bn_node.outputs) != 1:
+            continue
+        if int(bn_node.attrs.get("training_mode", 0)) != 0:
+            continue
+        x_name, scale_name, b_bn_name, mean_name, var_name = bn_node.inputs[:5]
+        if any(n not in inits or n not in weights for n in (scale_name, b_bn_name, mean_name, var_name)):
+            continue
+        if consumers[x_name] != 1:
+            continue
+        prev_idx = prod_map.get(x_name)
+        if prev_idx is None:
+            continue
+        prev = graph.nodes[prev_idx]
+        if prev.op not in ("Conv", "Gemm"):
+            continue
+        if prev.op == "Gemm":
+            if float(prev.attrs.get("alpha", 1.0)) != 1.0 or float(prev.attrs.get("beta", 1.0)) != 1.0:
+                continue
+        if len(prev.inputs) < 2 or prev.inputs[1] not in inits or prev.inputs[1] not in weights:
+            continue
+        has_bias = len(prev.inputs) >= 3 and bool(prev.inputs[2])
+        if has_bias and (prev.inputs[2] not in inits or prev.inputs[2] not in weights):
+            continue
+
+        w = np.asarray(weights[prev.inputs[1]], dtype=np.float64)
+        scale = np.asarray(weights[scale_name], dtype=np.float64).reshape(-1)
+        b_bn = np.asarray(weights[b_bn_name], dtype=np.float64).reshape(-1)
+        mean = np.asarray(weights[mean_name], dtype=np.float64).reshape(-1)
+        var = np.asarray(weights[var_name], dtype=np.float64).reshape(-1)
+        eps = float(bn_node.attrs.get("epsilon", 1e-5))
+        factor = scale / np.sqrt(var + eps)
+        out_c = int(factor.shape[0])
+
+        if prev.op == "Conv":
+            if w.ndim not in (3, 4) or w.shape[0] != out_c:
+                continue
+            bshape = (out_c,) + (1,) * (w.ndim - 1)
+            w_new = (w * factor.reshape(bshape)).astype(np.float32)
+        else:
+            trans_b = int(prev.attrs.get("transB", 0))
+            if w.ndim != 2:
+                continue
+            if trans_b:
+                if w.shape[0] != out_c:
+                    continue
+                w_new = (w * factor.reshape(out_c, 1)).astype(np.float32)
+            else:
+                if w.shape[1] != out_c:
+                    continue
+                w_new = (w * factor.reshape(1, out_c)).astype(np.float32)
+
+        b_orig = np.asarray(weights[prev.inputs[2]], dtype=np.float64).reshape(out_c) if has_bias else np.zeros(out_c, dtype=np.float64)
+        b_new = ((b_orig - mean) * factor + b_bn).astype(np.float32)
+
+        w_out_name = f"{prev.inputs[1]}_bn_fused"
+        b_out_name = f"{prev.inputs[2] if has_bias else (prev.name or prev.id)}_bn_bias_fused"
+        _set_initializer(graph, weights, w_out_name, w_new, "FLOAT")
+        _set_initializer(graph, weights, b_out_name, b_new, "FLOAT")
+
+        new_out = bn_node.outputs[0]
+        prev.inputs = [prev.inputs[0], w_out_name, b_out_name]
+        prev.outputs = [new_out]
+        prev.out_shapes = dict(bn_node.out_shapes) or prev.out_shapes
+        prev.out_dtypes = dict(bn_node.out_dtypes) or prev.out_dtypes
+        graph.nodes.pop(i)
+        _renumber_nodes(graph)
+        return True, [f"fold_batchnorm: {prev.name or prev_idx} + {bn_node.name or new_out} -> {prev.op}(bias=[{out_c}])"]
+    return False, []
+
+
+def _rule_clip_to_relu(
+    graph: SpinalIrGraph,
+    weights: Dict[str, np.ndarray],
+) -> Tuple[bool, List[str]]:
+    inits = _init_names(graph)
+    for node in graph.nodes:
+        if node.op != "Clip" or not node.inputs:
+            continue
+
+        min_val: Optional[float] = None
+        max_val: Optional[float] = None
+        if len(node.inputs) >= 2 and node.inputs[1]:
+            if node.inputs[1] not in inits or node.inputs[1] not in weights:
+                continue
+            arr = np.asarray(weights[node.inputs[1]], dtype=np.float64)
+            if arr.size != 1:
+                continue
+            min_val = float(arr.reshape(()))
+        elif "min" in node.attrs:
+            min_val = float(node.attrs["min"])
+
+        if len(node.inputs) >= 3 and node.inputs[2]:
+            if node.inputs[2] not in inits or node.inputs[2] not in weights:
+                continue
+            arr = np.asarray(weights[node.inputs[2]], dtype=np.float64)
+            if arr.size != 1:
+                continue
+            max_val = float(arr.reshape(()))
+        elif "max" in node.attrs:
+            max_val = float(node.attrs["max"])
+
+        is_zero_min = min_val is not None and min_val == 0.0
+        is_unbounded_max = max_val is None or bool(np.isposinf(max_val))
+        if not (is_zero_min and is_unbounded_max):
+            continue
+
+        node.op = "Relu"
+        node.inputs = [node.inputs[0]]
+        node.attrs = {}
+        return True, [f"clip_to_relu: {node.name or node.outputs[0]} Clip(0, +inf) -> Relu"]
+    return False, []
+
+
 # ---------------------------------------------------------------------------
 # Family 5: Attribute normalization
 # ---------------------------------------------------------------------------
@@ -417,6 +641,14 @@ def _rule_normalize_conv_auto_pad(
 
 CANONICALIZE_RULES: List[CanonicalizeRule] = [
     CanonicalizeRule(
+        name="constant_to_initializer",
+        family="constant_folding",
+        source_ops=("Constant",),
+        target="initializer",
+        preconditions="Constant node payload already extracted into weights",
+        apply=_rule_constant_to_initializer,
+    ),
+    CanonicalizeRule(
         name="const_fold_dequantize",
         family="constant_folding",
         source_ops=("DequantizeLinear",),
@@ -455,6 +687,30 @@ CANONICALIZE_RULES: List[CanonicalizeRule] = [
         target="Gemm(bias)",
         preconditions="MatMul with static 2D RHS, single consumer, Add with [N] or [1, N] initializer",
         apply=_rule_fuse_matmul_bias_add,
+    ),
+    CanonicalizeRule(
+        name="fold_batchnorm",
+        family="algebraic_fusion",
+        source_ops=("Conv", "Gemm", "BatchNormalization"),
+        target="Conv/Gemm(folded BN)",
+        preconditions="Inference BatchNormalization with static params after single-consumer Conv/Gemm",
+        apply=_rule_fold_batchnorm,
+    ),
+    CanonicalizeRule(
+        name="fold_pad_into_conv",
+        family="attribute_normalization",
+        source_ops=("Pad", "Conv"),
+        target="Conv(explicit pads)",
+        preconditions="Constant zero Pad on spatial axes only, single consumer Conv with auto_pad=NOTSET",
+        apply=_rule_fold_pad_into_conv,
+    ),
+    CanonicalizeRule(
+        name="clip_to_relu",
+        family="attribute_normalization",
+        source_ops=("Clip",),
+        target="Relu",
+        preconditions="Static min=0 and max omitted or +inf",
+        apply=_rule_clip_to_relu,
     ),
     CanonicalizeRule(
         name="normalize_conv_auto_pad",

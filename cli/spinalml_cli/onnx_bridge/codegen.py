@@ -31,6 +31,8 @@ class CodegenResult:
     layer_weights: Dict[int, Dict[str, Any]] = field(default_factory=dict)
     # {layer_idx: onnx_output_tensor_name} for ORT activation calibration (--calib)
     layer_output_tensors: Dict[int, str] = field(default_factory=dict)
+    # {layer_idx: upstream weighted layer_idx or None for graph input}
+    layer_parents: Dict[int, Optional[int]] = field(default_factory=dict)
     warnings: List[str] = field(default_factory=list)
 
 
@@ -45,10 +47,12 @@ class _CodegenState:
     env_var: Dict[str, str]
     env_shape: Dict[str, List[int]]
     pending_flat_chw: Dict[str, Tuple[int, ...]] = field(default_factory=dict)
+    env_parent_layer: Dict[str, Optional[int]] = field(default_factory=dict)
     lines: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     layer_weights: Dict[int, Dict[str, Any]] = field(default_factory=dict)
     layer_output_tensors: Dict[int, str] = field(default_factory=dict)
+    layer_parents: Dict[int, Optional[int]] = field(default_factory=dict)
     layer_idx: int = 0
     last_var: str = "x"
 
@@ -173,7 +177,9 @@ def _lower_conv(state: _CodegenState, node: SpinalIrNode, in0: str, in_var: str,
     else:
         raise ValueError(f"Conv ({node.name}) expects 3D or 4D weights, got {w_shape}")
 
+    state.layer_parents[state.layer_idx] = state.env_parent_layer.get(in0)
     state.layer_output_tensors[state.layer_idx] = node.outputs[0]
+    state.env_parent_layer[node.outputs[0]] = state.layer_idx
     state.layer_idx += 1
     return out_sh
 
@@ -212,7 +218,9 @@ def _lower_linear(state: _CodegenState, node: SpinalIrNode, in0: str, in_var: st
         return w_mat
 
     _record_weight_entry(state, w_name, b_name, has_bias, "O_I", _xform)
+    state.layer_parents[state.layer_idx] = state.env_parent_layer.get(in0)
     state.layer_output_tensors[state.layer_idx] = node.outputs[0]
+    state.env_parent_layer[node.outputs[0]] = state.layer_idx
     state.layer_idx += 1
     return out_sh
 
@@ -321,6 +329,7 @@ def _bind_passthrough(state: _CodegenState, node: SpinalIrNode, src_name: str) -
     out_name = node.outputs[0]
     state.env_var[out_name] = state.env_var[src_name]
     state.env_shape[out_name] = list(state.env_shape[src_name])
+    state.env_parent_layer[out_name] = state.env_parent_layer.get(src_name)
     if src_name in state.pending_flat_chw:
         state.pending_flat_chw[out_name] = state.pending_flat_chw[src_name]
 
@@ -356,6 +365,8 @@ def _lower_node(state: _CodegenState, node: SpinalIrNode) -> None:
     out_name = node.outputs[0]
     state.env_var[out_name] = v
     state.env_shape[out_name] = out_sh
+    if out_name not in state.env_parent_layer:
+        state.env_parent_layer[out_name] = state.env_parent_layer.get(in0)
 
 
 def generate_model_scala(
@@ -444,5 +455,6 @@ object {class_name} {{
         layer_count=state.layer_idx,
         layer_weights=state.layer_weights,
         layer_output_tensors=state.layer_output_tensors,
+        layer_parents=state.layer_parents,
         warnings=state.warnings,
     )

@@ -209,9 +209,35 @@ def parse_onnx_file(path: Path, run_shape_inference: bool = True) -> SpinalIrGra
 
 
 def extract_onnx_weights(path: Path) -> Dict[str, Any]:
-    """Load all initializer tensors from an ONNX file as a {name: numpy.ndarray} dict."""
+    """Load initializer tensors and Constant node payloads as a {name: numpy.ndarray} dict."""
     onnx = _require_onnx()
+    import numpy as np  # type: ignore
     from onnx import numpy_helper  # type: ignore
 
     model = onnx.load(str(path), load_external_data=True)
-    return {init.name: numpy_helper.to_array(init) for init in model.graph.initializer}
+    weights: Dict[str, Any] = {
+        init.name: numpy_helper.to_array(init) for init in model.graph.initializer
+    }
+    for node in model.graph.node:
+        if node.op_type != "Constant" or not node.output:
+            continue
+        out_name = node.output[0]
+        if out_name in weights:
+            continue
+        for attr in node.attribute:
+            if attr.name == "value":
+                weights[out_name] = numpy_helper.to_array(attr.t)
+                break
+            if attr.name == "value_float":
+                weights[out_name] = np.array(attr.f, dtype=np.float32)
+                break
+            if attr.name == "value_int":
+                weights[out_name] = np.array(attr.i, dtype=np.int64)
+                break
+            if attr.name == "value_floats":
+                weights[out_name] = np.array(list(attr.floats), dtype=np.float32)
+                break
+            if attr.name == "value_ints":
+                weights[out_name] = np.array(list(attr.ints), dtype=np.int64)
+                break
+    return weights

@@ -164,12 +164,23 @@ def quantize_layers_i8(
     layer_weights: Dict[int, Dict[str, Any]],
     input_scale: float = 1.0 / 32.0,
     output_scales: Optional[Dict[int, float]] = None,
+    layer_parents: Optional[Dict[int, Optional[int]]] = None,
 ) -> Dict[int, QuantizedLayerEntry]:
-    """Quantize all Conv/Linear entries emitted by `generate_model_scala` into INT8 params."""
+    """Quantize all Conv/Linear entries emitted by `generate_model_scala` into INT8 params.
+
+    When `layer_parents` is provided ({layer_idx: parent_weighted_layer_idx or None}),
+    each layer reads its input scale from its actual graph parent instead of assuming
+    a purely sequential chain.
+    """
     out_scales = output_scales or {}
     result: Dict[int, QuantizedLayerEntry] = {}
     cur_scale = input_scale
     for lidx in sorted(layer_weights.keys()):
+        if layer_parents is not None and lidx in layer_parents:
+            parent_idx = layer_parents[lidx]
+            in_sc = result[parent_idx].out_scale if (parent_idx is not None and parent_idx in result) else input_scale
+        else:
+            in_sc = cur_scale
         entry = layer_weights[lidx]
         w = np.asarray(entry["w"])
         b = np.asarray(entry["b"]) if "b" in entry else None
@@ -177,7 +188,7 @@ def quantize_layers_i8(
             layer_idx=lidx,
             w_fp32=w,
             b_fp32=b,
-            in_scale=cur_scale,
+            in_scale=in_sc,
             out_scale=out_scales.get(lidx),
         )
         result[lidx] = q
