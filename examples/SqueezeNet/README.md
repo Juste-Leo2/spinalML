@@ -2,6 +2,8 @@
 
 ImageNet-1k image classification (`1,000` classes) running on a Sipeed Tang Primer 20K (`GW2A-18C`, `128 MB` DDR3) with instructions and weights streamed from DDR3.
 
+Model source: [`onnxmodelzoo/squeezenet1.0-12-int8`](https://huggingface.co/onnxmodelzoo/squeezenet1.0-12-int8) on Hugging Face ([direct ONNX download](https://huggingface.co/onnxmodelzoo/squeezenet1.0-12-int8/resolve/main/squeezenet1.0-12-int8.onnx)).
+
 ## Model & Hardware Stats
 
 - **Input**: `224×224×3` HWC `I8` (`150,528 B`, `input_scale = 1.077416`, `@ 0x00010000`)
@@ -49,6 +51,8 @@ python examples/SqueezeNet/inference.py --fpga COM4 --image path/to/photo.jpg
 ```
 
 ## Rebuild From Scratch
+
+Download `squeezenet1.0-12-int8.onnx` from [Hugging Face](https://huggingface.co/onnxmodelzoo/squeezenet1.0-12-int8/resolve/main/squeezenet1.0-12-int8.onnx) (or reuse the cached copy under `tests/onnx/.cache/`), then:
 
 ```bash
 python cli/main.py import tests/onnx/.cache/squeezenet1.0-12-int8.onnx -o out/squeezenet --pack --package examples.SqueezeNet --board tang-primer-20k-ddr3
