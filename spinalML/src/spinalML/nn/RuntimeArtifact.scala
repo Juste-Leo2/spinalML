@@ -19,11 +19,13 @@ case class RuntimeArtifactSpec(
   engine: String,
   target: String,
   bitstreamFile: String,
-  weightsFile: String = "weights.bin",
+  weightsFile: String = "model.bin",
   axiDataBits: Int = 128,
   imgBaseAddr: Long = 0x10000L,
   weightBaseAddr: Long = 0x20000L,
   weightBytes: Long = 0L,
+  instrOffsetBytes: Long = 0L,
+  instrBytes: Long = 0L,
   spillBaseAddr: Long = 0L,
   spillBytes: Long = 0L,
   inputShape: Seq[Int],
@@ -91,6 +93,8 @@ object RuntimeArtifact {
       imgBaseAddr = imgBaseAddr,
       weightBaseAddr = weightBaseAddr,
       weightBytes = acc.backend.weightBytesFit,
+      instrOffsetBytes = if (isFolded) acc.foldedBackend.plan.instrDdrOffsetBytes.toLong else 0L,
+      instrBytes = if (isFolded) acc.foldedBackend.plan.instrBytes.toLong else 0L,
       spillBaseAddr = acc.memory.spillBase.getOrElse(0L),
       spillBytes = acc.backend.spillBytesFit,
       inputShape = acc.inputShape,
@@ -121,13 +125,15 @@ object RuntimeArtifact {
        |  "target": "${spec.target}",
        |  "artifacts": {
        |    "bitstream": "${spec.bitstreamFile}",
-       |    "weights": "${spec.weightsFile}"
+       |    "model": "${spec.weightsFile}"
        |  },
        |  "memory": {
        |    "axi_data_bits": ${spec.axiDataBits},
        |    "img_base_addr": "${hex32(spec.imgBaseAddr)}",
        |    "weight_base_addr": "${hex32(spec.weightBaseAddr)}",
        |    "weight_bytes": ${spec.weightBytes},
+       |    "instr_offset_bytes": ${spec.instrOffsetBytes},
+       |    "instr_bytes": ${spec.instrBytes},
        |    "spill_base_addr": "${hex32(spec.spillBaseAddr)}",
        |    "spill_bytes": ${spec.spillBytes}
        |  },

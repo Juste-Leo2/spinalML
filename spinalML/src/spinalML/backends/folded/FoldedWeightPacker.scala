@@ -34,7 +34,8 @@ object FoldedWeightPacker {
     passes: Seq[FoldedPassDesc],
     totalBlobBytes: Int,
     paramsByLayer: Map[Int, FoldedLayerParams],
-    axiDataWidth: Int
+    axiDataWidth: Int,
+    instrSection: Option[(Int, Int, Seq[BigInt])] = None
   ): Array[Byte] = {
     val axiBytes = axiDataWidth / 8
     val blob     = new Array[Byte](totalBlobBytes max axiBytes)
@@ -52,7 +53,26 @@ object FoldedWeightPacker {
         packLayerNormPass(writer, rn, p, hwProfile, axiBytes)
       case _ =>
     }
+
+    instrSection.foreach { case (offsetBytes, strideBytes, encoded) =>
+      packInstructions(writer, offsetBytes, strideBytes, encoded)
+    }
     blob
+  }
+
+  private def packInstructions(
+    writer: ByteWriter,
+    offsetBytes: Int,
+    strideBytes: Int,
+    encoded: Seq[BigInt]
+  ): Unit = {
+    for ((word, idx) <- encoded.zipWithIndex) {
+      val base = offsetBytes + idx * strideBytes
+      for (b <- 0 until strideBytes) {
+        val byteVal = ((word >> (b * 8)) & BigInt(0xFF)).toInt
+        writer.putByte(base + b, byteVal)
+      }
+    }
   }
 
   private def encodeFloat(hwProfile: FoldedHwProfile, v: Double): Int =

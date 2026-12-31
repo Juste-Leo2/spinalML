@@ -117,7 +117,7 @@ object BundleExportRunner {{
     try:
         shutil.copy2(model_scala, tmp_model)
         tmp_runner.write_text(runner_code, encoding="utf-8")
-        console.print("[bold cyan]Packing weights.bin + config.json via Scala FoldedWeightPacker...[/]")
+        console.print("[bold cyan]Packing model.bin + config.json via Scala FoldedWeightPacker...[/]")
         cmd = [
             str(mill_bin),
             "-j", "1",
@@ -363,7 +363,7 @@ print(json.dumps({
         if rc_pack != 0:
             return rc_pack
         artifacts["config"] = str(resolved_out / "config.json")
-        artifacts["weights_bin"] = str(resolved_out / "weights.bin")
+        artifacts["model_bin"] = str(resolved_out / "model.bin")
 
     if as_json:
         print(json.dumps(payload, indent=2))
