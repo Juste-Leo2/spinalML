@@ -863,6 +863,43 @@ def _prepare_sdc_constraints(default_sdc: Path, hw_build_dir: Path, in_clk_hz: i
     return target_sdc
 
 
+_HEAP_ITER_RE = re.compile(r'at iteration #(\d+), type \w+:.*legal\s*=\s*(\d+)')
+_SA_ITER_RE = re.compile(r'at iteration #(\d+):.*wirelen\s*=\s*(\d+)')
+_ROUTER_ITER_RE = re.compile(r'iter=(\d+)\s+wires=(\d+)\s+overused=(\d+)')
+
+
+def _update_pnr_progress(line: str, state: Dict[str, Any]) -> str:
+    """Parses a nextpnr stdout line into a compact live status string."""
+    status = state.get("status", "Packing logic clusters...")
+
+    m_heap = _HEAP_ITER_RE.search(line)
+    m_sa = _SA_ITER_RE.search(line)
+    m_rt = _ROUTER_ITER_RE.search(line)
+
+    if m_heap:
+        status = f"Placing (HeAP #{m_heap.group(1)}, legal={m_heap.group(2)})"
+    elif m_sa:
+        status = f"Placing (SA #{m_sa.group(1)}, wirelen={m_sa.group(2)})"
+    elif m_rt:
+        overused = int(m_rt.group(3))
+        best = min(state.get("best_overused", overused), overused)
+        state["best_overused"] = best
+        status = f"Routing (iter={m_rt.group(1)}, overused={overused}, best={best})"
+    elif "Packing" in line:
+        status = "Packing logic clusters..."
+    elif "Placing" in line or "Running main analytical placer" in line:
+        status = "Placing cells (HeAP)..."
+    elif "Running simulated annealing" in line:
+        status = "Refining placement (SA)..."
+    elif "Running router" in line or "Routing" in line:
+        status = "Routing nets..."
+    elif "Timing" in line or "Max frequency for clock" in line:
+        status = "Static timing analysis..."
+
+    state["status"] = status
+    return status
+
+
 def _execute_nextpnr(
     board_cfg: Dict[str, Any],
     synth_json: Path,
@@ -888,9 +925,13 @@ def _execute_nextpnr(
         "--write", str(pnr_json),
         "--report", str(pnr_report_path),
     ]
-    if default_sdc and Path(default_sdc).exists() and "--sdc" not in extra_pnr_args:
+    sdc_path: Optional[Path] = None
+    if default_sdc:
+        cand = Path(default_sdc)
+        sdc_path = cand if cand.is_absolute() else (project_root / cand)
+    if sdc_path and sdc_path.exists() and "--sdc" not in extra_pnr_args:
         prepared_sdc = _prepare_sdc_constraints(
-            Path(default_sdc),
+            sdc_path,
             hw_build_dir,
             int(board_cfg["clk_freq"]),
             int(round(final_clk_mhz * 1_000_000.0)),
@@ -909,7 +950,8 @@ def _execute_nextpnr(
     resources: Dict[str, int] = {}
     timing_info: Dict[str, Any] = {"target_mhz": final_clk_mhz}
     t1 = time.time()
-    pnr_status = "Packing logic clusters..."
+    progress_state: Dict[str, Any] = {"status": "Packing logic clusters..."}
+    pnr_status = progress_state["status"]
 
     with Live(Spinner("dots", text=Text(f"[Step {step_label}] nextpnr : {pnr_status} (0.0s)", style="bold yellow")), console=console, refresh_per_second=10) as live:
         proc = subprocess.Popen(
@@ -939,14 +981,8 @@ def _execute_nextpnr(
         pnr_mux_seen: Dict[str, int] = {}
         for line in proc.stdout:
             log_file.write(line)
-            if "Packing" in line:
-                pnr_status = "Packing logic clusters..."
-            elif "Placing" in line:
-                pnr_status = "Placing cells (Simulated Annealing)..."
-            elif "Routing" in line:
-                pnr_status = "Routing nets..."
-            elif "Timing" in line:
-                pnr_status = "Static timing analysis..."
+            log_file.flush()
+            pnr_status = _update_pnr_progress(line, progress_state)
 
             m_lut = pnr_lut_regex.search(line)
             if m_lut:
@@ -983,7 +1019,7 @@ def _execute_nextpnr(
                 timing_info["fmax_mhz"] = float(m_fmax.group(1))
 
             elapsed = time.time() - t1
-            live.update(Spinner("dots", text=Text(f"[Step {step_label}] nextpnr Place & Route : {pnr_status} ({elapsed:.1f}s)", style="bold yellow")))
+            live.update(Spinner("dots", text=Text(f"[Step {step_label}] nextpnr : {pnr_status} ({elapsed:.1f}s)", style="bold yellow")))
 
         proc.wait()
 
@@ -1070,17 +1106,21 @@ def run_build(
     engine: Optional[str] = None,
     baud_override: Optional[int] = None,
     ignore_limits: bool = False,
+    skip_yosys: bool = False,
 ) -> int:
     """
     Orchestrates the entire hardware build pipeline:
     1. Optional compilation of .scala model -> Verilog
-    2. Yosys RTL Elaboration & Technology Mapping
+    2. Yosys RTL Elaboration & Technology Mapping (skipped with skip_yosys=True)
     3. nextpnr Placement & Routing
     4. Bitstream Packaging (gowin_pack)
     """
     project_root = get_project_root()
     start_total_time = time.time()
 
+    if skip_yosys and synth_only:
+        console.print("[bold red]Error: --skip-yosys cannot be combined with --synth-only.[/bold red]")
+        return 1
 
     # 1. Load board configuration
     try:
@@ -1100,67 +1140,92 @@ def run_build(
         hw_build_dir = project_root / "hw_build" / board_slug
     hw_build_dir.mkdir(parents=True, exist_ok=True)
 
-    log_path = hw_build_dir / "build.log"
-    log_file = open(log_path, "w", encoding="utf-8")
-
-    # 3. Source & constraint preparation
-    v_files, actual_top, adapted_cst, is_scala = _prepare_sources_and_constraints(
-        src=src,
-        project_root=project_root,
-        hw_build_dir=hw_build_dir,
-        board=board,
-        board_cfg=board_cfg,
-        clk_override=clk_override,
-        no_dsp=no_dsp,
-        rounding=rounding,
-        top_name=top_name,
-        cst_override=cst_override,
-        log_file=log_file,
-        engine=engine,
-        baud_override=baud_override,
-    )
-    if v_files is None or actual_top is None or adapted_cst is None:
-        log_file.close()
-        return 1
-
-    total_steps = 4 if is_scala else 3
-    step_synth = f"{2 if is_scala else 1}/{total_steps}"
-    step_pnr   = f"{3 if is_scala else 2}/{total_steps}"
-    step_pack  = f"{4 if is_scala else 3}/{total_steps}"
-
-    eda_env = get_eda_env()
     synth_json = hw_build_dir / "synth.json"
+    eda_env = get_eda_env()
     timing_info: Dict[str, Any] = {"target_mhz": final_clk_mhz}
+    resources: Dict[str, int] = {}
 
-    # 4. Yosys Synthesis
-    rc_synth, resources, duration_synth = _execute_yosys_synthesis(
-        board_cfg=board_cfg,
-        actual_top=actual_top,
-        v_files=v_files,
-        hw_build_dir=hw_build_dir,
-        synth_json=synth_json,
-        project_root=project_root,
-        eda_env=eda_env,
-        log_file=log_file,
-        no_dsp=no_dsp,
-        step_label=step_synth,
-    )
-    if rc_synth != 0:
-        log_file.close()
-        return rc_synth
+    if skip_yosys:
+        if not synth_json.exists():
+            console.print(f"[bold red]Error: --skip-yosys requires an existing netlist at {synth_json}.[/bold red]")
+            return 1
+        if src and src.exists() and src.is_file() and src.stat().st_mtime > synth_json.stat().st_mtime:
+            console.print(f"[bold yellow]Warning:[/bold yellow] {src} is newer than {synth_json}; reusing existing synthesis anyway.")
+        actual_top = top_name or board_cfg.get("build", {}).get("top_module", "top")
+        if cst_override and cst_override.exists():
+            adapted_cst = cst_override
+        elif (hw_build_dir / "pins.cst").exists():
+            adapted_cst = hw_build_dir / "pins.cst"
+        else:
+            default_cst = board_cfg.get("build", {}).get("default_cst")
+            if default_cst:
+                cand_cst = Path(default_cst)
+                adapted_cst = cand_cst if cand_cst.is_absolute() else (project_root / cand_cst)
+            else:
+                adapted_cst = hw_build_dir / "pins.cst"
+        step_pnr = "1/1" if pnr_only else "1/2"
+        step_pack = "2/2"
+        console.print(f"[bold cyan]Reusing existing synthesis:[/bold cyan] {synth_json} (skipping Scala & Yosys)")
+        log_path = hw_build_dir / "build.log"
+        log_file = open(log_path, "w", encoding="utf-8")
+    else:
+        log_path = hw_build_dir / "build.log"
+        log_file = open(log_path, "w", encoding="utf-8")
 
-    if synth_only:
-        log_file.close()
-        render_final_report(board_cfg, actual_top, resources, timing_info, None, duration_synth, stopped_at="synth")
-        return 0
+        # 3. Source & constraint preparation
+        v_files, actual_top, adapted_cst, is_scala = _prepare_sources_and_constraints(
+            src=src,
+            project_root=project_root,
+            hw_build_dir=hw_build_dir,
+            board=board,
+            board_cfg=board_cfg,
+            clk_override=clk_override,
+            no_dsp=no_dsp,
+            rounding=rounding,
+            top_name=top_name,
+            cst_override=cst_override,
+            log_file=log_file,
+            engine=engine,
+            baud_override=baud_override,
+        )
+        if v_files is None or actual_top is None or adapted_cst is None:
+            log_file.close()
+            return 1
 
-    # Intermediate Yosys summary & fail-fast check on hard resources (BSRAM / DSP)
-    console.print()
-    render_resource_table(f"Yosys Synthesis Estimate ({board_cfg['name']})", board_cfg, resources)
-    if not check_synth_limits(board_cfg, resources, ignore_limits=ignore_limits):
-        log_file.close()
-        return 1
-    console.print()
+        total_steps = 4 if is_scala else 3
+        step_synth = f"{2 if is_scala else 1}/{total_steps}"
+        step_pnr   = f"{3 if is_scala else 2}/{total_steps}"
+        step_pack  = f"{4 if is_scala else 3}/{total_steps}"
+
+        # 4. Yosys Synthesis
+        rc_synth, resources, duration_synth = _execute_yosys_synthesis(
+            board_cfg=board_cfg,
+            actual_top=actual_top,
+            v_files=v_files,
+            hw_build_dir=hw_build_dir,
+            synth_json=synth_json,
+            project_root=project_root,
+            eda_env=eda_env,
+            log_file=log_file,
+            no_dsp=no_dsp,
+            step_label=step_synth,
+        )
+        if rc_synth != 0:
+            log_file.close()
+            return rc_synth
+
+        if synth_only:
+            log_file.close()
+            render_final_report(board_cfg, actual_top, resources, timing_info, None, duration_synth, stopped_at="synth")
+            return 0
+
+        # Intermediate Yosys summary & fail-fast check on hard resources (BSRAM / DSP)
+        console.print()
+        render_resource_table(f"Yosys Synthesis Estimate ({board_cfg['name']})", board_cfg, resources)
+        if not check_synth_limits(board_cfg, resources, ignore_limits=ignore_limits):
+            log_file.close()
+            return 1
+        console.print()
 
     # 5. nextpnr Place & Route
     rc_pnr, pnr_res, pnr_timing, duration_pnr = _execute_nextpnr(
