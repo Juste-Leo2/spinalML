@@ -57,11 +57,15 @@ class AddrGen2DFormal extends Component {
     assume(dut.io.cmd.kStart <= 8)
     assume(!dut.io.aPort.valid) // cmdStart arrives before tile reads start
   }
+  when(!dut.io.setupReady) {
+    assume(!dut.io.cmdStart)
+    assume(!dut.io.aPort.valid)
+  }
   when(!active && !dut.io.cmdStart) {
     assume(!dut.io.aPort.valid)
   }
   // GemmEngine emits monotonic row & bounded kChunk steps within a tile
-  when(active && dut.io.aPort.valid) {
+  when(active && dut.io.setupReady && dut.io.aPort.valid) {
     assume(dut.io.aPort.row === dut.latchedRow.pull() || dut.io.aPort.row === (dut.latchedRow.pull() + 1).resized)
     assume(dut.kyCntReg.pull() < dut.cmdReg.kH.pull())
   }
@@ -88,15 +92,15 @@ class AddrGen2DFormal extends Component {
   }
 
   // Reachability: both padded OOB access and valid SRAM read can occur after cmdStart
-  cover(active && dut.io.aPort.valid && effOob)
-  cover(active && dut.io.memEn)
+  cover(active && dut.io.setupReady && dut.io.aPort.valid && effOob)
+  cover(active && dut.io.setupReady && dut.io.memEn)
 }
 
 object AddrGen2DFormal {
   def main(args: Array[String]): Unit = {
     FormalConfig
       .withSymbiYosys
-      .withBMC(8)
+      .withBMC(16)
       .withTimeout(120)
       .withDebug
       .withEngies(List(SmtBmc(solver = SmtBmcSolver.Boolector)))

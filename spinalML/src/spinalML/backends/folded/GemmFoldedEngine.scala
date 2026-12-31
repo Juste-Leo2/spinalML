@@ -385,7 +385,7 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
   // GemmEngine <-> AddrGen2D <-> SRAM_A
   aRdEn   := Mux(gemmSramRdReg, addrGen.io.memEn, aRdEnNonGemm)
   aRdAddr := Mux(gemmSramRdReg, addrGen.io.memAddr, aRdAddrNonGemm)
-  addrGen.io.cmdStart := gemm.io.cmd.fire
+  addrGen.io.cmdStart := False
   addrGen.io.aPort    <> gemm.io.aPort
   for (k <- 0 until macK) {
     addrGen.io.memData(k).assignFromBits(sramARdRaw(k))
@@ -1083,15 +1083,8 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
             gemmPhase  := 2
           }
         } elsewhen(gemmPhase === 2) {
-          // Issue GEMM command + AddrGen2D command
-          gemm.io.cmd.valid               := True
-          gemm.io.cmd.payload.curM        := tileCurM
-          gemm.io.cmd.payload.curN        := tileCurN
-          gemm.io.cmd.payload.curChunksK  := tileCurChunksK
-          gemm.io.cmd.payload.curLastMask := tileLastMask
-          gemm.io.cmd.payload.seedFromAcc := tileSeedAcc
-          gemm.io.cmd.payload.emitOut     := tileEmitOut
-
+          // Trigger multi-cycle AddrGen2D setup (0 extra cycles for Linear layers)
+          addrGen.io.cmdStart        := True
           addrGen.io.cmd.isLinear    := instrReg.isLinear
           addrGen.io.cmd.baseAddr    := tileABaseWord
           addrGen.io.cmd.hIn         := instrReg.hIn
@@ -1111,6 +1104,16 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
           addrGen.io.cmd.kxStart     := tileKx
           addrGen.io.cmd.kyStart     := tileKy
           addrGen.io.cmd.kStart      := tileKOff.resize(addrGen.io.cmd.kStart.getWidth)
+          gemmPhase := 6
+        } elsewhen(gemmPhase === 6) {
+          // Wait for AddrGen2D setup, then issue GEMM command
+          gemm.io.cmd.valid               := addrGen.io.setupReady
+          gemm.io.cmd.payload.curM        := tileCurM
+          gemm.io.cmd.payload.curN        := tileCurN
+          gemm.io.cmd.payload.curChunksK  := tileCurChunksK
+          gemm.io.cmd.payload.curLastMask := tileLastMask
+          gemm.io.cmd.payload.seedFromAcc := tileSeedAcc
+          gemm.io.cmd.payload.emitOut     := tileEmitOut
 
           val wordsPerRowOut = ((tileCurN +^ U(macK - 1)) >> log2Up(macK)).resize(sramAddrW + 2)
           when(gemm.io.cmd.fire) {
