@@ -232,6 +232,7 @@ def build_autorunner(opts: dict, tgt: dict, entry: dict, workspace_src: Path) ->
         acc_ctor_args = ", ".join(ctor_args)
         if ddr_cfg.get("present") and top_module == "TangPrimer20kDdr3SoC":
             final_in_clk = tgt["final_in_clk"]
+            diag_probes_arg = ",\n    enableDiagProbes = true" if os.environ.get("SPINALML_DIAG_PROBES") == "1" else ""
             soc_snippet = f"""
   println(s"[AutoRunner] Generating complete turnkey TangPrimer20kDdr3SoC top-level in '{target_dir}'...")
   val cfg = spinal.lib.bus.amba4.axi.Axi4Config(addressWidth = 32, dataWidth = {final_word_width}, idWidth = 4)
@@ -241,7 +242,7 @@ def build_autorunner(opts: dict, tgt: dict, entry: dict, workspace_src: Path) ->
     socClkFreq = BigInt({final_clk}),
     baudRate = BigInt({final_baud}),
     axiConfig = cfg,
-    outCount = {final_out_count}
+    outCount = {final_out_count}{diag_probes_arg}
   ))
 """
         else:

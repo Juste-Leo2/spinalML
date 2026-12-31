@@ -664,4 +664,70 @@ class FoldedSpatialTilingTest extends AnyFunSuite {
       timeoutCycles = 350000
     )
   }
+
+  test("Spatial tiling Verilator repro: SqueezeNet-like 3ch dense I8 Conv2D(pad=0,stride=2) + spill + DDR instr") {
+    val axiCfg = Axi4Config(addressWidth = 32, dataWidth = 128, idWidth = 4)
+    val engCfg = EngineConfig.GemmFolded(
+      macN = 4, macK = 4, vecLanes = 1, tileMax = (32, 32, 64),
+      onChipSramBudgetBytes = 2048,
+      spatialTiling = true,
+      streamInstrFromDdr = Some(true),
+      useBramBiasMul = Some(true),
+      rounding = RoundingMode.Rne
+    )
+    val spec: Seq[LayerSpec] = Seq(
+      Conv2D(3, 64, 3, stride = 2),
+      ReLU(),
+      MaxPool2D(3, 2),
+      Flatten(),
+      Linear(5 * 5 * 64, 8)
+    )
+    val rng = new Random(0x5A17)
+    val w0 = Seq.fill(64 * 3 * 3 * 3)(rng.nextInt(15) - 7)
+    val b0 = Seq.fill(64)(rng.nextInt(9) - 4)
+    val m0 = Seq.fill(64)(160)
+    val w4 = Seq.fill(8 * 5 * 5 * 64)(rng.nextInt(15) - 7)
+    val b4 = Seq.fill(8)(rng.nextInt(9) - 4)
+    val m4 = Seq.fill(8)(120)
+    val paramsMap = Map(
+      0 -> FoldedLayerParams(weightsInt = w0, biasesInt = b0, scaleMuls = m0, shift = 10, isW4 = false),
+      4 -> FoldedLayerParams(weightsInt = w4, biasesInt = b4, scaleMuls = m4, shift = 11, isW4 = false)
+    )
+    val plan = FoldedPlanner.plan(I8(), Seq(24, 24, 3), spec, paramsMap, engCfg, axiCfg.dataWidth, hasDdr = true)
+    assert(plan.streamInstrFromDdr)
+    assert(plan.useBramBiasMul)
+    assertPassesInBounds(plan)
+    println(s"[REPRO] passes=${plan.passes.length}, sramAWords=${plan.hwProfile.sramAWords}, opcodes=${plan.passes.take(6).map(_.getClass.getSimpleName)}")
+
+    val x = Array.fill(24 * 24 * 3)(rng.nextInt(15) - 7)
+    val y0 = new Array[Int](11 * 11 * 64)
+    for (yo <- 0 until 11; xo <- 0 until 11; oc <- 0 until 64) {
+      var acc = 0L
+      for (ky <- 0 until 3; kx <- 0 until 3; ic <- 0 until 3) {
+        val xv = x(((yo * 2 + ky) * 24 + (xo * 2 + kx)) * 3 + ic)
+        acc += xv.toLong * w0(oc * 27 + (ky * 3 + kx) * 3 + ic).toLong
+      }
+      y0((yo * 11 + xo) * 64 + oc) = math.max(0, clampI8(refRneShift((acc + b0(oc)) * m0(oc).toLong, 10)))
+    }
+    val y2 = maxPool2dRef(y0, 11, 11, 64, 3, 2)
+    val golden = linearRef(y2, 5 * 5 * 64, 8, w4, b4, m4, 11).map(_.toDouble).toSeq
+
+    val blob = plan.buildWeightBlob(paramsMap, axiCfg.dataWidth)
+    val memSpec = MemorySpec(capacityBytes = Some(1L << 21), spillBase = Some(0x80000L))
+    val compiled = SimConfig.compile(
+      new Accelerator(
+        dataType = I8(), inputShape = Seq(24, 24, 3), modelSpec = spec,
+        axiConfig = axiCfg, memory = memSpec, engineConfig = engCfg, foldedParams = paramsMap
+      )
+    )
+    UniversalTestHarness.run(
+      compiled = compiled,
+      weightsWords = bytesToWords(blob, 8),
+      imageWords = bytesToWords(x.map(_.toByte), 8),
+      expectedLogits = Some(golden),
+      imgBase = 0x10000L,
+      weightBase = 0x20000L,
+      timeoutCycles = 1500000
+    )
+  }
 }
