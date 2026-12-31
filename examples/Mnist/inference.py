@@ -615,12 +615,6 @@ def create_demo():
 
                 conn_status = gr.Textbox(label="Link Status", interactive=False)
 
-        gr.Markdown(
-            "<div style='text-align: center; color: #6b7280; font-size: 0.8rem; margin-top: 1.5rem;'>"
-            "Copyright (c) 2026 Léonard Adamo (Juste-Leo2) - SPDX-License-Identifier: MIT"
-            "</div>"
-        )
-
         canvas.change(
             fn=classify_digit,
             inputs=[canvas, port_input],
