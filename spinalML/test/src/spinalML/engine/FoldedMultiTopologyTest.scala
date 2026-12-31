@@ -370,6 +370,70 @@ class FoldedMultiTopologyTest extends AnyFunSuite {
     }
   }
 
+  test("GemmFolded(I8): strided Conv2D(stride=2, pad=1) and Conv1D(stride=2) bit-exact") {
+    val axiCfg = Axi4Config(addressWidth = 32, dataWidth = 128, idWidth = 4)
+    val engCfg = EngineConfig.GemmFolded.tang20kCompact
+
+    // A) Conv2D: 6x6x4, k=3, pad=1, stride=2 -> 3x3x4
+    val spec2d: Seq[LayerSpec] = Seq(
+      Conv2D(inChannels = 4, outChannels = 4, kernelSize = 3, padTop = 1, padLeft = 1, padBottom = 1, padRight = 1, stride = 2, customWeightType = Some(I4()))
+    )
+    val rng = new Random(0x5721D)
+    val cw  = Seq.fill(4 * 3 * 3 * 4)(signExtend4(rng.nextInt(16)))
+    val cb  = Seq.fill(4)(rng.nextInt(11) - 5)
+    val cm  = Seq.fill(4)(160)
+    val p2d = Map(0 -> FoldedLayerParams(weightsInt = cw, biasesInt = cb, scaleMuls = cm, shift = 9, isW4 = true))
+    val plan2d = FoldedPlanner.plan(I8(), Seq(6, 6, 4), spec2d, p2d, engCfg, axiCfg.dataWidth)
+    assert(plan2d.outputShape == Seq(3, 3, 4))
+
+    val img = Array.fill(6, 6, 4)(rng.nextInt(15) - 7)
+    val golden2d = for (yo <- 0 until 3; xo <- 0 until 3; oc <- 0 until 4) yield {
+      var acc = 0L
+      for (ky <- 0 until 3; kx <- 0 until 3) {
+        val iy = yo * 2 - 1 + ky
+        val ix = xo * 2 - 1 + kx
+        if (iy >= 0 && iy < 6 && ix >= 0 && ix < 6) {
+          for (ic <- 0 until 4) acc += img(iy)(ix)(ic).toLong * cw(oc * 36 + (ky * 3 + kx) * 4 + ic).toLong
+        }
+      }
+      clampI8(refRneShift((acc + cb(oc)) * cm(oc).toLong, 9)).toDouble
+    }
+    val compiled2d = SimConfig.compile(new Accelerator(dataType = I8(), inputShape = Seq(6, 6, 4), modelSpec = spec2d, axiConfig = axiCfg, engineConfig = engCfg, foldedParams = p2d))
+    UniversalTestHarness.run(
+      compiled = compiled2d,
+      weightsWords = bytesToWords(plan2d.buildWeightBlob(p2d, axiCfg.dataWidth), 8),
+      imageWords = bytesToWords((for (y <- 0 until 6; x <- 0 until 6; c <- 0 until 4) yield img(y)(x)(c).toByte).toArray, 8),
+      expectedLogits = Some(golden2d),
+      imgBase = 0x10000L, weightBase = 0x20000L, timeoutCycles = 80000
+    )
+
+    // B) Conv1D: 9x4, k=3, stride=2 -> 4x4
+    val spec1d: Seq[LayerSpec] = Seq(
+      Conv1D(inChannels = 4, outChannels = 4, kernelSize = 3, stride = 2, customWeightType = Some(I4()))
+    )
+    val w1 = Seq.fill(4 * 3 * 4)(signExtend4(rng.nextInt(16)))
+    val b1 = Seq.fill(4)(rng.nextInt(9) - 4)
+    val m1 = Seq.fill(4)(150)
+    val p1d = Map(0 -> FoldedLayerParams(weightsInt = w1, biasesInt = b1, scaleMuls = m1, shift = 9, isW4 = true))
+    val plan1d = FoldedPlanner.plan(I8(), Seq(9, 4), spec1d, p1d, engCfg, axiCfg.dataWidth)
+    assert(plan1d.outputShape == Seq(4, 4))
+
+    val sig = Array.fill(9, 4)(rng.nextInt(15) - 7)
+    val golden1d = for (pos <- 0 until 4; oc <- 0 until 4) yield {
+      var acc = 0L
+      for (kk <- 0 until 3; ic <- 0 until 4) acc += sig(pos * 2 + kk)(ic).toLong * w1(oc * 12 + kk * 4 + ic).toLong
+      clampI8(refRneShift((acc + b1(oc)) * m1(oc).toLong, 9)).toDouble
+    }
+    val compiled1d = SimConfig.compile(new Accelerator(dataType = I8(), inputShape = Seq(9, 4), modelSpec = spec1d, axiConfig = axiCfg, engineConfig = engCfg, foldedParams = p1d))
+    UniversalTestHarness.run(
+      compiled = compiled1d,
+      weightsWords = bytesToWords(plan1d.buildWeightBlob(p1d, axiCfg.dataWidth), 8),
+      imageWords = bytesToWords((for (l <- 0 until 9; c <- 0 until 4) yield sig(l)(c).toByte).toArray, 8),
+      expectedLogits = Some(golden1d),
+      imgBase = 0x10000L, weightBase = 0x20000L, timeoutCycles = 80000
+    )
+  }
+
   test("RuntimeArtifact: exports clean config.json and weights.bin for both GemmFolded and Dataflow") {
     val axiCfg = Axi4Config(addressWidth = 32, dataWidth = 128, idWidth = 4)
     val tmpDir = Files.createTempDirectory("spinalml-artifact-test")

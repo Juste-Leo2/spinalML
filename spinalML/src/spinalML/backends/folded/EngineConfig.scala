@@ -33,7 +33,7 @@ case class EngineConfig(
   pruneUnusedOps: Boolean = true,
   rounding: RoundingMode = RoundingConfig.current,
   dspConfig: DspConfig = DspConfig.default,
-  spatialTiling: Boolean = false
+  spatialTiling: Boolean = true
 ) {
   require(macN >= 1, s"EngineConfig: macN=$macN must be >= 1")
   require(macK >= 1 && isPow2(macK), s"EngineConfig: macK=$macK must be a power of 2")
@@ -78,7 +78,7 @@ object EngineConfig {
       pruneUnusedOps: Boolean = true,
       rounding: RoundingMode = RoundingConfig.current,
       dspConfig: DspConfig = DspConfig.default,
-      spatialTiling: Boolean = false
+      spatialTiling: Boolean = true
     ): EngineConfig = EngineConfig(
       mode = EngineMode.GemmFolded,
       macN = macN,

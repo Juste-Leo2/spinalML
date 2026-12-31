@@ -259,8 +259,8 @@ object FoldedPlanner {
     var needRequant = false
     var needRelu    = false
     var maxBias     = engineCfg.maxTileN
-    var maxHIn      = inputShape.headOption.getOrElse(1)
-    var maxWIn      = if (inputShape.length >= 2) inputShape(1) else 1
+    var maxHIn      = if (inputShape.length >= 3) inputShape(0) else 1
+    var maxWIn      = if (inputShape.length >= 3) inputShape(1) else inputShape.headOption.getOrElse(1)
     var maxHOut     = maxHIn
     var maxWOut     = maxWIn
     var maxCChunks  = 4
@@ -268,6 +268,8 @@ object FoldedPlanner {
     var maxKW       = 1
     var maxPadTop   = 2
     var maxPadLeft  = 2
+    var maxStrideH  = 4
+    var maxStrideW  = 4
     var maxRowElems    = engineCfg.vecLanes
     var maxRows        = 1
     var maxLogWindow   = 8
@@ -300,8 +302,10 @@ object FoldedPlanner {
     private val vecLanes = engineCfg.vecLanes
 
     def recordShapes(shIn: Seq[Int], shOut: Seq[Int]): Unit = {
-      if (shIn.length >= 2) { maxHIn = maxHIn max shIn(0); maxWIn = maxWIn max shIn(1) }
-      if (shOut.length >= 2) { maxHOut = maxHOut max shOut(0); maxWOut = maxWOut max shOut(1) }
+      if (shIn.length >= 3) { maxHIn = maxHIn max shIn(0); maxWIn = maxWIn max shIn(1) }
+      else if (shIn.length == 2) { maxWIn = maxWIn max shIn(0) }
+      if (shOut.length >= 3) { maxHOut = maxHOut max shOut(0); maxWOut = maxWOut max shOut(1) }
+      else if (shOut.length == 2) { maxWOut = maxWOut max shOut(0) }
     }
 
     private def recordGemmParams(inC: Int, outC: Int, wIs4Bit: Boolean, hasBiasSpec: Boolean): Unit = {
@@ -315,11 +319,13 @@ object FoldedPlanner {
       case c: Conv2D =>
         maxKH = maxKH max c.kernelSize; maxKW = maxKW max c.kernelSize
         maxPadTop = maxPadTop max c.padTop; maxPadLeft = maxPadLeft max c.padLeft
+        maxStrideH = maxStrideH max c.stride; maxStrideW = maxStrideW max c.stride
         val w4 = c.customWeightType.exists(_.getBitsWidth == 4) || p.isW4
         recordGemmParams(c.inChannels, c.outChannels, w4, c.hasBias)
         maxBias = maxBias max (c.outChannels min engineCfg.maxTileN)
       case c: Conv1D =>
         maxKW = maxKW max c.kernelSize
+        maxStrideW = maxStrideW max c.stride
         val w4 = c.customWeightType.exists(_.getBitsWidth == 4) || p.isW4
         recordGemmParams(c.inChannels, c.outChannels, w4, c.hasBias)
       case l: Linear =>
@@ -398,7 +404,7 @@ object FoldedPlanner {
         maxHIn = maxHIn max 2, maxWIn = maxWIn max 2,
         maxHOut = maxHOut max 2, maxWOut = maxWOut max 2,
         maxCChunks = maxCChunks max 2, maxKernelH = maxKH max 2, maxKernelW = maxKW max 2,
-        maxStrideH = 4, maxStrideW = 4, maxPadTop = maxPadTop, maxPadLeft = maxPadLeft, maxMemDepth = sramAWords
+        maxStrideH = maxStrideH, maxStrideW = maxStrideW, maxPadTop = maxPadTop, maxPadLeft = maxPadLeft, maxMemDepth = sramAWords
       )
       val pqCfg = PostQuantConfig(
         vecLanes = vecLanes, macK = macK, accBits = accBits, outElemBits = elemBits,
@@ -408,12 +414,32 @@ object FoldedPlanner {
         enableRelu = needRelu || !engineCfg.pruneUnusedOps,
         enableZeroPointOut = false, outFmts = Seq(QuantFmt.I8), rounding = engineCfg.rounding
       )
+      // Size ReducePoolUnit non-pow2 divider strictly from passes executed by VectorSfuCore;
+      // streamed GlobalAvgPassDesc runs outside VectorSfuCore with its own constant params.
+      var vpuNonPow2Avg = false
+      var vpuAvgMulBits = 1
+      var vpuAvgShift   = 8
+      for (p <- passes) p match {
+        case ap: Pool2dPassDesc if ap.isAvg =>
+          if (ap.avgMul != BigInt(0)) {
+            vpuNonPow2Avg = true
+            vpuAvgMulBits = vpuAvgMulBits max (ap.avgMul.bitLength max 1)
+          }
+          vpuAvgShift = vpuAvgShift max ap.avgShift
+        case rn: RowNormPassDesc if rn.isLayerNorm =>
+          if (rn.avgMul != BigInt(0)) {
+            vpuNonPow2Avg = true
+            vpuAvgMulBits = vpuAvgMulBits max (rn.avgMul.bitLength max 1)
+          }
+          vpuAvgShift = vpuAvgShift max rn.log2Elems
+        case _ =>
+      }
       val vecCfg = VectorSfuCoreConfig(
         vecLanes = vecLanes, maxRowElems = maxRowElems, maxRows = maxRows max 2, maxLogWindow = maxLogWindow,
         enabledAluOps = effAluOps, enabledSfuFuncs = effSfuFuncs, enabledReduceKinds = effRedOps,
         enableSoftmax = enSoftmax || !engineCfg.pruneUnusedOps,
         enableLayerNorm = enLayerNorm || !engineCfg.pruneUnusedOps,
-        enableNonPow2Avg = needNonPow2Avg, avgMulBits = maxAvgMulBits, maxAvgShift = maxAvgShift,
+        enableNonPow2Avg = vpuNonPow2Avg, avgMulBits = vpuAvgMulBits, maxAvgShift = vpuAvgShift,
         logBase = logBase, rounding = engineCfg.rounding, dspConfig = engineCfg.dspConfig
       )
       FoldedHwProfile(
@@ -461,35 +487,47 @@ object FoldedPlanner {
       best
     }
 
-    def rowAligned(wIn: Int, inC: Int, wOut: Int, outC: Int, macK: Int, wordBytes: Int, axiBytes: Int): Boolean = {
-      val inRowBytes  = wIn * ((inC + macK - 1) / macK) * wordBytes
+    def rowAligned(wIn: Int, inC: Int, wOut: Int, outC: Int, macK: Int, wordBytes: Int, axiBytes: Int, inRowBytesOverride: Option[Int] = None): Boolean = {
+      val inRowBytes  = inRowBytesOverride.getOrElse(wIn * ((inC + macK - 1) / macK) * wordBytes)
       val outRowBytes = wOut * ((outC + macK - 1) / macK) * wordBytes
-      (inRowBytes % axiBytes == 0) && (outRowBytes % axiBytes == 0)
+      if (wordBytes % 4 == 0) (inRowBytes % 4 == 0) && (outRowBytes % 4 == 0)
+      else (inRowBytes % axiBytes == 0) && (outRowBytes % axiBytes == 0)
     }
 
     def choose(
       hIn: Int, wIn: Int, inC: Int, hOut: Int, wOut: Int, outC: Int,
-      kH: Int, strideH: Int, padTop: Int, sramAWords: Int, macK: Int, wordBytes: Int, axiBytes: Int
+      kH: Int, strideH: Int, padTop: Int, sramAWords: Int, macK: Int, wordBytes: Int, axiBytes: Int,
+      inRowBytesOverride: Option[Int] = None
     ): Option[Spec] = {
-      if (!rowAligned(wIn, inC, wOut, outC, macK, wordBytes, axiBytes)) return None
+      if (!rowAligned(wIn, inC, wOut, outC, macK, wordBytes, axiBytes, inRowBytesOverride)) return None
       val inRowWords  = wIn * ((inC + macK - 1) / macK)
       val outRowWords = wOut * ((outC + macK - 1) / macK)
+      val inRowBytes  = inRowBytesOverride.getOrElse(inRowWords * wordBytes)
       var tileH = hOut
       while (tileH >= 1) {
         val maxInRows = maxBandInRows(hIn, hOut, kH, strideH, padTop, tileH)
         if (maxInRows * inRowWords + tileH * outRowWords <= sramAWords) {
-          return Some(Spec(tileH, maxInRows, inRowWords, outRowWords, inRowWords * wordBytes, outRowWords * wordBytes))
+          return Some(Spec(tileH, maxInRows, inRowWords, outRowWords, inRowBytes, outRowWords * wordBytes))
         }
         tileH -= 1
       }
       None
     }
 
+    def concatRowAligned(cChunksA: Int, cChunksB: Int, cChunksOut: Int, wordBytes: Int, axiBytes: Int): Boolean = {
+      val aB = cChunksA * wordBytes
+      val bB = cChunksB * wordBytes
+      val oB = cChunksOut * wordBytes
+      if (wordBytes % 4 == 0) (aB % 4 == 0) && (bB % 4 == 0) && (oB % 4 == 0)
+      else (aB % axiBytes == 0) && (bB % axiBytes == 0) && (oB % axiBytes == 0)
+    }
+
     def minBandWords(
       hIn: Int, wIn: Int, inC: Int, hOut: Int, wOut: Int, outC: Int,
-      kH: Int, strideH: Int, padTop: Int, macK: Int, wordBytes: Int, axiBytes: Int
+      kH: Int, strideH: Int, padTop: Int, macK: Int, wordBytes: Int, axiBytes: Int,
+      inRowBytesOverride: Option[Int] = None
     ): Option[Int] = {
-      if (!rowAligned(wIn, inC, wOut, outC, macK, wordBytes, axiBytes)) return None
+      if (!rowAligned(wIn, inC, wOut, outC, macK, wordBytes, axiBytes, inRowBytesOverride)) return None
       val inRowWords  = wIn * ((inC + macK - 1) / macK)
       val outRowWords = wOut * ((outC + macK - 1) / macK)
       val maxInRows   = maxBandInRows(hIn, hOut, kH, strideH, padTop, tileH = 1)
@@ -511,7 +549,8 @@ object FoldedPlanner {
     wordBytes: Int,
     features: FeatureAccumulator,
     sramAWords: Int,
-    inputInDdr: Boolean = false
+    inputInDdr: Boolean = false,
+    inDense: Boolean = false
   ) {
     val passes        = scala.collection.mutable.ArrayBuffer[FoldedPassDesc]()
     val nodeWordAddrs = scala.collection.mutable.HashMap[Int, Int]()
@@ -582,9 +621,9 @@ object FoldedPlanner {
       (inDdrBase, inUsePrimary, outDdrOff)
     }
 
-    private def allocGemmWeights(nTot: Int, mTot: Int, kTiles: Int, totalChunks: Int, wWordBytes: Int): Int = {
+    private def allocGemmWeights(nTot: Int, kTiles: Int, totalChunks: Int, wWordBytes: Int): Int = {
       val layerDdrOff = ddrCursor
-      for (nStart <- 0 until nTot by engineCfg.maxTileN; mStart <- 0 until mTot by engineCfg.maxTileM; kt <- 0 until kTiles) {
+      for (nStart <- 0 until nTot by engineCfg.maxTileN; kt <- 0 until kTiles) {
         val curN       = (nTot - nStart) min engineCfg.maxTileN
         val kOff       = kt * engineCfg.maxChunksK
         val curChunks  = (totalChunks - kOff) min engineCfg.maxChunksK
@@ -628,45 +667,7 @@ object FoldedPlanner {
           passes += VpuAluPassDesc(VecAluOp.Add, nodeWordAddrs(a), nodeWordAddrs(b), dstB, shapeToSramWords(outShape, macK), outShape.product, 0)
           nodeWordAddrs(outNodeId) = dstB; arena.releaseDead(idx); idx + 1
         case cc: Concat =>
-          val a = inNodes(0)
-          val b = inNodes(1)
-          val shA = nodeShapes(a)
-          val shB = nodeShapes(b)
-          val effAxis = if (cc.axis < 0) shA.length + cc.axis else cc.axis
-          ensureLoaded(a, Set(b))
-          ensureLoaded(b, Set(a))
-          val dstB = allocDst(shapeToSramWords(outShape, macK), outNodeId, Set(a, b))
-          if (effAxis == 0) {
-            passes += ConcatPassDesc(
-              isChannelAxis = false,
-              srcABaseWord = nodeWordAddrs(a),
-              srcBBaseWord = nodeWordAddrs(b),
-              dstBaseWord = dstB,
-              countA = shapeToSramWords(shA, macK),
-              countB = shapeToSramWords(shB, macK),
-              cChunksA = 1,
-              chA = 1,
-              chB = 1
-            )
-          } else {
-            val numRows = if (shA.length >= 2) shA.dropRight(1).product else 1
-            val chA = shA.last
-            val chB = shB.last
-            val cChunksA = (chA + macK - 1) / macK
-            val cChunksB = (chB + macK - 1) / macK
-            passes += ConcatPassDesc(
-              isChannelAxis = true,
-              srcABaseWord = nodeWordAddrs(a),
-              srcBBaseWord = nodeWordAddrs(b),
-              dstBaseWord = dstB,
-              countA = numRows,
-              countB = cChunksB,
-              cChunksA = cChunksA,
-              chA = chA,
-              chB = chB
-            )
-          }
-          nodeWordAddrs(outNodeId) = dstB; arena.releaseDead(idx); idx + 1
+          emitConcat(idx, inNodes(0), inNodes(1), outNodeId, cc, outShape); idx + 1
         case lr: LeakyReLU =>
           ensureLoaded(inNode, Set.empty)
           emitUnaryAlu(idx, inNode, outNodeId, outShape, VecAluOp.LeakyRelu, lr.shift); idx + 1
@@ -688,6 +689,80 @@ object FoldedPlanner {
           emitRowNorm(idx, inNode, outNodeId, inShape, outShape, isLayerNorm = true, ln.features); idx + 1
         case other =>
           throw new IllegalArgumentException(s"FoldedPlanner: unsupported LayerSpec ${other.getClass.getSimpleName}")
+      }
+    }
+
+    private def emitConcat(idx: Int, a: Int, b: Int, outNodeId: Int, cc: Concat, outShape: Seq[Int]): Unit = {
+      val shA = nodeShapes(a)
+      val shB = nodeShapes(b)
+      val effAxis = if (cc.axis < 0) shA.length + cc.axis else cc.axis
+      val inAWords = shapeToSramWords(shA, macK)
+      val inBWords = shapeToSramWords(shB, macK)
+      val outWords = shapeToSramWords(outShape, macK)
+      if (effAxis == 0) {
+        ensureLoaded(a, Set(b))
+        ensureLoaded(b, Set(a))
+        val dstB = allocDst(outWords, outNodeId, Set(a, b))
+        passes += ConcatPassDesc(false, nodeWordAddrs(a), nodeWordAddrs(b), dstB, inAWords, inBWords, 1, 1, 1)
+        nodeWordAddrs(outNodeId) = dstB
+        arena.releaseDead(idx)
+        return
+      }
+
+      val numRows    = if (shA.length >= 2) shA.dropRight(1).product else 1
+      val chA        = shA.last
+      val chB        = shB.last
+      val chOut      = outShape.last
+      val cChunksA   = (chA + macK - 1) / macK
+      val cChunksB   = (chB + macK - 1) / macK
+      val cChunksOut = (chOut + macK - 1) / macK
+      val canTile    = engineCfg.spatialTiling && !(inDense && inputInDdr && (a == 0 || b == 0)) &&
+        (inAWords + inBWords + outWords > sramAWords) &&
+        BandTiling.concatRowAligned(cChunksA, cChunksB, cChunksOut, wordBytes, axiBytes)
+
+      if (!canTile) {
+        ensureLoaded(a, Set(b))
+        ensureLoaded(b, Set(a))
+        val dstB = allocDst(outWords, outNodeId, Set(a, b))
+        passes += ConcatPassDesc(true, nodeWordAddrs(a), nodeWordAddrs(b), dstB, numRows, cChunksB, cChunksA, chA, chB)
+        nodeWordAddrs(outNodeId) = dstB
+        arena.releaseDead(idx)
+        return
+      }
+
+      arena.evictAll(onEvict)
+      val aUsePrimary = (a == 0) && inputInDdr
+      val bUsePrimary = (b == 0) && inputInDdr
+      val ddrA = if (aUsePrimary) 0 else spilledSlots.getOrElse(a,
+        throw new IllegalStateException(s"Tiled Concat input node $a missing from DDR slots"))._1
+      val ddrB = if (bUsePrimary) 0 else spilledSlots.getOrElse(b,
+        throw new IllegalStateException(s"Tiled Concat input node $b missing from DDR slots"))._1
+      val outDdrOff = spillCursor
+      spillCursor += alignUp(outWords * wordBytes, axiBytes)
+      spillUsed = true
+      spilledSlots(outNodeId) = (outDdrOff, outWords)
+      nodeWordAddrs(outNodeId) = 0
+
+      val rowWordsTot = cChunksA + cChunksB + cChunksOut
+      val rowsPerBand = (sramAWords / rowWordsTot) min numRows
+      require(rowsPerBand >= 1, s"FoldedPlanner: sramAWords=$sramAWords too small for 1 Concat row ($rowWordsTot words)")
+      val rowBytesA   = cChunksA * wordBytes
+      val rowBytesB   = cChunksB * wordBytes
+      val rowBytesOut = cChunksOut * wordBytes
+      var r = 0
+      while (r < numRows) {
+        val br    = (numRows - r) min rowsPerBand
+        val wA    = br * cChunksA
+        val wB    = br * cChunksB
+        val wOut  = br * cChunksOut
+        val aBase = 0
+        val bBase = wA
+        val oBase = wA + wB
+        passes += DmaSpillPassDesc(false, aBase, ddrA + r * rowBytesA, wA, aUsePrimary)
+        passes += DmaSpillPassDesc(false, bBase, ddrB + r * rowBytesB, wB, bUsePrimary)
+        passes += ConcatPassDesc(true, aBase, bBase, oBase, br, cChunksB, cChunksA, chA, chB)
+        passes += DmaSpillPassDesc(true, oBase, outDdrOff + r * rowBytesOut, wOut, false)
+        r += br
       }
     }
 
@@ -724,8 +799,37 @@ object FoldedPlanner {
       val inWords  = shapeToSramWords(inShape, macK)
       val outWords = shapeToSramWords(outShape, macK)
       val is2d     = inShape.length == 3 && outShape.length == 3
+      val canStreamGap = engineCfg.spatialTiling && is2d && !isFloat && elemBits == 8 && wordBytes == 4 &&
+        isAvg && hOut == 1 && wOut == 1 && kH == hIn && kW == wIn &&
+        (inWords + outWords > sramAWords) && !(inNode == 0 && inputInDdr && inDense)
+      if (canStreamGap) {
+        val accWords  = cc * macK
+        val freeForIn = sramAWords - accWords - outWords
+        val totalPx   = hIn * wIn
+        val chunkPx   = (freeForIn / cc) min totalPx
+        if (chunkPx >= 1) {
+          val (inDdrBase, inUsePrimary, outDdrOff) = prepareTiledBuffers(inNode, outNodeId, None, outWords)
+          val pxBytes   = cc * wordBytes
+          val accBase   = chunkPx * cc
+          val dstBase   = accBase + accWords
+          var pStart    = 0
+          while (pStart < totalPx) {
+            val bp      = (totalPx - pStart) min chunkPx
+            val isFirst = pStart == 0
+            val isLast  = (pStart + bp) == totalPx
+            passes += DmaSpillPassDesc(false, 0, inDdrBase + pStart * pxBytes, bp * cc, inUsePrimary)
+            passes += GlobalAvgPassDesc(0, accBase, dstBase, bp, cc, isFirst, isLast, avgShift, avgMul)
+            if (isLast) {
+              passes += DmaSpillPassDesc(true, dstBase, outDdrOff, outWords, false)
+            }
+            pStart += bp
+          }
+          return
+        }
+      }
+      val inRowBytesOv = if (inNode == 0 && inputInDdr && inDense) Some(wIn * inShape.last * (elemBits / 8)) else None
       val bandOpt  = if (engineCfg.spatialTiling && is2d && (inWords + outWords > sramAWords || (inNode == 0 && inputInDdr))) {
-        BandTiling.choose(hIn, wIn, inShape.last, hOut, wOut, ch, kH, stride, 0, sramAWords, macK, wordBytes, axiBytes)
+        BandTiling.choose(hIn, wIn, inShape.last, hOut, wOut, ch, kH, stride, 0, sramAWords, macK, wordBytes, axiBytes, inRowBytesOv)
       } else None
       bandOpt match {
         case Some(bt) =>
@@ -796,9 +900,10 @@ object FoldedPlanner {
       val dstRowWords = (nTot + macK - 1) / macK
       val inWords     = shapeToSramWords(inShape, macK)
       val outWords    = mTot * dstRowWords
-      val (padTop, padLeft) = spec match {
-        case c: Conv2D => (c.padTop, c.padLeft)
-        case _         => (0, 0)
+      val (padTop, padLeft, strideH, strideW) = spec match {
+        case c: Conv2D => (c.padTop, c.padLeft, c.stride, c.stride)
+        case c: Conv1D => (0, 0, 1, c.stride)
+        case _         => (0, 0, 1, 1)
       }
       val wIs4Bit    = specW4 || p.isW4
       val wWordBytes = (macN * macK * (if (wIs4Bit) 4 else elemBits)) / 8
@@ -808,9 +913,10 @@ object FoldedPlanner {
       val tailMask   = if (inC % macK == 0) fullMask else (1 << (inC % macK)) - 1
       val biasEn     = gemmHasBias(spec)
 
+      val inRowBytesOv = if (inNode == 0 && inputInDdr && inDense) Some(wIn * inC * (elemBits / 8)) else None
       val bandOpt = if (engineCfg.spatialTiling && spec.isInstanceOf[Conv2D] &&
         (inWords + outWords > sramAWords || (inNode == 0 && inputInDdr))) {
-        BandTiling.choose(hIn, wIn, inC, hOut, wOut, nTot, kH, 1, padTop, sramAWords, macK, wordBytes, axiBytes)
+        BandTiling.choose(hIn, wIn, inC, hOut, wOut, nTot, kH, strideH, padTop, sramAWords, macK, wordBytes, axiBytes, inRowBytesOv)
       } else None
 
       bandOpt match {
@@ -819,23 +925,20 @@ object FoldedPlanner {
           val (inDdrBase, inUsePrimary, outDdrOff) = prepareTiledBuffers(inNode, effOutNodeId, aliasOpt, outWords)
           val dstBase = bt.maxBandInWords
           val layerBank = wBankCursor & 1
-          val mTilesToOff = scala.collection.mutable.HashMap[Int, Int]()
+          val layerDdrOff = allocGemmWeights(nTot, kTiles, totalChunks, wWordBytes)
           var yOut = 0
           while (yOut < hOut) {
             val bh = (hOut - yOut) min bt.tileH
             val bandM = bh * wOut
-            val bandMTiles = (bandM + engineCfg.maxTileM - 1) / engineCfg.maxTileM
-            val bandDdrOff = mTilesToOff.getOrElseUpdate(bandMTiles,
-              allocGemmWeights(nTot, bandM, kTiles, totalChunks, wWordBytes))
-            val (yInStart, bandHIn, effPadTop) = BandTiling.bandInBounds(yOut, bh, hIn, kH, 1, padTop)
+            val (yInStart, bandHIn, effPadTop) = BandTiling.bandInBounds(yOut, bh, hIn, kH, strideH, padTop)
             passes += DmaSpillPassDesc(false, 0, inDdrBase + yInStart * bt.inRowBytes, bandHIn * bt.inRowWords, inUsePrimary)
             passes += GemmPassDesc(
-              bank = layerBank, needLoadW = true, wIs4Bit = wIs4Bit, wDdrOffsetBytes = bandDdrOff,
+              bank = layerBank, needLoadW = true, wIs4Bit = wIs4Bit, wDdrOffsetBytes = layerDdrOff,
               mTot = bandM, nTot = nTot, totalChunks = totalChunks, kTiles = kTiles,
               tailMask = tailMask, isLinear = false,
               aBaseWord = 0,
               hIn = bandHIn, wIn = wIn, wOut = wOut, cChunks = cChunks, wordsPerRow = wIn * cChunks,
-              kH = kH, kW = kW, strideH = 1, strideW = 1, padTop = effPadTop, padLeft = padLeft,
+              kH = kH, kW = kW, strideH = strideH, strideW = strideW, padTop = effPadTop, padLeft = padLeft,
               dstBaseWord = dstBase, dstRowStrideWords = dstRowWords,
               biasEn = biasEn, requantEn = !isFloat, reluEn = fuseRelu, zpOut = p.zpOut,
               srcLayerIdx = idx, inKReal = inC
@@ -849,14 +952,14 @@ object FoldedPlanner {
           val inBase      = ensureLoaded(inNode, Set.empty)
           val dstBase     = allocDst(outWords, effOutNodeId, Set(inNode))
           val layerBank   = wBankCursor & 1
-          val layerDdrOff = allocGemmWeights(nTot, mTot, kTiles, totalChunks, wWordBytes)
+          val layerDdrOff = allocGemmWeights(nTot, kTiles, totalChunks, wWordBytes)
           passes += GemmPassDesc(
             bank = layerBank, needLoadW = true, wIs4Bit = wIs4Bit, wDdrOffsetBytes = layerDdrOff,
             mTot = mTot, nTot = nTot, totalChunks = totalChunks, kTiles = kTiles,
             tailMask = tailMask, isLinear = isLinear,
             aBaseWord = inBase,
             hIn = hIn, wIn = wIn, wOut = wOut, cChunks = cChunks, wordsPerRow = wIn * cChunks,
-            kH = kH, kW = kW, strideH = 1, strideW = 1, padTop = padTop, padLeft = padLeft,
+            kH = kH, kW = kW, strideH = strideH, strideW = strideW, padTop = padTop, padLeft = padLeft,
             dstBaseWord = dstBase, dstRowStrideWords = dstRowWords,
             biasEn = biasEn, requantEn = !isFloat, reluEn = fuseRelu, zpOut = p.zpOut,
             srcLayerIdx = idx, inKReal = inC
@@ -899,8 +1002,10 @@ object FoldedPlanner {
     val budgetWords = (engineCfg.onChipSramBudgetBytes * 2 / 3) / wordBytes
     val inWords     = shapeToSramWords(inputShape, macK)
     val inDense     = inputShape.length == 3 && (inputShape.last % macK != 0)
-    val sramAWords  = computeSramAWords(modelSpec, layerInputs, nodeShapes, consumerCounts, budgetWords, inWords, inDense, engineCfg.spatialTiling, macK, wordBytes, axiBytes)
-    val inputInDdr  = engineCfg.spatialTiling && !inDense && (inWords > sramAWords)
+    val inDenseRowB = if (inDense) inputShape(1) * inputShape(2) * (elemBits / 8) else 0
+    val inDenseAlgn = !inDense || (if (wordBytes % 4 == 0) (inDenseRowB % 4 == 0) else (inDenseRowB % axiBytes == 0))
+    val sramAWords  = computeSramAWords(modelSpec, layerInputs, nodeShapes, consumerCounts, budgetWords, inWords, inDense, inDenseAlgn, engineCfg.spatialTiling, isFloat, elemBits, macK, wordBytes, axiBytes)
+    val inputInDdr  = engineCfg.spatialTiling && inDenseAlgn && (inWords > sramAWords)
 
     val features = new FeatureAccumulator(inputShape, engineCfg, isFloat, elemBits, accBits, expBits, mantBits, logBase, sramAWords)
     for ((spec, idx) <- modelSpec.zipWithIndex) {
@@ -913,7 +1018,7 @@ object FoldedPlanner {
     }
 
     val scheduler = new PassScheduler(
-      modelSpec, layerInputs, nodeShapes, nodeLastUse, consumerCounts, paramsByLayer, engineCfg, isFloat, elemBits, axiBytes, wordBytes, features, sramAWords, inputInDdr
+      modelSpec, layerInputs, nodeShapes, nodeLastUse, consumerCounts, paramsByLayer, engineCfg, isFloat, elemBits, axiBytes, wordBytes, features, sramAWords, inputInDdr, inDense
     )
     scheduler.scheduleAll(inWords)
 
@@ -949,6 +1054,69 @@ object FoldedPlanner {
     })
   }
 
+  private def minBandWordsForLayer(
+    spec: LayerSpec,
+    inNodes: Seq[Int],
+    nodeShapes: Seq[Seq[Int]],
+    shOut: Seq[Int],
+    inDense: Boolean,
+    inDenseAlgn: Boolean,
+    isFloat: Boolean,
+    elemBits: Int,
+    macK: Int,
+    wordBytes: Int,
+    axiBytes: Int
+  ): Option[Int] = {
+    val inNode  = inNodes.head
+    val shIn    = nodeShapes(inNode)
+    val inRowOv = if (inNode == 0 && inDense && inDenseAlgn) Some(shIn(1) * shIn(2) * (elemBits / 8)) else None
+    spec match {
+      case c: Conv2D =>
+        BandTiling.minBandWords(shIn(0), shIn(1), c.inChannels, shOut(0), shOut(1), c.outChannels, c.kernelSize, c.stride, c.padTop, macK, wordBytes, axiBytes, inRowOv)
+      case mp: MaxPool2D =>
+        BandTiling.minBandWords(shIn(0), shIn(1), shIn(2), shOut(0), shOut(1), shOut(2), mp.poolSize, mp.stride, 0, macK, wordBytes, axiBytes, inRowOv)
+      case ap: AvgPool2D =>
+        val isGap = shIn.length == 3 && shOut.length == 3 &&
+          shOut(0) == 1 && shOut(1) == 1 && ap.poolSize == shIn(0) && ap.poolSize == shIn(1) &&
+          !isFloat && elemBits == 8 && wordBytes == 4 && !(inNode == 0 && inDense)
+        if (isGap) {
+          val cc = (shOut(2) + macK - 1) / macK
+          Some(cc * macK + 2 * cc)
+        } else {
+          BandTiling.minBandWords(shIn(0), shIn(1), shIn(2), shOut(0), shOut(1), shOut(2), ap.poolSize, ap.stride, 0, macK, wordBytes, axiBytes, inRowOv)
+        }
+      case cc: Concat =>
+        val shA = nodeShapes(inNodes(0))
+        val shB = nodeShapes(inNodes(1))
+        val effAxis = if (cc.axis < 0) shA.length + cc.axis else cc.axis
+        val ccA = (shA.last + macK - 1) / macK
+        val ccB = (shB.last + macK - 1) / macK
+        val ccO = (shOut.last + macK - 1) / macK
+        if (effAxis != 0 && BandTiling.concatRowAligned(ccA, ccB, ccO, wordBytes, axiBytes)) {
+          Some(ccA + ccB + ccO)
+        } else None
+      case _ => None
+    }
+  }
+
+  private def fullLayerWords(
+    spec: LayerSpec,
+    inNodes: Seq[Int],
+    nodeShapes: Seq[Seq[Int]],
+    shOut: Seq[Int],
+    macK: Int
+  ): Int = {
+    val shIn = nodeShapes(inNodes.head)
+    spec match {
+      case _: Flatten if !(shIn.length == 3 && (shIn(0) * shIn(1) > 1) && (shIn(2) % macK != 0)) =>
+        shapeToSramWords(shIn, macK)
+      case _: Add | _: Concat =>
+        shapeToSramWords(nodeShapes(inNodes(0)), macK) + shapeToSramWords(nodeShapes(inNodes(1)), macK) + shapeToSramWords(shOut, macK)
+      case _ =>
+        shapeToSramWords(shIn, macK) + shapeToSramWords(shOut, macK)
+    }
+  }
+
   private def computeSramAWords(
     modelSpec: Seq[LayerSpec],
     layerInputs: Seq[Seq[Int]],
@@ -957,7 +1125,10 @@ object FoldedPlanner {
     budgetWords: Int,
     inWords: Int,
     inDense: Boolean,
+    inDenseAlgn: Boolean,
     spatialTiling: Boolean,
+    isFloat: Boolean,
+    elemBits: Int,
     macK: Int,
     wordBytes: Int,
     axiBytes: Int
@@ -975,30 +1146,14 @@ object FoldedPlanner {
       return budgetWords max minLayerLiveWords
     }
 
-    val minInput = if (inDense) inWords else 16
+    val minInput = if (inDense && !inDenseAlgn) inWords else 16
     val minOut   = shapeToSramWords(nodeShapes.last, macK)
     val minLayer = modelSpec.zipWithIndex.collect {
       case (spec, idx) if !isFusedReluAt(idx, modelSpec, layerInputs, consumerCounts) =>
-        val inNodes = layerInputs(idx)
-        val shIn    = nodeShapes(inNodes.head)
-        val shOut   = nodeShapes(idx + 1)
-        val fullInOut = spec match {
-          case _: Flatten if !(shIn.length == 3 && (shIn(0) * shIn(1) > 1) && (shIn(2) % macK != 0)) =>
-            shapeToSramWords(shIn, macK)
-          case _: Add | _: Concat =>
-            shapeToSramWords(nodeShapes(inNodes(0)), macK) + shapeToSramWords(nodeShapes(inNodes(1)), macK) + shapeToSramWords(shOut, macK)
-          case _ =>
-            shapeToSramWords(shIn, macK) + shapeToSramWords(shOut, macK)
-        }
-        val bandOpt = spec match {
-          case c: Conv2D =>
-            BandTiling.minBandWords(shIn(0), shIn(1), c.inChannels, shOut(0), shOut(1), c.outChannels, c.kernelSize, 1, c.padTop, macK, wordBytes, axiBytes)
-          case mp: MaxPool2D =>
-            BandTiling.minBandWords(shIn(0), shIn(1), shIn(2), shOut(0), shOut(1), shOut(2), mp.poolSize, mp.stride, 0, macK, wordBytes, axiBytes)
-          case ap: AvgPool2D =>
-            BandTiling.minBandWords(shIn(0), shIn(1), shIn(2), shOut(0), shOut(1), shOut(2), ap.poolSize, ap.stride, 0, macK, wordBytes, axiBytes)
-          case _ => None
-        }
+        val inNodes   = layerInputs(idx)
+        val shOut     = nodeShapes(idx + 1)
+        val fullInOut = fullLayerWords(spec, inNodes, nodeShapes, shOut, macK)
+        val bandOpt   = minBandWordsForLayer(spec, inNodes, nodeShapes, shOut, inDense, inDenseAlgn, isFloat, elemBits, macK, wordBytes, axiBytes)
         bandOpt.map(_ min fullInOut).getOrElse(fullInOut)
     }.foldLeft(minInput max minOut)(_ max _)
     budgetWords max minLayer

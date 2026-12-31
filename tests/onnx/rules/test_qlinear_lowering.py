@@ -10,7 +10,7 @@ import pytest
 onnx = pytest.importorskip("onnx")
 from onnx import TensorProto, helper, numpy_helper  # noqa: E402
 
-from spinalml_cli.onnx_bridge import quantize_layers_i8  # noqa: E402
+from spinalml_cli.onnx_bridge import generate_model_scala, quantize_layers_i8  # noqa: E402
 from conftest import assert_pipeline_ok, load_and_canonicalize, save_model  # noqa: E402
 
 
@@ -148,3 +148,68 @@ def test_qlinear_conv_signed_int8_zp_zero_does_not_insert_relu(tmp_path: Path):
     )
     ir, _, _ = load_and_canonicalize(path)
     assert [n.op for n in ir.nodes] == ["QuantizeLinear", "Conv", "DequantizeLinear"]
+
+
+def test_concat_unifies_branch_qparams_and_silences_absorbed_warnings(tmp_path):
+    w_1x1 = np.ones((2, 1, 1, 1), dtype=np.int8)
+    w_out = np.ones((2, 4, 1, 1), dtype=np.int8)
+    x = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 1, 4, 4])
+    y = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 2, 4, 4])
+    nodes = [
+        helper.make_node("QuantizeLinear", ["x", "xs", "xzp"], ["xq"]),
+        helper.make_node(
+            "QLinearConv",
+            ["xq", "xs", "xzp", "wa", "ws", "wzp", "sa", "zp0"],
+            ["aq"],
+            kernel_shape=[1, 1],
+        ),
+        helper.make_node(
+            "QLinearConv",
+            ["xq", "xs", "xzp", "wb", "ws", "wzp", "sb", "zp0"],
+            ["bq"],
+            kernel_shape=[1, 1],
+        ),
+        helper.make_node("DequantizeLinear", ["aq", "sa", "zp0"], ["af"]),
+        helper.make_node("DequantizeLinear", ["bq", "sb", "zp0"], ["bf"]),
+        helper.make_node("Concat", ["af", "bf"], ["cf"], axis=1),
+        helper.make_node("QuantizeLinear", ["cf", "sb", "zp0"], ["cq"]),
+        helper.make_node(
+            "QLinearConv",
+            ["cq", "sb", "zp0", "wc", "ws", "wzp", "sc", "zp0"],
+            ["yq"],
+            kernel_shape=[1, 1],
+        ),
+        helper.make_node("DequantizeLinear", ["yq", "sc", "zp0"], ["y"]),
+    ]
+    path = save_model(
+        tmp_path,
+        "qlinear_concat_unify",
+        nodes,
+        [x],
+        [y],
+        inits=[
+            numpy_helper.from_array(np.array(0.5, dtype=np.float32), "xs"),
+            numpy_helper.from_array(np.array(12, dtype=np.int8), "xzp"),
+            numpy_helper.from_array(np.array(0, dtype=np.int8), "zp0"),
+            numpy_helper.from_array(np.array(0.1, dtype=np.float32), "ws"),
+            numpy_helper.from_array(np.array(0, dtype=np.int8), "wzp"),
+            numpy_helper.from_array(np.array(2.0, dtype=np.float32), "sa"),
+            numpy_helper.from_array(np.array(5.0, dtype=np.float32), "sb"),
+            numpy_helper.from_array(np.array(3.0, dtype=np.float32), "sc"),
+            numpy_helper.from_array(w_1x1, "wa"),
+            numpy_helper.from_array(w_1x1, "wb"),
+            numpy_helper.from_array(w_out, "wc"),
+        ],
+    )
+    ir, weights, canon = load_and_canonicalize(path)
+    assert any("unify_concat_qparams" in m for m in canon.applied)
+
+    cg = generate_model_scala(ir, weights=weights)
+    # Branch A (originally 2.0) and Branch B (5.0) both unified to Concat QuantizeLinear scale 5.0.
+    assert cg.layer_qparams[0]["out_scale"] == pytest.approx(5.0)
+    assert cg.layer_qparams[1]["out_scale"] == pytest.approx(5.0)
+    assert cg.layer_qparams[3]["in_scale"] == pytest.approx(5.0)
+
+    # Absorbed symmetric Q/DQ nodes are quiet; non-zero input zero_point stays warned.
+    assert len(cg.warnings) == 1
+    assert "zero_point=12" in cg.warnings[0]

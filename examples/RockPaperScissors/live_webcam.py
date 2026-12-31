@@ -29,6 +29,19 @@ BOX_COLORS = {
 }
 
 
+def _resolve_input_scale(bundle_dir: Path, cfg: dict) -> Optional[float]:
+    cfg_scale = float(cfg.get("io", {}).get("input", {}).get("scale", 1.0))
+    if cfg_scale > 0.0 and abs(cfg_scale - 1.0) > 1e-12:
+        return cfg_scale
+    params_files = sorted(bundle_dir.glob("*.params.json"))
+    if params_files:
+        params = json.loads(params_files[0].read_text(encoding="utf-8"))
+        ps = params.get("input_scale")
+        if ps is not None and float(ps) > 0.0:
+            return float(ps)
+    return None
+
+
 class FpgaUartClient:
     """Persistent high-speed UART link matching SpinalML config.json."""
 
@@ -42,6 +55,7 @@ class FpgaUartClient:
         self.axi_bytes = max(1, int(mem.get("axi_data_bits", 128)) // 8)
         self.out_count = int(cfg["io"]["output"]["bytes"])
         self.out_scale = float(cfg["io"]["output"]["scale"])
+        self.in_scale = _resolve_input_scale(bundle_dir, cfg)
         self.baud = int(baud_override if baud_override is not None else cfg["uart"]["baudrate"])
         weights_blob = (bundle_dir / cfg["artifacts"]["weights"]).read_bytes()
 
@@ -55,7 +69,8 @@ class FpgaUartClient:
             self.ser.close()
             raise ConnectionError(f"FPGA did not answer protocol v1 on {port} @ {self.baud}")
 
-        print(f"[FPGA] Connected on {port} @ {self.baud} baud, uploading weights ({len(weights_blob)} B)...")
+        in_scale_msg = f"{self.in_scale:.6g}" if self.in_scale is not None else "raw"
+        print(f"[FPGA] Connected on {port} @ {self.baud} baud (in_scale={in_scale_msg}), uploading weights ({len(weights_blob)} B)...")
         self._write_mem(self.weight_base, weights_blob)
         print("[FPGA] Ready.")
 
@@ -74,7 +89,9 @@ class FpgaUartClient:
             print()
         self.ser.flush()
 
-    def infer(self, img_i8: np.ndarray) -> np.ndarray:
+    def infer(self, img_i8: np.ndarray, x_f32: Optional[np.ndarray] = None) -> np.ndarray:
+        if self.in_scale is not None and x_f32 is not None:
+            img_i8 = np.clip(np.rint(x_f32[0] / self.in_scale), -128, 127).astype(np.int8)
         self._write_mem(self.img_base, img_i8.tobytes())
         cmds = bytearray()
         for csr_addr, val in ((0x08, self.img_base), (0x0C, self.weight_base), (0x00, 0x01)):
@@ -141,7 +158,7 @@ def main() -> None:
     if args.fpga:
         fpga_client = FpgaUartClient(args.bundle, args.fpga, args.baud)
         backend_name = f"Tang Primer 20K DDR3 ({args.fpga})"
-        infer_fn = lambda q_i8, _x: fpga_client.infer(q_i8)
+        infer_fn = lambda q_i8, x_f32: fpga_client.infer(q_i8, x_f32)
     else:
         onnx_path = args.onnx if args.onnx is not None else (ROOT / "rps_int8.onnx")
         onnx_fn = _load_onnx_sim(onnx_path)

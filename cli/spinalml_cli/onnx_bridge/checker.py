@@ -148,8 +148,14 @@ def _check_conv(
             errors.append(f"[ENGINE_LIMIT] {label}: explicit pads={pads} requires Conv2D padding (supported on engine 'folded' only)")
             ok = False
     strides = node.attrs.get("strides", [])
-    if any(s != 1 for s in strides):
-        errors.append(f"[HW_CONSTRAINT] {label}: Conv strides={strides} is not yet supported in LayerSpec.Conv2D/Conv1D")
+    if len(strides) == 2 and strides[0] != strides[1]:
+        errors.append(f"[HW_CONSTRAINT] {label}: Conv2D requires equal H/W strides, got strides={strides}")
+        ok = False
+    elif any(s < 1 for s in strides):
+        errors.append(f"[HW_CONSTRAINT] {label}: Conv strides={strides} must be >= 1")
+        ok = False
+    elif any(s != 1 for s in strides) and engine == "dataflow":
+        errors.append(f"[ENGINE_LIMIT] {label}: Conv strides={strides} is supported on engine 'folded' only")
         ok = False
     return ok
 

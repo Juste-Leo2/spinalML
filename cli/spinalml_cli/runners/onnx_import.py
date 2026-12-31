@@ -126,7 +126,7 @@ object BundleExportRunner {{
             "spinalML.runMain",
             "spinalml_auto.BundleExportRunner",
         ]
-        res = subprocess.run(cmd, cwd=str(project_root), env=setup_tool_env(), capture_output=True, text=True)
+        res = subprocess.run(cmd, cwd=str(project_root), env=setup_tool_env(), capture_output=True, text=True, encoding="utf-8", errors="replace")
         if res.returncode != 0:
             tail = ((res.stdout or "") + "\n" + (res.stderr or "")).strip().splitlines()[-30:]
             console.print("[bold red]Error:[/] Scala bundle export failed:")
@@ -187,7 +187,7 @@ def run_onnx_import(
             "'target': lookup_op(n, d).spinal_target} for d, n in cat]; "
             "print(json.dumps({'coverage': cov, 'ops': rows}))"
         )
-        res = subprocess.run([py_bin, "-c", script], env=_subprocess_env(), capture_output=True, text=True)
+        res = subprocess.run([py_bin, "-c", script], env=_subprocess_env(), capture_output=True, text=True, encoding="utf-8", errors="replace")
         if res.returncode != 0:
             console.print(f"[bold red]Error:[/] {(res.stderr or res.stdout).strip()}")
             return res.returncode
@@ -321,6 +321,8 @@ print(json.dumps({
         env=_subprocess_env(),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     if res.returncode != 0:
         console.print(f"[bold red]Error:[/] {(res.stderr or res.stdout).strip()}")

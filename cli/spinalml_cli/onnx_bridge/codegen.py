@@ -160,19 +160,27 @@ def _lower_conv(state: _CodegenState, node: SpinalIrNode, in0: str, in_var: str,
         if kh != kw:
             raise ValueError(f"Conv2D ({node.name}) requires square kernel, got ({kh}, {kw})")
         p_top, p_left, p_bot, p_right, pad_arg = _conv2d_pad_args(node)
-        strides = node.attrs.get("strides", [1, 1])
-        if any(s != 1 for s in strides):
-            state.warnings.append(f"Conv2D ({node.name}) strides={strides} ignored (LayerSpec Conv2D uses stride=1)")
-        state.emit(v, f"{in_var}.conv2d(outChannels = {out_c}, kernelSize = {kh}{bias_arg}{pad_arg})")
-        out_sh = [in_sh[0] + p_top + p_bot - kh + 1, in_sh[1] + p_left + p_right - kw + 1, out_c]
+        strides = [int(s) for s in node.attrs.get("strides", [1, 1])]
+        sh = strides[0] if len(strides) >= 1 else 1
+        sw = strides[1] if len(strides) >= 2 else sh
+        if sh != sw or sh < 1:
+            raise ValueError(f"Conv2D ({node.name}) requires uniform stride >= 1, got strides={strides}")
+        stride_arg = f", stride = {sh}" if sh != 1 else ""
+        state.emit(v, f"{in_var}.conv2d(outChannels = {out_c}, kernelSize = {kh}{bias_arg}{pad_arg}{stride_arg})")
+        out_sh = [(in_sh[0] + p_top + p_bot - kh) // sh + 1, (in_sh[1] + p_left + p_right - kw) // sw + 1, out_c]
         _record_weight_entry(
             state, w_name, b_name, has_bias, "O_kH_kW_I",
             lambda w: state.np_mod.transpose(w, (0, 2, 3, 1)),
         )
     elif len(w_shape) == 3:
         out_c, _, kl = w_shape
-        state.emit(v, f"{in_var}.conv1d(outChannels = {out_c}, kernelSize = {kl}{bias_arg})")
-        out_sh = [in_sh[0] - kl + 1, out_c]
+        strides = [int(s) for s in node.attrs.get("strides", [1])]
+        sl = strides[0] if len(strides) >= 1 else 1
+        if sl < 1:
+            raise ValueError(f"Conv1D ({node.name}) requires stride >= 1, got strides={strides}")
+        stride_arg = f", stride = {sl}" if sl != 1 else ""
+        state.emit(v, f"{in_var}.conv1d(outChannels = {out_c}, kernelSize = {kl}{bias_arg}{stride_arg})")
+        out_sh = [(in_sh[0] - kl) // sl + 1, out_c]
         _record_weight_entry(
             state, w_name, b_name, has_bias, "O_kL_I",
             lambda w: state.np_mod.transpose(w, (0, 2, 1)),
@@ -349,7 +357,9 @@ def _lower_node(state: _CodegenState, node: SpinalIrNode) -> None:
     if op == "Constant":
         return
     if op in ("QuantizeLinear", "DequantizeLinear"):
-        state.warnings.append(f"{op} ({node.name or node.id}) treated as pass-through in structural Model.scala")
+        if not node.attrs.get("_qdq_absorbed"):
+            reason = node.attrs.get("_qdq_warn_reason") or "treated as pass-through in structural Model.scala"
+            state.warnings.append(f"{op} ({node.name or node.id}) {reason}")
         _bind_passthrough(state, node, node.inputs[0])
         return
 
@@ -436,12 +446,14 @@ import spinalML.nn._
 
 case class {class_name}(
   override val axiConfig: Axi4Config = Axi4Config(addressWidth = 32, dataWidth = 128, idWidth = 4),
-  override val engineConfig: EngineConfig = {_engine_ctor(engine)}
+  override val engineConfig: EngineConfig = {_engine_ctor(engine)},
+  override val memory: MemorySpec = MemorySpec(spillBase = Some(0x04000000L))
 ) extends Accelerator(
   dataType = {_dtype_ctor(dtype)},
   inputShape = {class_name}.inputShape,
   modelGraph = Some({class_name}.graph),
   axiConfig = axiConfig,
+  memory = memory,
   engineConfig = engineConfig
 )
 

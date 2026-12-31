@@ -14,7 +14,8 @@ class FoldedPlannerArenaTest extends AnyFunSuite {
     macK = 4,
     vecLanes = 1,
     tileMax = (32, 32, 64),
-    onChipSramBudgetBytes = budgetBytes
+    onChipSramBudgetBytes = budgetBytes,
+    spatialTiling = false
   )
 
   private def assertNoIntraLayerOverlap(plan: FoldedPlan): Unit = {

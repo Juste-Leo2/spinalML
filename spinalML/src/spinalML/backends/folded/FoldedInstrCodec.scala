@@ -240,6 +240,16 @@ object FoldedInstrCodec {
         defaults("cChunks")      = cat.cChunksA
         defaults("curCols")      = cat.chA
         defaults("vpuRowElems")  = cat.chB
+      case ga: GlobalAvgPassDesc =>
+        defaults("opcode")       = FoldedOpcode.GLOBAL_AVG
+        defaults("vpuSubOp")     = (if (ga.isFirst) 1 else 0) | (if (ga.isLast) 2 else 0)
+        defaults("aBaseWord")    = ga.srcBaseWord
+        defaults("srcBBaseWord") = ga.accBaseWord
+        defaults("dstBaseWord")  = ga.dstBaseWord
+        defaults("totalWords")   = ga.chunkPixels
+        defaults("cChunks")      = ga.cChunks
+        defaults("shift")        = ga.avgShift
+        defaults("avgMul")       = ga.avgMul
     }
 
     var acc = BigInt(0)

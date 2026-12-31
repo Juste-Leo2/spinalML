@@ -275,4 +275,327 @@ class FoldedSpatialTilingTest extends AnyFunSuite {
       timeoutCycles = 200000
     )
   }
+
+  test("Spatial tiling keeps sramAWords bounded at 4096 for 224x224x4 and unaligned 53x47x4") {
+    val cfg = EngineConfig.GemmFolded(
+      macN = 4, macK = 4, vecLanes = 1, tileMax = (32, 32, 64),
+      onChipSramBudgetBytes = 24576, spatialTiling = true
+    )
+    val spec224: Seq[LayerSpec] = Seq(
+      Conv2D(4, 16, 3, padTop = 1, padLeft = 1, padBottom = 1, padRight = 1, stride = 2, customWeightType = Some(I8())),
+      ReLU(),
+      MaxPool2D(2, 2),
+      MaxPool2D(2, 2),
+      MaxPool2D(2, 2),
+      MaxPool2D(2, 2),
+      Flatten(),
+      Linear(7 * 7 * 16, 8, customWeightType = Some(I8()))
+    )
+    val plan224 = FoldedPlanner.plan(I8(), Seq(224, 224, 4), spec224, Map.empty, cfg, 128)
+    assert(plan224.hwProfile.sramAWords == 4096, s"Expected 4096w for 224x224x4, got ${plan224.hwProfile.sramAWords}")
+    assert(plan224.inputInDdr)
+    assertPassesInBounds(plan224)
+
+    val spec53: Seq[LayerSpec] = Seq(
+      Conv2D(4, 8, 3, padTop = 1, padLeft = 1, padBottom = 1, padRight = 1, customWeightType = Some(I8())),
+      ReLU(),
+      MaxPool2D(2, 2),
+      MaxPool2D(2, 2),
+      MaxPool2D(2, 2),
+      Flatten(),
+      Linear(6 * 5 * 8, 8, customWeightType = Some(I8()))
+    )
+    val plan53 = FoldedPlanner.plan(I8(), Seq(53, 47, 4), spec53, Map.empty, cfg, 128)
+    assert(plan53.hwProfile.sramAWords == 4096, s"Expected 4096w for unaligned 53x47x4, got ${plan53.hwProfile.sramAWords}")
+    assert(plan53.passes.count { case g: GemmPassDesc => g.srcLayerIdx == 0; case _ => false } >= 2)
+    assertPassesInBounds(plan53)
+  }
+
+  test("Spatial tiling Verilator bit-exact: unaligned rows (17x17x4, rowBytes=68/136) with WSTRB and head-skip") {
+    val axiCfg = Axi4Config(addressWidth = 32, dataWidth = 128, idWidth = 4)
+    val engCfg = EngineConfig.GemmFolded(
+      macN = 4, macK = 4, vecLanes = 1, tileMax = (16, 8, 64),
+      onChipSramBudgetBytes = 1024, // sramAWords = 170w < 289w inputWords -> inputInDdr = true & multi-band!
+      spatialTiling = true,
+      rounding = RoundingMode.Rne
+    )
+    val spec: Seq[LayerSpec] = Seq(
+      Conv2D(4, 8, 3, padTop = 1, padLeft = 1, padBottom = 1, padRight = 1, customWeightType = Some(I4())),
+      ReLU(),
+      Conv2D(8, 4, 3, padTop = 1, padLeft = 1, padBottom = 1, padRight = 1, customWeightType = Some(I4())),
+      ReLU(),
+      MaxPool2D(2, 2), // 8x8x4 = 64w < 170w (fits in sramA for final output!)
+      Flatten()
+    )
+    val rng = new Random(0x5347)
+    val w0  = Seq.fill(8 * 3 * 3 * 4)(signExtend4(rng.nextInt(16)))
+    val b0  = Seq.fill(8)(rng.nextInt(9) - 4)
+    val m0  = Seq.fill(8)(160)
+    val w2  = Seq.fill(4 * 3 * 3 * 8)(signExtend4(rng.nextInt(16)))
+    val b2  = Seq.fill(4)(rng.nextInt(9) - 4)
+    val m2  = Seq.fill(4)(140)
+    val paramsMap = Map(
+      0 -> FoldedLayerParams(weightsInt = w0, biasesInt = b0, scaleMuls = m0, shift = 9, isW4 = true),
+      2 -> FoldedLayerParams(weightsInt = w2, biasesInt = b2, scaleMuls = m2, shift = 10, isW4 = true)
+    )
+    val plan = FoldedPlanner.plan(I8(), Seq(17, 17, 4), spec, paramsMap, engCfg, axiCfg.dataWidth)
+    assert(plan.inputInDdr, "Expected inputInDdr=true for unaligned 17x17x4")
+    assert(plan.hwProfile.sramAWords == 170)
+    assert(plan.passes.count { case g: GemmPassDesc => g.srcLayerIdx == 0; case _ => false } >= 4)
+    assert(plan.passes.count { case g: GemmPassDesc => g.srcLayerIdx == 2; case _ => false } >= 4)
+    assertPassesInBounds(plan)
+
+    val x = Array.fill(17 * 17 * 4)(rng.nextInt(15) - 7)
+    val y0 = conv2dReluRef(x, 17, 17, 4, 8, 3, 1, w0, b0, m0, 9)
+    val y2 = conv2dReluRef(y0, 17, 17, 8, 4, 3, 1, w2, b2, m2, 10)
+    val y4 = maxPool2dRef(y2, 17, 17, 4, 2, 2)
+
+    val blob    = plan.buildWeightBlob(paramsMap, axiCfg.dataWidth)
+    val memSpec = MemorySpec(capacityBytes = Some(1L << 20), spillBase = Some(0x80000L))
+    val compiled = SimConfig.compile(
+      new Accelerator(
+        dataType = I8(), inputShape = Seq(17, 17, 4), modelSpec = spec,
+        axiConfig = axiCfg, memory = memSpec, engineConfig = engCfg, foldedParams = paramsMap
+      )
+    )
+    UniversalTestHarness.run(
+      compiled = compiled,
+      weightsWords = bytesToWords(blob, 8),
+      imageWords = bytesToWords(x.map(_.toByte), 8),
+      expectedLogits = Some(y4.map(_.toDouble).toSeq),
+      imgBase = 0x10000L,
+      weightBase = 0x20000L,
+      timeoutCycles = 350000
+    )
+  }
+
+  test("Spatial tiling Verilator bit-exact: multi-band strided Conv2D(stride=2, pad=1)") {
+    val axiCfg = Axi4Config(addressWidth = 32, dataWidth = 128, idWidth = 4)
+    val engCfg = EngineConfig.GemmFolded(
+      macN = 4, macK = 4, vecLanes = 1, tileMax = (16, 8, 64),
+      onChipSramBudgetBytes = 1024, // sramAWords = 170w < 400w inputWords -> inputInDdr=true & multi-band!
+      spatialTiling = true,
+      rounding = RoundingMode.Rne
+    )
+    val spec: Seq[LayerSpec] = Seq(
+      Conv2D(4, 8, 3, padTop = 1, padLeft = 1, padBottom = 1, padRight = 1, stride = 2, customWeightType = Some(I4())),
+      ReLU(),
+      MaxPool2D(2, 2), // 5x5x8 = 50w < 170w
+      Flatten()
+    )
+    val rng = new Random(0x2B2D)
+    val w0  = Seq.fill(8 * 3 * 3 * 4)(signExtend4(rng.nextInt(16)))
+    val b0  = Seq.fill(8)(rng.nextInt(9) - 4)
+    val m0  = Seq.fill(8)(160)
+    val paramsMap = Map(0 -> FoldedLayerParams(weightsInt = w0, biasesInt = b0, scaleMuls = m0, shift = 9, isW4 = true))
+    val plan = FoldedPlanner.plan(I8(), Seq(20, 20, 4), spec, paramsMap, engCfg, axiCfg.dataWidth)
+    assert(plan.inputInDdr)
+    assert(plan.passes.count { case g: GemmPassDesc => g.srcLayerIdx == 0; case _ => false } >= 2)
+    assertPassesInBounds(plan)
+
+    val x = Array.fill(20 * 20 * 4)(rng.nextInt(15) - 7)
+    val y0 = new Array[Int](10 * 10 * 8)
+    for (yo <- 0 until 10; xo <- 0 until 10; oc <- 0 until 8) {
+      var acc = 0L
+      for (ky <- 0 until 3; kx <- 0 until 3; ic <- 0 until 4) {
+        val yi = yo * 2 + ky - 1
+        val xi = xo * 2 + kx - 1
+        val xv = if (yi >= 0 && yi < 20 && xi >= 0 && xi < 20) x((yi * 20 + xi) * 4 + ic) else 0
+        acc += xv.toLong * w0(oc * 36 + (ky * 3 + kx) * 4 + ic).toLong
+      }
+      y0((yo * 10 + xo) * 8 + oc) = math.max(0, clampI8(refRneShift((acc + b0(oc)) * m0(oc).toLong, 9)))
+    }
+    val golden = maxPool2dRef(y0, 10, 10, 8, 2, 2).map(_.toDouble).toSeq
+
+    val blob    = plan.buildWeightBlob(paramsMap, axiCfg.dataWidth)
+    val memSpec = MemorySpec(capacityBytes = Some(1L << 20), spillBase = Some(0x80000L))
+    val compiled = SimConfig.compile(
+      new Accelerator(
+        dataType = I8(), inputShape = Seq(20, 20, 4), modelSpec = spec,
+        axiConfig = axiCfg, memory = memSpec, engineConfig = engCfg, foldedParams = paramsMap
+      )
+    )
+    UniversalTestHarness.run(
+      compiled = compiled,
+      weightsWords = bytesToWords(blob, 8),
+      imageWords = bytesToWords(x.map(_.toByte), 8),
+      expectedLogits = Some(golden),
+      imgBase = 0x10000L,
+      weightBase = 0x20000L,
+      timeoutCycles = 250000
+    )
+  }
+
+  test("Spatial tiling Verilator bit-exact: band-tiled channel-axis Concat stays bounded in SRAM_A") {
+    val axiCfg = Axi4Config(addressWidth = 32, dataWidth = 128, idWidth = 4)
+    val engCfg = EngineConfig.GemmFolded(
+      macN = 4, macK = 4, vecLanes = 1, tileMax = (16, 8, 64),
+      onChipSramBudgetBytes = 1024, // sramAWords = 170w < (12*12*2 + 12*12*2 + 12*12*4 = 1152w)
+      spatialTiling = true,
+      rounding = RoundingMode.Rne
+    )
+    // Fire-like DAG: 12x12x4 -> branchA(Conv 1x1 -> 8ch) + branchB(Conv 1x1 -> 8ch) -> Concat(16ch) -> MaxPool(6x6x16=144w? wait 12/3=4 -> 4x4x16=64w)
+    val graph = DagGraph(Seq(12, 12, 4)) { x =>
+      val a = x.conv2d(outChannels = 8, kernelSize = 1, customWeightType = Some(I4())).relu()
+      val b = x.conv2d(outChannels = 8, kernelSize = 1, customWeightType = Some(I4())).relu()
+      a.concat(b, axis = -1).maxPool2d(poolSize = 3, stride = 3)
+    }
+    val rng = new Random(0xCA7C)
+    val wA  = Seq.fill(8 * 4)(signExtend4(rng.nextInt(16)))
+    val bA  = Seq.fill(8)(rng.nextInt(9) - 4)
+    val mA  = Seq.fill(8)(160)
+    val wB  = Seq.fill(8 * 4)(signExtend4(rng.nextInt(16)))
+    val bB  = Seq.fill(8)(rng.nextInt(9) - 4)
+    val mB  = Seq.fill(8)(150)
+
+    val paramsMap = Map(
+      0 -> FoldedLayerParams(weightsInt = wA, biasesInt = bA, scaleMuls = mA, shift = 9, isW4 = true),
+      2 -> FoldedLayerParams(weightsInt = wB, biasesInt = bB, scaleMuls = mB, shift = 9, isW4 = true)
+    )
+    val plan = FoldedPlanner.planGraph(I8(), graph, paramsMap, engCfg, axiCfg.dataWidth)
+    assert(plan.hwProfile.sramAWords == 170, s"Expected bounded sramA=170w, got ${plan.hwProfile.sramAWords}")
+    val catPasses = plan.passes.collect { case c: ConcatPassDesc => c }
+    assert(catPasses.length >= 4, s"Expected multi-band Concat passes, got ${catPasses.length}")
+    assertPassesInBounds(plan)
+
+    val x = Array.fill(12 * 12 * 4)(rng.nextInt(15) - 7)
+    val yA = conv2dReluRef(x, 12, 12, 4, 8, 1, 0, wA, bA, mA, 9)
+    val yB = conv2dReluRef(x, 12, 12, 4, 8, 1, 0, wB, bB, mB, 9)
+    val yCat = new Array[Int](12 * 12 * 16)
+    for (p <- 0 until 144) {
+      Array.copy(yA, p * 8, yCat, p * 16, 8)
+      Array.copy(yB, p * 8, yCat, p * 16 + 8, 8)
+    }
+    val golden = maxPool2dRef(yCat, 12, 12, 16, 3, 3).map(_.toDouble).toSeq
+
+    val blob    = plan.buildWeightBlob(paramsMap, axiCfg.dataWidth)
+    val memSpec = MemorySpec(capacityBytes = Some(1L << 20), spillBase = Some(0x80000L))
+    val compiled = SimConfig.compile(
+      new Accelerator(
+        dataType = I8(), inputShape = Seq(12, 12, 4), modelGraph = Some(graph),
+        axiConfig = axiCfg, memory = memSpec, engineConfig = engCfg, foldedParams = paramsMap
+      )
+    )
+    UniversalTestHarness.run(
+      compiled = compiled,
+      weightsWords = bytesToWords(blob, 8),
+      imageWords = bytesToWords(x.map(_.toByte), 8),
+      expectedLogits = Some(golden),
+      imgBase = 0x10000L,
+      weightBase = 0x20000L,
+      timeoutCycles = 250000
+    )
+  }
+
+  test("Spatial tiling Verilator bit-exact: dense RGB (C=3) input streams from DDR3 with multi-band Conv2D") {
+    val axiCfg = Axi4Config(addressWidth = 32, dataWidth = 128, idWidth = 4)
+    val engCfg = EngineConfig.GemmFolded(
+      macN = 4, macK = 4, vecLanes = 1, tileMax = (16, 8, 64),
+      onChipSramBudgetBytes = 1024, // sramAWords = 170w < 20*20*1 = 400w RGB dense input
+      spatialTiling = true,
+      rounding = RoundingMode.Rne
+    )
+    // wIn=20, C=3 -> rowBytes = 60 (4-byte aligned, unaligned to 16-byte AXI beat!)
+    val spec: Seq[LayerSpec] = Seq(
+      Conv2D(3, 8, 3, padTop = 1, padLeft = 1, padBottom = 1, padRight = 1, stride = 2, customWeightType = Some(I4())),
+      ReLU(),
+      MaxPool2D(2, 2), // 5x5x8 = 50w
+      Flatten()
+    )
+    val rng = new Random(0x26B3)
+    val w0  = Seq.fill(8 * 3 * 3 * 3)(signExtend4(rng.nextInt(16)))
+    val b0  = Seq.fill(8)(rng.nextInt(9) - 4)
+    val m0  = Seq.fill(8)(160)
+    val paramsMap = Map(0 -> FoldedLayerParams(weightsInt = w0, biasesInt = b0, scaleMuls = m0, shift = 9, isW4 = true))
+    val plan = FoldedPlanner.plan(I8(), Seq(20, 20, 3), spec, paramsMap, engCfg, axiCfg.dataWidth)
+    assert(plan.hwProfile.sramAWords == 170, s"Expected bounded sramA=170w, got ${plan.hwProfile.sramAWords}")
+    assert(plan.inputInDdr, "Expected dense RGB 20x20x3 input to stream directly from inputDdrAddr")
+    assert(plan.passes.count { case g: GemmPassDesc => g.srcLayerIdx == 0; case _ => false } >= 2)
+    assertPassesInBounds(plan)
+
+    val x = Array.fill(20 * 20 * 3)(rng.nextInt(15) - 7)
+    val y0 = new Array[Int](10 * 10 * 8)
+    for (yo <- 0 until 10; xo <- 0 until 10; oc <- 0 until 8) {
+      var acc = 0L
+      for (ky <- 0 until 3; kx <- 0 until 3; ic <- 0 until 3) {
+        val yi = yo * 2 + ky - 1
+        val xi = xo * 2 + kx - 1
+        val xv = if (yi >= 0 && yi < 20 && xi >= 0 && xi < 20) x((yi * 20 + xi) * 3 + ic) else 0
+        acc += xv.toLong * w0(oc * 27 + (ky * 3 + kx) * 3 + ic).toLong
+      }
+      y0((yo * 10 + xo) * 8 + oc) = math.max(0, clampI8(refRneShift((acc + b0(oc)) * m0(oc).toLong, 9)))
+    }
+    val golden = maxPool2dRef(y0, 10, 10, 8, 2, 2).map(_.toDouble).toSeq
+
+    val blob    = plan.buildWeightBlob(paramsMap, axiCfg.dataWidth)
+    val memSpec = MemorySpec(capacityBytes = Some(1L << 20), spillBase = Some(0x80000L))
+    val compiled = SimConfig.compile(
+      new Accelerator(
+        dataType = I8(), inputShape = Seq(20, 20, 3), modelSpec = spec,
+        axiConfig = axiCfg, memory = memSpec, engineConfig = engCfg, foldedParams = paramsMap
+      )
+    )
+    UniversalTestHarness.run(
+      compiled = compiled,
+      weightsWords = bytesToWords(blob, 8),
+      imageWords = bytesToWords(x.map(_.toByte), 8),
+      expectedLogits = Some(golden),
+      imgBase = 0x10000L,
+      weightBase = 0x20000L,
+      timeoutCycles = 250000
+    )
+  }
+
+  test("Spatial tiling Verilator bit-exact: streamed GlobalAveragePool (13x13x16 -> 1x1x16) stays bounded in SRAM_A") {
+    val axiCfg = Axi4Config(addressWidth = 32, dataWidth = 128, idWidth = 4)
+    val engCfg = EngineConfig.GemmFolded(
+      macN = 4, macK = 4, vecLanes = 1, tileMax = (16, 8, 64),
+      onChipSramBudgetBytes = 1024, // sramAWords = 170w << 13*13*4 = 676w
+      spatialTiling = true,
+      rounding = RoundingMode.Rne
+    )
+    // Use Conv2D(1x1) -> ReLU -> AvgPool2D(13, 13) so GAP input is spilled to DDR3 and streamed in chunks
+    val spec: Seq[LayerSpec] = Seq(
+      Conv2D(4, 16, 1, padTop = 0, padLeft = 0, padBottom = 0, padRight = 0, customWeightType = Some(I4())),
+      ReLU(),
+      AvgPool2D(13, 13)
+    )
+    val rng = new Random(0x6A91)
+    val w0  = Seq.fill(16 * 4)(signExtend4(rng.nextInt(16)))
+    val b0  = Seq.fill(16)(rng.nextInt(9) - 4)
+    val m0  = Seq.fill(16)(160)
+    val paramsMap = Map(0 -> FoldedLayerParams(weightsInt = w0, biasesInt = b0, scaleMuls = m0, shift = 9, isW4 = true))
+    val plan = FoldedPlanner.plan(I8(), Seq(13, 13, 4), spec, paramsMap, engCfg, axiCfg.dataWidth)
+    assert(plan.hwProfile.sramAWords == 170, s"Expected bounded sramA=170w, got ${plan.hwProfile.sramAWords}")
+    val gapPasses = plan.passes.collect { case g: GlobalAvgPassDesc => g }
+    assert(gapPasses.length >= 2, s"Expected multi-chunk GlobalAvgPassDesc, got ${gapPasses.length}")
+    assertPassesInBounds(plan)
+
+    val x  = Array.fill(13 * 13 * 4)(rng.nextInt(17) - 8)
+    val y0 = conv2dReluRef(x, 13, 13, 4, 16, 1, 0, w0, b0, m0, 9)
+    val maxAbs = BigInt(1) << 31
+    val golden = (0 until 16).map { c =>
+      var sum = 0L
+      for (p <- 0 until 169) sum += y0(p * 16 + c).toLong
+      clampI8(spinalML.ops.RequantizeMath.divByConstScalar(sum, 169, maxAbs, RoundingMode.Rne).toInt).toDouble
+    }
+
+    val blob    = plan.buildWeightBlob(paramsMap, axiCfg.dataWidth)
+    val memSpec = MemorySpec(capacityBytes = Some(1L << 20), spillBase = Some(0x80000L))
+    val compiled = SimConfig.compile(
+      new Accelerator(
+        dataType = I8(), inputShape = Seq(13, 13, 4), modelSpec = spec,
+        axiConfig = axiCfg, memory = memSpec, engineConfig = engCfg, foldedParams = paramsMap
+      )
+    )
+    UniversalTestHarness.run(
+      compiled = compiled,
+      weightsWords = bytesToWords(blob, 8),
+      imageWords = bytesToWords(x.map(_.toByte), 8),
+      expectedLogits = Some(golden),
+      imgBase = 0x10000L,
+      weightBase = 0x20000L,
+      timeoutCycles = 350000
+    )
+  }
 }

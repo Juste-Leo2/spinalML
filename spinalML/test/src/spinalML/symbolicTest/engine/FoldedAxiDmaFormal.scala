@@ -103,6 +103,7 @@ class FoldedAxiWriterFormal extends Component {
   anyseq(dut.io.cmd.payload)
   anyseq(dut.io.data.valid)
   anyseq(dut.io.data.payload)
+  anyseq(dut.io.strb)
   anyseq(dut.io.axi.aw.ready)
   anyseq(dut.io.axi.w.ready)
   anyseq(dut.io.axi.b.valid)
@@ -137,6 +138,7 @@ class FoldedAxiWriterFormal extends Component {
   when(pastValid() && past(dut.io.data.valid) && !past(dut.io.data.ready)) {
     assume(dut.io.data.valid)
     assume(dut.io.data.payload === past(dut.io.data.payload))
+    assume(dut.io.strb === past(dut.io.strb))
   }
 
   when(pastValid()) {
@@ -164,6 +166,7 @@ class FoldedAxiWriterFormal extends Component {
   when(dut.io.axi.w.valid) {
     assert(burstRemain =/= 0)
     assert(dut.io.axi.w.last === (burstRemain === 1))
+    assert(dut.io.axi.w.strb === dut.io.strb)
   }
 
   val targetWBeats = Reg(UInt(17 bits)) init (0)

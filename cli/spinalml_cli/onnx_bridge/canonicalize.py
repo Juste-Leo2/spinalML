@@ -996,6 +996,20 @@ CANONICALIZE_RULES: List[CanonicalizeRule] = [
 
 _UPSTREAM_QDQ_PASSTHROUGH = {"DequantizeLinear", "QuantizeLinear", "Identity", "Dropout", "Flatten"}
 _DOWNSTREAM_QDQ_PASSTHROUGH = {"QuantizeLinear", "DequantizeLinear", "Relu", "Identity", "Dropout"}
+_UPSTREAM_CONCAT_PASSTHROUGH = {
+    "DequantizeLinear", "QuantizeLinear", "Relu", "Identity", "Dropout",
+    "MaxPool", "AveragePool", "GlobalAveragePool",
+}
+
+
+def _is_zero_zp(zp: Optional[int]) -> bool:
+    return zp is None or zp == 0
+
+
+def _scales_close(a: Optional[float], b: Optional[float]) -> bool:
+    if a is None or b is None:
+        return False
+    return abs(a - b) <= max(1e-9, 1e-6 * max(abs(a), abs(b)))
 
 
 def _read_qdq_params(
@@ -1094,6 +1108,189 @@ def _extract_qdq_activation_qparams(graph: SpinalIrGraph, weights: Dict[str, np.
             node.attrs["_qparams"] = qp
 
 
+def _tag_qdq_warning_reasons(graph: SpinalIrGraph, weights: Dict[str, np.ndarray]) -> None:
+    """Attach explicit warning reason when a Q/DQ node has non-zero zero_point."""
+    inits = _init_names(graph)
+    for node in graph.nodes:
+        if node.op not in ("QuantizeLinear", "DequantizeLinear"):
+            continue
+        _, zp = _read_qdq_params(node, inits, weights)
+        if not _is_zero_zp(zp):
+            node.attrs["_qdq_warn_reason"] = (
+                f"has non-zero zero_point={zp} (not supported by symmetric I8)"
+            )
+
+
+def _trace_concat_branch(
+    start: str,
+    prod_map: Dict[str, SpinalIrNode],
+    consumers_map: Dict[str, List[SpinalIrNode]],
+) -> Tuple[Optional[SpinalIrNode], List[SpinalIrNode]]:
+    cur = start
+    seen = set()
+    qdq_nodes: List[SpinalIrNode] = []
+    while cur in prod_map and cur not in seen:
+        seen.add(cur)
+        if len(consumers_map.get(cur, [])) != 1:
+            return None, []
+        pn = prod_map[cur]
+        if pn.op in ("Conv", "Gemm", "MatMul"):
+            return pn, qdq_nodes
+        if pn.op in ("QuantizeLinear", "DequantizeLinear"):
+            qdq_nodes.append(pn)
+        if pn.op in _UPSTREAM_CONCAT_PASSTHROUGH and pn.inputs:
+            cur = pn.inputs[0]
+        else:
+            return None, []
+    return None, []
+
+
+def _find_concat_downstream_q(
+    concat_node: SpinalIrNode,
+    consumers_map: Dict[str, List[SpinalIrNode]],
+    inits: set,
+    weights: Dict[str, np.ndarray],
+) -> Tuple[Optional[float], Optional[int], Optional[SpinalIrNode]]:
+    if not concat_node.outputs:
+        return None, None, None
+    c_list = consumers_map.get(concat_node.outputs[0], [])
+    if len(c_list) == 1 and c_list[0].op == "QuantizeLinear":
+        qn = c_list[0]
+        sc, zp = _read_qdq_params(qn, inits, weights)
+        if sc is not None:
+            return sc, zp, qn
+    return None, None, None
+
+
+def _unify_concat_qparams(graph: SpinalIrGraph, weights: Dict[str, np.ndarray]) -> List[str]:
+    """Rescale Concat branch producers to a single shared output scale when zero_point==0."""
+    inits = _init_names(graph)
+    consumers_map: Dict[str, List[SpinalIrNode]] = {}
+    prod_map: Dict[str, SpinalIrNode] = {}
+    for n in graph.nodes:
+        if n.outputs:
+            prod_map[n.outputs[0]] = n
+        for inp in n.inputs:
+            if inp:
+                consumers_map.setdefault(inp, []).append(n)
+
+    msgs: List[str] = []
+    for node in graph.nodes:
+        if node.op != "Concat" or len(node.inputs) < 2:
+            continue
+        branches = [_trace_concat_branch(inp, prod_map, consumers_map) for inp in node.inputs]
+        producers = [b[0] for b in branches]
+        if any(p is None or "_qparams" not in p.attrs for p in producers):
+            continue
+        if any(not _is_zero_zp(p.attrs["_qparams"].get("out_zp")) for p in producers if p is not None):
+            continue
+        branch_scales = [float(p.attrs["_qparams"]["out_scale"]) for p in producers if p is not None and "out_scale" in p.attrs["_qparams"]]
+        if len(branch_scales) != len(producers):
+            continue
+
+        ds_scale, ds_zp, ds_qnode = _find_concat_downstream_q(node, consumers_map, inits, weights)
+        if ds_scale is not None and not _is_zero_zp(ds_zp):
+            continue
+        target_scale = ds_scale if ds_scale is not None else max(branch_scales)
+
+        updated = 0
+        for prod, qdq_nodes in branches:
+            assert prod is not None
+            qp = dict(prod.attrs["_qparams"])
+            old_sc = float(qp["out_scale"])
+            if not _scales_close(old_sc, target_scale):
+                qp["out_scale"] = target_scale
+                prod.attrs["_qparams"] = qp
+                updated += 1
+            for qn in qdq_nodes:
+                _, qzp = _read_qdq_params(qn, inits, weights)
+                if _is_zero_zp(qzp):
+                    qn.attrs["_qdq_absorbed"] = True
+
+        ds_already_absorbed = bool(ds_qnode is not None and ds_qnode.attrs.get("_qdq_absorbed"))
+        if ds_qnode is not None and _is_zero_zp(ds_zp):
+            ds_qnode.attrs["_qdq_absorbed"] = True
+
+        if updated or (ds_qnode is not None and not ds_already_absorbed):
+            msgs.append(
+                f"unify_concat_qparams: {node.name or node.id} -> scale={target_scale:.6g} "
+                f"({updated}/{len(producers)} branches rescaled)"
+            )
+    return msgs
+
+
+_ABSORB_UPSTREAM_OPS = _UPSTREAM_CONCAT_PASSTHROUGH | {"Flatten"}
+_ABSORB_DOWNSTREAM_OPS = _DOWNSTREAM_QDQ_PASSTHROUGH | {"MaxPool", "AveragePool", "Flatten"}
+
+
+def _matches_upstream_out_scale(
+    start: str,
+    target_scale: float,
+    prod_map: Dict[str, SpinalIrNode],
+) -> bool:
+    cur = start
+    seen = set()
+    while cur in prod_map and cur not in seen:
+        seen.add(cur)
+        pn = prod_map[cur]
+        if pn.op in ("Conv", "Gemm", "MatMul"):
+            return _scales_close(target_scale, pn.attrs.get("_qparams", {}).get("out_scale"))
+        if pn.op in _ABSORB_UPSTREAM_OPS and pn.inputs:
+            cur = pn.inputs[0]
+        else:
+            return False
+    return False
+
+
+def _matches_downstream_in_scale(
+    start: str,
+    target_scale: float,
+    consumers_map: Dict[str, List[SpinalIrNode]],
+) -> bool:
+    cur = start
+    seen = set()
+    while cur not in seen:
+        seen.add(cur)
+        c_list = consumers_map.get(cur, [])
+        if not c_list:
+            return False
+        if any(c.op in ("Conv", "Gemm", "MatMul") for c in c_list):
+            return all(
+                c.op in ("Conv", "Gemm", "MatMul")
+                and _scales_close(target_scale, c.attrs.get("_qparams", {}).get("in_scale"))
+                for c in c_list
+            )
+        if len(c_list) == 1 and c_list[0].op in _ABSORB_DOWNSTREAM_OPS and c_list[0].outputs:
+            cur = c_list[0].outputs[0]
+        else:
+            return False
+    return False
+
+
+def _mark_matched_qdq_absorbed(graph: SpinalIrGraph, weights: Dict[str, np.ndarray]) -> None:
+    """Silence redundant warnings for symmetric Q/DQ nodes whose scale matches an adjacent op."""
+    inits = _init_names(graph)
+    consumers_map: Dict[str, List[SpinalIrNode]] = {}
+    prod_map: Dict[str, SpinalIrNode] = {}
+    for n in graph.nodes:
+        if n.outputs:
+            prod_map[n.outputs[0]] = n
+        for inp in n.inputs:
+            if inp:
+                consumers_map.setdefault(inp, []).append(n)
+
+    for node in graph.nodes:
+        if node.op not in ("QuantizeLinear", "DequantizeLinear") or node.attrs.get("_qdq_absorbed"):
+            continue
+        sc, zp = _read_qdq_params(node, inits, weights)
+        if sc is None or not _is_zero_zp(zp):
+            continue
+        if node.inputs and _matches_upstream_out_scale(node.inputs[0], sc, prod_map):
+            node.attrs["_qdq_absorbed"] = True
+        elif node.outputs and _matches_downstream_in_scale(node.outputs[0], sc, consumers_map):
+            node.attrs["_qdq_absorbed"] = True
+
+
 def _collect_referenced_names(graph: SpinalIrGraph) -> set:
     refs: set = {out.name for out in graph.outputs if out.name}
     for node in graph.nodes:
@@ -1151,5 +1348,8 @@ def canonicalize_graph(
         res.warnings.append(f"canonicalize_graph hit max_iterations={eff_max}")
 
     _extract_qdq_activation_qparams(graph, w_dict)
+    _tag_qdq_warning_reasons(graph, w_dict)
+    res.applied.extend(_unify_concat_qparams(graph, w_dict))
+    _mark_matched_qdq_absorbed(graph, w_dict)
     _prune_unused_initializers(graph, w_dict)
     return res

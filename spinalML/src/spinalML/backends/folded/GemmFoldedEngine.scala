@@ -15,8 +15,9 @@ case class FoldedHwInstr(plan: FoldedPlan, axiAddrW: Int) extends Bundle {
   private val prof      = plan.hwProfile
   private val engineCfg = prof.engineCfg
   private val addrCfg   = prof.addrCfg
-  private val sramAddrW = log2Up(prof.sramAWords max 2)
-  private val ddrOffW   = log2Up((plan.totalBlobBytes max plan.totalSpillBytes max 64) + 1)
+  private val sramAddrW  = log2Up(prof.sramAWords max 2)
+  private val inputBytes = if (plan.inputInDdr) plan.inputWords * ((engineCfg.macK * prof.elemBits) / 8) else 0
+  private val ddrOffW    = log2Up((plan.totalBlobBytes max plan.totalSpillBytes max inputBytes max 64) + 1)
   private val (mTotW, nTotW, totalChunksW, kTilesW) = FoldedInstrCodec.gemmLoopWidths(plan)
 
   val opcode           = UInt(4 bits)
@@ -179,6 +180,7 @@ case class FoldedAxiWriter(axiConfig: Axi4Config, maxBurstBeats: Int = 256) exte
       val beats = UInt(17 bits)
     }))
     val data = slave(Stream(Bits(axiConfig.dataWidth bits)))
+    val strb = in(Bits(bytesPerBeat bits))
     val axi  = master(Axi4WriteOnly(axiConfig))
     val busy = spinal.core.out(Bool())
   }
@@ -243,7 +245,7 @@ case class FoldedAxiWriter(axiConfig: Axi4Config, maxBurstBeats: Int = 256) exte
 
   io.axi.w.valid   := io.data.valid && (burstRemain =/= 0)
   io.axi.w.data    := io.data.payload
-  io.axi.w.strb    := B((1 << bytesPerBeat) - 1, bytesPerBeat bits)
+  io.axi.w.strb    := io.strb
   io.axi.w.last    := burstRemain === 1
   io.data.ready    := io.axi.w.ready && (burstRemain =/= 0)
 
@@ -483,6 +485,7 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
   axiReader.io.cmd.valid := False; axiReader.io.cmd.payload.assignDontCare()
   axiWriter.io.cmd.valid := False; axiWriter.io.cmd.payload.assignDontCare()
   axiWriter.io.data.valid := False; axiWriter.io.data.payload := 0
+  axiWriter.io.strb := B((1 << axiBytes) - 1, axiBytes bits)
 
   // Sub-beat serializer for reading 32-bit chunks from axiReader.io.data (works identically for 32b and 128b AXI)
   val axiChunksPerBeat = axiDataW / 32
@@ -662,7 +665,7 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
   val vpuRowIdx = Reg(UInt(prof.vecCfg.rowsW bits)) init (0)
 
   // Hardware (n, m, k) tile-loop registers for GEMM layers
-  private val ddrOffW     = log2Up((plan.totalBlobBytes max plan.totalSpillBytes max 64) + 1)
+  private val ddrOffW     = instrReg.wDdrOffset.getWidth
   private val (mTotW, nTotW, totalChunksW, kTilesW) = FoldedInstrCodec.gemmLoopWidths(plan)
   private val maxTileM    = cfg.maxTileM
   private val maxTileN    = cfg.maxTileN
@@ -673,8 +676,9 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
   val tileMStart    = Reg(UInt(mTotW bits)) init (0)
   val tileKt        = Reg(UInt(kTilesW bits)) init (0)
   val tileKOff      = Reg(UInt(totalChunksW bits)) init (0)
-  val tileBank      = RegInit(False)
-  val tileWDdrOff   = Reg(UInt(ddrOffW bits)) init (0)
+  val tileBank        = RegInit(False)
+  val tileWDdrOff     = Reg(UInt(ddrOffW bits)) init (0)
+  val tileNBaseDdrOff = Reg(UInt(ddrOffW bits)) init (0)
   val tileABaseWord = Reg(UInt(sramAddrW bits)) init (0)
   val tileDstWord   = Reg(UInt(sramAddrW bits)) init (0)
   val tileYOut      = Reg(UInt(prof.addrCfg.hOutW bits)) init (0)
@@ -709,6 +713,8 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
   val a32Cnt        = Reg(UInt(log2Up(a32BufCap + 1) bits)) init (0)
   val inChannels    = if (plan.inputShape.length >= 2) plan.inputShape.last else plan.inputShape.headOption.getOrElse(1)
   val inDenseUnpack = (inChannels % macK) != 0
+  val hasGlobalAvg  = plan.passes.exists(_.isInstanceOf[GlobalAvgPassDesc])
+  val gapAccReg     = if (hasGlobalAvg) Reg(SInt(32 bits)) init (0) else null
   val inDenseElems  = plan.inputShape.product
   val elemsPer32    = 32 / elemBits
   val inElemSub     = if (inDenseUnpack) Reg(UInt(log2Up(elemsPer32 max 2) bits)) init (0) else null
@@ -717,8 +723,10 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
   val inElemDone    = if (inDenseUnpack) Reg(UInt(log2Up(inDenseElems + 1) bits)) init (0) else null
   val inWordBuf     = if (inDenseUnpack) Vec(Reg(Bits(elemBits bits)) init (0), macK) else null
   val wAxiBuf       = Reg(Bits(axiDataW bits)) init (0)
-  val wChunkCnt  = Reg(UInt(log2Up(axiChunksPerBeat max 2) bits)) init (0)
-  val wBufValid  = RegInit(False)
+  val wAxiStrb      = Reg(Bits(axiBytes bits)) init (0)
+  val wChunkCnt     = Reg(UInt(log2Up(axiChunksPerBeat max 2) bits)) init (0)
+  val wBufValid     = RegInit(False)
+  val loadSkipCnt   = Reg(UInt(log2Up(axiChunksPerBeat max 2) bits)) init (0)
 
   val fsm = new StateMachine {
     val stateIdle: State = new State with EntryPoint {
@@ -880,7 +888,10 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
         compactPhase := 0; concatPhase := 0; spillStorePhase := 0; spillLoadPhase := 0
         poolY := 0; poolX := 0; poolCC := 0; poolKy := 0; poolKx := 0
         vpuRowIdx := 0; catOutPos := 0; catInPos := 0
-        wChunkCnt := 0; wBufValid := False; wAxiBuf := 0
+        wChunkCnt := 0; wBufValid := False; wAxiBuf := 0; wAxiStrb := 0; loadSkipCnt := 0
+        if (inDenseUnpack) {
+          inElemSub := 0; inChanCnt := 0; inSubK := 0; inWordBuf.foreach(_ := 0)
+        }
 
         instrReg.assignFromBits(instrRomData)
         val opcode = instrRomData(0, 4 bits).asUInt
@@ -895,6 +906,7 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
           is(FoldedOpcode.DMA_STORE_A)  { goto(stateExecSpillStore) }
           is(FoldedOpcode.DMA_LOAD_A)   { goto(stateExecSpillLoad) }
           is(FoldedOpcode.CONCAT)       { goto(stateExecConcat) }
+          if (hasGlobalAvg) { is(FoldedOpcode.GLOBAL_AVG) { goto(stateExecGlobalAvg) } }
         }
       }
     }
@@ -941,8 +953,9 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
 
         when(gemmPhase === 5) {
           // Latch layer-base fields and initial tile-end flags after stateDecodeInstr registers instrReg
-          tileBank      := instrReg.bank(0)
-          tileWDdrOff   := instrReg.wDdrOffset
+          tileBank        := instrReg.bank(0)
+          tileWDdrOff     := instrReg.wDdrOffset
+          tileNBaseDdrOff := instrReg.wDdrOffset
           tileABaseWord := instrReg.aBaseWord
           tileDstWord   := instrReg.dstBaseWord
           tileHasNextK  := nextKFlag(U(0, kTilesW bits))
@@ -1087,8 +1100,9 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
               }
             } elsewhen(tileHasNextM) {
               val nextM = (tileMStart + U(maxTileM)).resize(mTotW)
-              tileWDdrOff  := nextWDdrOff
-              tileBank     := nextBank
+              // Reuse weights for the current nStart group across all spatial mStart tiles.
+              tileWDdrOff  := tileNBaseDdrOff
+              when(tileKt =/= 0) { tileBank := nextBank }
               tileKt       := 0
               tileHasNextK := nextKFlag(U(0, kTilesW bits))
               tileHasNextM := nextMFlag(nextM)
@@ -1110,8 +1124,9 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
             } elsewhen(tileHasNextN) {
               val nextNStart = (tileNStart + U(maxTileN)).resize(nTotW)
               val nextDstN   = (instrReg.dstBaseWord + (nextNStart >> log2Up(macK)).resize(sramAddrW)).resize(sramAddrW)
-              tileWDdrOff   := nextWDdrOff
-              tileBank      := nextBank
+              tileWDdrOff     := nextWDdrOff
+              tileNBaseDdrOff := nextWDdrOff
+              tileBank        := nextBank
               tileKt        := 0
               tileHasNextK  := nextKFlag(U(0, kTilesW bits))
               tileHasNextM  := nextMFlag(U(0, mTotW bits))
@@ -1306,6 +1321,115 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
             when(!vpu.io.busy) {
               pc := pc + 1
               goto(stateFetchInstr)
+            }
+          }
+        }
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // STREAMED GLOBAL AVERAGE POOL (int32 partial sums in SRAM_A)
+    // -------------------------------------------------------------------------
+    val stateExecGlobalAvg: State = if (!hasGlobalAvg) null else new State {
+      whenIsActive {
+        val isFirst = instrReg.vpuSubOp(0)
+        val isLast  = instrReg.vpuSubOp(1)
+        val gapMulsAll = plan.passes.collect { case g: GlobalAvgPassDesc => g.avgMul }
+        val mulW       = gapMulsAll.map(_.bitLength).foldLeft(prof.vecCfg.reduceCfg.avgMulW)(_ max _) max 1
+        val prodW      = 32 + mulW + 1
+        when(poolPhase === 0) {
+          when(isFirst) {
+            gapAccReg := 0
+            cntA      := 0
+            poolPhase := 2
+          } otherwise {
+            aRdEnNonGemm   := True
+            aRdAddrNonGemm := (instrReg.srcBBaseWord + (poolCC.resize(sramAddrW) * U(macK)).resize(sramAddrW) + subCnt.resize(sramAddrW)).resize(sramAddrW)
+            poolPhase      := 1
+          }
+        } elsewhen(poolPhase === 1) {
+          gapAccReg := sramARdRaw.asBits.asSInt
+          cntA      := 0
+          poolPhase := 2
+        } elsewhen(poolPhase === 2) {
+          aRdEnNonGemm   := True
+          aRdAddrNonGemm := (instrReg.aBaseWord + (cntA.resize(sramAddrW) * instrReg.cChunks.resize(sramAddrW)).resize(sramAddrW) + poolCC.resize(sramAddrW)).resize(sramAddrW)
+          poolPhase      := 3
+        } elsewhen(poolPhase === 3) {
+          val laneElem = sramARdRaw(subCnt.resized).asSInt.resize(32)
+          val nextAcc  = (gapAccReg + laneElem).resize(32)
+          gapAccReg := nextAcc
+          when((cntA + 1) < instrReg.totalWords.resized) {
+            cntA      := cntA + 1
+            poolPhase := 2
+          } otherwise {
+            when(!isLast) {
+              aWrEn   := True
+              aWrAddr := (instrReg.srcBBaseWord + (poolCC.resize(sramAddrW) * U(macK)).resize(sramAddrW) + subCnt.resize(sramAddrW)).resize(sramAddrW)
+              for (k <- 0 until macK) aWrData(k) := nextAcc.asBits(k * elemBits, elemBits bits)
+            } otherwise {
+              val gapShifts = plan.passes.collect { case g: GlobalAvgPassDesc => g.avgShift }.distinct
+              val gapMuls   = plan.passes.collect { case g: GlobalAvgPassDesc => g.avgMul }.distinct
+              val prod      = if (gapMuls.length == 1) {
+                if (gapMuls.head == BigInt(0)) nextAcc.resize(prodW)
+                else (nextAcc * S(gapMuls.head, mulW + 1 bits)).resize(prodW)
+              } else {
+                val isPow2Div = instrReg.avgMul === 0
+                val effMulS   = Mux(isPow2Div, S(1, mulW + 1 bits), instrReg.avgMul.resize(mulW + 1).intoSInt)
+                (nextAcc * effMulS).resize(prodW)
+              }
+              val shifted   = if (gapShifts.length == 1) {
+                val shConst = gapShifts.head
+                if (gapMuls.length == 1 && gapMuls.head != BigInt(0) && cfg.rounding == spinalML.RoundingMode.Truncate) {
+                  val magProd = (nextAcc.abs.resize(32) * U(gapMuls.head, mulW bits)).resize(prodW)
+                  val qMag    = (magProd >> shConst).resize(prodW)
+                  Mux(nextAcc.msb, -qMag.intoSInt, qMag.intoSInt).resize(prodW)
+                } else {
+                  spinalML.ops.RequantizeMath.shiftSaturate(prod, shConst, elemBits, cfg.rounding).resize(prodW)
+                }
+              } else {
+                val sh        = instrReg.shift
+                val truncated = (prod >> sh).resize(prodW)
+                if (cfg.rounding == spinalML.RoundingMode.Truncate) {
+                  val isPow2Div = instrReg.avgMul === 0
+                  val magProd   = (nextAcc.abs.resize(32) * Mux(isPow2Div, U(1, mulW bits), instrReg.avgMul.resized)).resize(prodW)
+                  val qMag      = (magProd >> sh).resize(prodW)
+                  Mux(isPow2Div, truncated, Mux(nextAcc.msb, -qMag.intoSInt, qMag.intoSInt).resize(prodW))
+                } else {
+                  val maskSh   = (U(1, prodW bits) << sh).resize(prodW)
+                  val halfMask = (maskSh >> 1).resize(prodW)
+                  val guard    = (sh =/= 0) && ((prod.asUInt & halfMask) =/= 0)
+                  val sticky   = (sh >= 2) && ((prod.asUInt & (halfMask - 1)) =/= 0)
+                  val up       = guard && (sticky || truncated(0))
+                  (truncated + Mux(up, S(1, prodW bits), S(0, prodW bits))).resize(prodW)
+                }
+              }
+              val maxV = (1 << (elemBits - 1)) - 1
+              val minV = -(1 << (elemBits - 1))
+              val sat  = Mux(shifted > maxV, S(maxV, elemBits bits),
+                         Mux(shifted < minV, S(minV, elemBits bits), shifted.resize(elemBits)))
+              val nextBuf = Vec(Bits(elemBits bits), macK)
+              for (k <- 0 until macK) nextBuf(k) := wordBuf(k)
+              nextBuf(subCnt.resized) := sat.asBits
+              wordBuf := nextBuf
+              when(subCnt === U(macK - 1)) {
+                aWrEn   := True
+                aWrAddr := (instrReg.dstBaseWord + poolCC.resize(sramAddrW)).resize(sramAddrW)
+                aWrData := nextBuf
+              }
+            }
+            when(subCnt === U(macK - 1)) {
+              subCnt := 0
+              when(poolCC === (instrReg.cChunks - 1).resized) {
+                pc := pc + 1
+                goto(stateFetchInstr)
+              } otherwise {
+                poolCC    := poolCC + 1
+                poolPhase := 0
+              }
+            } otherwise {
+              subCnt    := subCnt + 1
+              poolPhase := 0
             }
           }
         }
@@ -1729,21 +1853,31 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
     val stateExecSpillStore: State = new State {
       whenIsActive {
         val targetWords = instrReg.totalWords
+        val baseDdr     = Mux(instrReg.vpuSubOp(0), io.outputDdrAddr, io.spillDdrAddr)
+        val rawOff      = (baseDdr + instrReg.wDdrOffset.resize(axiConfig.addressWidth)).resize(axiConfig.addressWidth)
+        val headSkip32  = if (axiChunksPerBeat == 1) U(0, 1 bit) else (rawOff >> 2).resize(log2Up(axiChunksPerBeat))
+        val alignedAddr = (rawOff >> log2Up(axiBytes)) << log2Up(axiBytes)
         val total32     = (targetWords * U(a32PerWord)).resize(20 bits)
-        val totalBeats  = ((total32 +^ U(axiChunksPerBeat - 1)) / U(axiChunksPerBeat)).resize(17 bits)
+        val totalBeats  = ((total32 +^ headSkip32.resize(20 bits) +^ U(axiChunksPerBeat - 1)) / U(axiChunksPerBeat)).resize(17 bits)
         when(spillStorePhase === 0) {
-          val baseDdr = Mux(instrReg.vpuSubOp(0), io.outputDdrAddr, io.spillDdrAddr)
           axiWriter.io.cmd.valid         := True
-          axiWriter.io.cmd.payload.addr  := (baseDdr + instrReg.wDdrOffset.resize(axiConfig.addressWidth))
+          axiWriter.io.cmd.payload.addr  := alignedAddr.resize(axiConfig.addressWidth)
           axiWriter.io.cmd.payload.beats := totalBeats
-          when(axiWriter.io.cmd.fire) { spillStorePhase := 1 }
+          when(axiWriter.io.cmd.fire) {
+            wChunkCnt       := headSkip32.resized
+            wAxiBuf         := 0
+            wAxiStrb        := 0
+            spillStorePhase := 1
+          }
         } elsewhen(spillStorePhase === 1) {
           when(wBufValid) {
             axiWriter.io.data.valid   := True
             axiWriter.io.data.payload := wAxiBuf
+            axiWriter.io.strb         := wAxiStrb
             when(axiWriter.io.data.fire) {
               wBufValid := False
               wAxiBuf   := 0
+              wAxiStrb  := 0
               when(cntA === targetWords.resized) { spillStorePhase := 4 }
             }
           } elsewhen(cntA < targetWords.resized) {
@@ -1774,8 +1908,12 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
               }
             }
           } else {
-            val shifted = (wAxiBuf | (word32.resize(axiDataW) |<< (wChunkCnt.resize(log2Up(axiDataW)) * U(32)))).resize(axiDataW)
-            wAxiBuf := shifted
+            for (c <- 0 until axiChunksPerBeat) {
+              when(wChunkCnt === U(c)) {
+                wAxiBuf(c * 32, 32 bits) := word32
+                wAxiStrb(c * 4, 4 bits)  := B(0xF, 4 bits)
+              }
+            }
             val isLastWordChunk = (cntA === (targetWords - 1).resized) && (a32Cnt === U(a32PerWord - 1))
             when(wChunkCnt === U(axiChunksPerBeat - 1) || isLastWordChunk) {
               wChunkCnt := 0
@@ -1801,39 +1939,127 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
 
     val stateExecSpillLoad: State = new State {
       whenIsActive {
-        val total32    = (instrReg.totalWords * U(a32PerWord)).resize(20 bits)
-        val totalBeats = ((total32 +^ U(axiChunksPerBeat - 1)) / U(axiChunksPerBeat)).resize(17 bits)
+        val isDensePrim = if (inDenseUnpack) instrReg.vpuSubOp(0) else False
+        val baseDdr     = Mux(instrReg.vpuSubOp(0), io.inputDdrAddr, io.spillDdrAddr)
+        val rawOff      = (baseDdr + instrReg.wDdrOffset.resize(axiConfig.addressWidth)).resize(axiConfig.addressWidth)
+        val headSkip32  = if (axiChunksPerBeat == 1) U(0, 1 bit) else (rawOff >> 2).resize(log2Up(axiChunksPerBeat))
+        val alignedAddr = (rawOff >> log2Up(axiBytes)) << log2Up(axiBytes)
+        val total32     = if (!inDenseUnpack) {
+          (instrReg.totalWords * U(a32PerWord)).resize(20 bits)
+        } else {
+          val inCChunks  = (inChannels + macK - 1) / macK
+          val inPixels   = if (inCChunks == 1) instrReg.totalWords else (instrReg.totalWords / U(inCChunks)).resize(sramAddrW + 1)
+          val denseBytes = (inPixels * U(inChannels * (elemBits / 8))).resize(22 bits)
+          val dense32    = ((denseBytes +^ U(3)) >> 2).resize(20 bits)
+          Mux(isDensePrim, dense32, (instrReg.totalWords * U(a32PerWord)).resize(20 bits))
+        }
+        val totalBeats  = ((total32 +^ headSkip32.resize(20 bits) +^ U(axiChunksPerBeat - 1)) / U(axiChunksPerBeat)).resize(17 bits)
         when(spillLoadPhase === 0) {
-          val baseDdr = Mux(instrReg.vpuSubOp(0), io.inputDdrAddr, io.spillDdrAddr)
           axiReader.io.cmd.valid         := !rBufValid
-          axiReader.io.cmd.payload.addr  := (baseDdr + instrReg.wDdrOffset.resize(axiConfig.addressWidth))
+          axiReader.io.cmd.payload.addr  := alignedAddr.resize(axiConfig.addressWidth)
           axiReader.io.cmd.payload.beats := totalBeats
-          when(axiReader.io.cmd.fire) { spillLoadPhase := 1 }
+          when(axiReader.io.cmd.fire) {
+            loadSkipCnt    := headSkip32.resized
+            spillLoadPhase := 1
+          }
         } otherwise {
-          read32Stream.ready := True
-          when(read32Stream.fire) {
-            if (a32PerWord == 1) {
-              for (k <- 0 until macK) aWrData(k) := read32Stream.payload(k * elemBits, elemBits bits)
-              aWrEn   := True
-              aWrAddr := (instrReg.aBaseWord + cntA.resize(sramAddrW)).resize(sramAddrW)
-              val nc = cntA + 1
-              cntA := nc
-              when(nc === instrReg.totalWords.resized) { spillLoadPhase := 2 }
-            } else {
-              a32Buf(a32Cnt.resized) := read32Stream.payload
-              when(a32Cnt === U(a32PerWord - 1)) {
-                a32Cnt := 0
-                val full = Bits(aWordBits bits)
-                for (i <- 0 until a32PerWord - 1) full(i * 32, 32 bits) := a32Buf(i)
-                full((a32PerWord - 1) * 32, 32 bits) := read32Stream.payload
-                for (k <- 0 until macK) aWrData(k) := full(k * elemBits, elemBits bits)
-                aWrEn   := True
-                aWrAddr := (instrReg.aBaseWord + cntA.resize(sramAddrW)).resize(sramAddrW)
-                val nc = cntA + 1
-                cntA := nc
-                when(nc === instrReg.totalWords.resized) { spillLoadPhase := 2 }
+          if (inDenseUnpack) {
+            when(spillLoadPhase === 1) {
+              when(loadSkipCnt =/= 0) {
+                read32Stream.ready := True
+                when(read32Stream.fire) { loadSkipCnt := loadSkipCnt - 1 }
+              } elsewhen(isDensePrim) {
+                when(read32Stream.valid) {
+                  val elBits = if (elemsPer32 == 1) read32Stream.payload(0, elemBits bits)
+                               else read32Stream.payload.subdivideIn(elemBits bits)(inElemSub.resized)
+                  val nextBuf = Vec(Bits(elemBits bits), macK)
+                  for (k <- 0 until macK) nextBuf(k) := inWordBuf(k)
+                  nextBuf(inSubK.resized) := elBits
+
+                  val isChanLast = inChanCnt === U(inChannels - 1)
+                  val isWordFull = inSubK === U(macK - 1)
+                  val flushWord  = isChanLast || isWordFull
+                  val nc         = cntA + 1
+                  val allDone    = flushWord && (nc === instrReg.totalWords.resized)
+
+                  read32Stream.ready := (if (elemsPer32 == 1) True else (inElemSub === U(elemsPer32 - 1))) || allDone
+                  when(flushWord) {
+                    aWrEn   := True
+                    aWrAddr := (instrReg.aBaseWord + cntA.resize(sramAddrW)).resize(sramAddrW)
+                    aWrData := nextBuf
+                    cntA    := nc
+                    inWordBuf.foreach(_ := 0)
+                    inSubK  := 0
+                  } otherwise {
+                    inWordBuf := nextBuf
+                    inSubK    := inSubK + 1
+                  }
+                  inChanCnt := Mux(isChanLast, U(0, inChanCnt.getWidth bits), inChanCnt + 1)
+                  if (elemsPer32 > 1) {
+                    inElemSub := Mux(inElemSub === U(elemsPer32 - 1), U(0, inElemSub.getWidth bits), inElemSub + 1)
+                  }
+                  when(allDone) { spillLoadPhase := 2 }
+                }
               } otherwise {
-                a32Cnt := a32Cnt + 1
+                read32Stream.ready := True
+                when(read32Stream.fire) {
+                  if (a32PerWord == 1) {
+                    for (k <- 0 until macK) aWrData(k) := read32Stream.payload(k * elemBits, elemBits bits)
+                    aWrEn   := True
+                    aWrAddr := (instrReg.aBaseWord + cntA.resize(sramAddrW)).resize(sramAddrW)
+                    val nc = cntA + 1
+                    cntA := nc
+                    when(nc === instrReg.totalWords.resized) { spillLoadPhase := 2 }
+                  } else {
+                    a32Buf(a32Cnt.resized) := read32Stream.payload
+                    when(a32Cnt === U(a32PerWord - 1)) {
+                      a32Cnt := 0
+                      val full = Bits(aWordBits bits)
+                      for (i <- 0 until a32PerWord - 1) full(i * 32, 32 bits) := a32Buf(i)
+                      full((a32PerWord - 1) * 32, 32 bits) := read32Stream.payload
+                      for (k <- 0 until macK) aWrData(k) := full(k * elemBits, elemBits bits)
+                      aWrEn   := True
+                      aWrAddr := (instrReg.aBaseWord + cntA.resize(sramAddrW)).resize(sramAddrW)
+                      val nc = cntA + 1
+                      cntA := nc
+                      when(nc === instrReg.totalWords.resized) { spillLoadPhase := 2 }
+                    } otherwise {
+                      a32Cnt := a32Cnt + 1
+                    }
+                  }
+                }
+              }
+            }
+          } else {
+            read32Stream.ready := True
+            when(spillLoadPhase === 1 && read32Stream.fire) {
+              when(loadSkipCnt =/= 0) {
+                loadSkipCnt := loadSkipCnt - 1
+              } otherwise {
+                if (a32PerWord == 1) {
+                  for (k <- 0 until macK) aWrData(k) := read32Stream.payload(k * elemBits, elemBits bits)
+                  aWrEn   := True
+                  aWrAddr := (instrReg.aBaseWord + cntA.resize(sramAddrW)).resize(sramAddrW)
+                  val nc = cntA + 1
+                  cntA := nc
+                  when(nc === instrReg.totalWords.resized) { spillLoadPhase := 2 }
+                } else {
+                  a32Buf(a32Cnt.resized) := read32Stream.payload
+                  when(a32Cnt === U(a32PerWord - 1)) {
+                    a32Cnt := 0
+                    val full = Bits(aWordBits bits)
+                    for (i <- 0 until a32PerWord - 1) full(i * 32, 32 bits) := a32Buf(i)
+                    full((a32PerWord - 1) * 32, 32 bits) := read32Stream.payload
+                    for (k <- 0 until macK) aWrData(k) := full(k * elemBits, elemBits bits)
+                    aWrEn   := True
+                    aWrAddr := (instrReg.aBaseWord + cntA.resize(sramAddrW)).resize(sramAddrW)
+                    val nc = cntA + 1
+                    cntA := nc
+                    when(nc === instrReg.totalWords.resized) { spillLoadPhase := 2 }
+                  } otherwise {
+                    a32Cnt := a32Cnt + 1
+                  }
+                }
               }
             }
           }
@@ -1918,8 +2144,11 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
                 }
               }
             } else {
-              val shifted = (wAxiBuf | (word32.resize(axiDataW) |<< (wChunkCnt.resize(log2Up(axiDataW)) * U(32)))).resize(axiDataW)
-              wAxiBuf := shifted
+              for (c <- 0 until axiChunksPerBeat) {
+                when(wChunkCnt === U(c)) {
+                  wAxiBuf(c * 32, 32 bits) := word32
+                }
+              }
               val isLastWordChunk = (cntA === (targetWords - 1).resized) && (a32Cnt === U(a32PerWord - 1))
               when(wChunkCnt === U(axiChunksPerBeat - 1) || isLastWordChunk) {
                 wChunkCnt := 0

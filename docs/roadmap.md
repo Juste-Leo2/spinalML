@@ -24,15 +24,18 @@ SpinalML has moved beyond single-layer spatial prototypes into an end-to-end ONN
 ### 1. Remove `GemmFolded` Memory & Area Bottlenecks
 *(Context: concrete bottlenecks measured during the 64×64 vision bring-up in [`rps_64x64_limits_feedback_2026-12-23.md`](rps_64x64_limits_feedback_2026-12-23.md).)*
 
-- [ ] **Spatial `mTile` DDR3 streaming**: stream large intermediate feature maps row-by-row/tile-by-tile between `sramA` and DDR3 so on-chip BSRAM stays bounded (`<= 24–32 KiB`) regardless of input resolution.
-  - Note (`BandTiling` row alignment): `BandTiling.rowAligned` in `FoldedPlanner.scala` requires `inRowBytes` and `outRowBytes` to be multiples of the AXI bus width (16 B on 128-bit DDR3). Unusual widths where `wIn * ceil(C/4) % 4 != 0` (e.g. `53x47x3` tested with `WeirdNet`) fall back safely to full-layer allocation (`sramA = 12,455` words, `38/46` BSRAM on Tang Primer 20K). Supporting them later would require unaligned DMA load/store (`WSTRB` or read-modify-write for stores) or row-head skipping in `GemmFoldedEngine.scala`.
-- [ ] **`SramArena` defragmentation / ping-pong placement**: avoid `IllegalStateException` fragmentation in tight `8192`-word SRAM budgets (`FoldedPlanner.scala`) via ping-pong top/bottom allocation or clean spill fallback.
+- [x] **Spatial `mTile` DDR3 streaming**: `BandTiling` in `FoldedPlanner.scala` (enabled by default in `EngineConfig` via `spatialTiling = true`) streams horizontal row bands between `sramA` and DDR3 for `Conv2D` (including `stride > 1`), `MaxPool2D`, `AvgPool2D`, channel-axis `Concat`, dense unpadded input tensors (`C % macK != 0`, aligned rows), and streamed `GlobalAveragePool` (`AvgPool2D(H, W)` via `int32` partial sums in `SRAM_A`).
+  - [ ] Remaining polish: extend streamed `GlobalAveragePool` to `I16` / `I8(macK=8)` (`aWordBits >= 32`, small change) and later to float dtypes (`BF16`/`FP8`/`FP4`), plus optional streaming for `Conv1D` / `Add` and zero-copy DDR3-strided `Concat`.
+- [x] **`SramArena` defragmentation / ping-pong placement**: implemented in PR #27 (`FoldedPlanner.scala`).
 - [ ] **Early resource fit check**: verify estimated BSRAM/LUT usage against `boards/<slug>.json` `limits` during Scala/CLI planning *before* running a 10-minute Yosys/`nextpnr` build.
-- [ ] **Leaner DDR3 weight packing**: reduce beat-alignment/tile padding overhead in `weights.bin` on 128-bit DDR targets.
+- [x] **Deduplicate weights across `mStart` spatial tiles**: `FoldedPlanner` + `FoldedWeightPacker` + `GemmFoldedEngine` pack weights once per `(nStart, kt)` and reuse cached banks (`SqueezeNet 1.0`: `13.75 MB -> 1.39 MB`, `~9.9x` smaller).
+- [ ] **Leaner DDR3 weight packing**: reduce remaining beat-alignment/tile padding overhead in `weights.bin` on 128-bit DDR targets.
+- [ ] **DDR3 instruction streaming (`instrRom`)**: stream `FoldedHwInstr` descriptors from DDR3 instead of an on-chip ROM (`SqueezeNet 1.0`: frees ~16 of 43 BSRAM on GW2A-18).
+- [ ] **Engine LUT trimming for GW2A-18**: replace wide dynamic barrel shifters/muxes in `gapAccReg` (704 LUT), `rowNormPhase` (702 LUT), `wAxiBuf` (512 LUT), and `inWordBuf` (324 LUT) to fit full `224×224` SqueezeNet-class models inside `nextpnr`.
 
 ### 2. Broaden ONNX & Operator Coverage (`GemmFolded` + `onnx_bridge`)
 - [ ] Depthwise and grouped convolutions (`groups > 1`) to unlock MobileNet-class vision models.
-- [ ] Strided `Conv2D` / `Conv1D` (`stride > 1`) in `LayerSpec` / `GemmFoldedEngine` / `ModelReplica` (required by SqueezeNet, ResNet, MobileNet).
+- [x] Strided `Conv2D` / `Conv1D` (`stride > 1`) in `LayerSpec` / `GemmFoldedEngine` / `BandTiling` / `FoldedHandlers` / `onnx_bridge` (unblocks SqueezeNet `1.1-7` and `1.0-12-int8` checker).
 - [x] Non-power-of-2 `AvgPool2D` / `AvgPool1D` window sizes and `LayerNorm1D` channel counts (uses zero-DSP shift when `isPow2`, precomputed reciprocal multiply-shift / float inverse otherwise).
 - [ ] Decoder / segmentation ops: `ConvTranspose2d` and `Resize` / `Upsample`.
 - [ ] Modern activations (`SiLU`, `GELU`, `HardSwish`) in `VectorSfuCore` / `PostQuant`.
