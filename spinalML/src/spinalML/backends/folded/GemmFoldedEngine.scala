@@ -323,15 +323,20 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
     s"FoldedInstrCodec bit-width mismatch: codec=$instrBits vs FoldedHwInstr=${instrReg.getBitsWidth}"
   )
 
-  private val instrInitContent: Seq[Bits] =
-    (if (plan.passes.nonEmpty) plan.passes.map(p => B(FoldedInstrCodec.encodePass(p, plan, instrLayout), instrBits bits))
-     else Seq(B(0, instrBits bits)))
-
-  val instrRom = Mem(Bits(instrBits bits), initialContent = instrInitContent)
-  val instrRomAddr = UInt(log2Up(nPasses max 2) bits)
-  val instrRomEn = Bool()
-  instrRomEn := False
-  val instrRomData = instrRom.readSync(instrRomAddr, enable = instrRomEn)
+  val instrRom = if (!plan.streamInstrFromDdr) {
+    val initContent: Seq[Bits] =
+      if (plan.passes.nonEmpty) plan.passes.map(p => B(FoldedInstrCodec.encodePass(p, plan, instrLayout), instrBits bits))
+      else Seq(B(0, instrBits bits))
+    Mem(Bits(instrBits bits), initialContent = initContent)
+  } else null
+  val instrRomAddr = if (!plan.streamInstrFromDdr) UInt(log2Up(nPasses max 2) bits) else null
+  val instrRomEn   = if (!plan.streamInstrFromDdr) Bool() else null
+  if (!plan.streamInstrFromDdr) instrRomEn := False
+  val instrRomData = if (!plan.streamInstrFromDdr) instrRom.readSync(instrRomAddr, enable = instrRomEn) else null
+  private val instrStride = if (plan.streamInstrFromDdr) plan.instrStrideBytes else 0
+  private val instrBeats  = if (plan.streamInstrFromDdr) (instrStride / axiBytes) else 0
+  private val instr32s    = if (plan.streamInstrFromDdr) (instrStride / 4) else 0
+  val instrFetchBuf = if (plan.streamInstrFromDdr) Reg(Bits(instrBits bits)) init (0) else null
 
   // ===========================================================================
   // 2. Shared BSRAM Memories (SRAM_A + Ping-Pong SRAM_W0/W1 + Bias/Scale tables)
@@ -520,7 +525,7 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
   // 5. Master Sequencer & Ping-Pong W Loader
   // ===========================================================================
   val pc          = Reg(UInt(pcW bits)) init (0)
-  instrRomAddr := pc.resized
+  if (!plan.streamInstrFromDdr) instrRomAddr := pc.resized
   val wLoadedMask = Vec(RegInit(False), 2)
   val wBankOffset = Vec(Reg(UInt(log2Up((plan.totalBlobBytes max 64) + 1) bits)) init (0), 2)
   val dmaWActive  = RegInit(False)
@@ -735,7 +740,7 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
         when(io.start) {
           pc := 0
           wLoadedMask.foreach(_ := False)
-          cntA := 0; a32Cnt := 0; loadPhase := 0
+          cntA := 0; a32Cnt := 0; loadPhase := 0; spillLoadPhase := 0
           if (inDenseUnpack) {
             inElemSub := 0; inChanCnt := 0; inSubK := 0; inElemDone := 0
             inWordBuf.foreach(_ := 0)
@@ -869,8 +874,46 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
           cntA := 0; a32Cnt := 0; wChunkCnt := 0; wBufValid := False; wAxiBuf := 0; emitPhase := 0
           goto(stateEmitOutput)
         } otherwise {
-          instrRomEn := True
-          goto(stateDecodeInstr)
+          if (!plan.streamInstrFromDdr) {
+            instrRomEn := True
+            goto(stateDecodeInstr)
+          } else {
+            val addrW = axiConfig.addressWidth
+            val fetchAddr = (io.weightDdrAddr + U(plan.instrDdrOffsetBytes, addrW bits) +
+              (pc.resize(addrW) * U(instrStride, addrW bits)).resize(addrW)).resize(addrW)
+            when(spillLoadPhase === 0) {
+              axiReader.io.cmd.valid         := !rBufValid
+              axiReader.io.cmd.payload.addr  := fetchAddr
+              axiReader.io.cmd.payload.beats := U(instrBeats, 17 bits)
+              when(axiReader.io.cmd.fire) {
+                cntA           := 0
+                spillLoadPhase := 1
+              }
+            } elsewhen(spillLoadPhase === 1) {
+              read32Stream.ready := True
+              when(read32Stream.fire) {
+                for (c <- 0 until instr32s) {
+                  val lo = c * 32
+                  if (lo < instrBits) {
+                    val w = (instrBits - lo) min 32
+                    when(cntA === U(c)) {
+                      instrFetchBuf(lo, w bits) := read32Stream.payload(0, w bits)
+                    }
+                  }
+                }
+                val nc = cntA + 1
+                cntA := nc
+                when(nc === U(instr32s)) { spillLoadPhase := 2 }
+              }
+            } otherwise {
+              when(axiReader.io.cmd.ready) {
+                rBufValid      := False
+                rChunkIdx      := 0
+                spillLoadPhase := 0
+                goto(stateDecodeInstr)
+              }
+            }
+          }
         }
       }
     }
@@ -893,8 +936,9 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
           inElemSub := 0; inChanCnt := 0; inSubK := 0; inWordBuf.foreach(_ := 0)
         }
 
-        instrReg.assignFromBits(instrRomData)
-        val opcode = instrRomData(0, 4 bits).asUInt
+        val instrBitsSrc = if (plan.streamInstrFromDdr) instrFetchBuf else instrRomData
+        instrReg.assignFromBits(instrBitsSrc)
+        val opcode = instrBitsSrc(0, 4 bits).asUInt
         switch(opcode) {
           is(FoldedOpcode.GEMM)         { goto(stateExecGemm) }
           is(FoldedOpcode.VPU_ALU)      { goto(stateExecVpuAlu) }
@@ -2064,9 +2108,10 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
             }
           }
           when(spillLoadPhase === 2 && axiReader.io.cmd.ready) {
-            rBufValid := False
-            rChunkIdx := 0
-            pc := pc + 1
+            rBufValid      := False
+            rChunkIdx      := 0
+            spillLoadPhase := 0
+            pc             := pc + 1
             goto(stateFetchInstr)
           }
         }
