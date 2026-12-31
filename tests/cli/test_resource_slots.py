@@ -30,9 +30,11 @@ def test_yosys_resources_separates_lut_alu_lutram(tmp_path: Path) -> None:
 
     res = extract_yosys_resources(p, "Top")
     assert res["LUT4"] == 2
+    assert res["PURE_LUT"] == 2
     assert res["ALU"] == 2
     assert res["LUTRAM"] == 1
     assert res["LUTRAM_SLOTS"] == 4
+    assert res["SLOTS_ARE_COMBINED"] == 0
     assert _compute_logic_slots(res) == 8
     assert res["FF"] == 1
     assert res["BRAM"] == 1
@@ -57,17 +59,19 @@ def test_yosys_resources_generic_ice40_without_alu_or_lutram(tmp_path: Path) -> 
     res = extract_yosys_resources(p, "Top")
     assert res["LUT4"] == 1
     assert res["ALU"] == 0
+    assert res["WIDE_MUX"] == 0
     assert res["LUTRAM"] == 0
     assert _compute_logic_slots(res) == 1
     assert res["FF"] == 1
     assert res["BRAM"] == 1
 
 
-def test_pnr_resources_extracts_alu_and_lutram(tmp_path: Path) -> None:
+def test_pnr_resources_extracts_alu_and_lutram_without_double_count(tmp_path: Path) -> None:
     rep = {
         "utilization": {
             "LUT4": {"used": 1000, "available": 20736},
             "ALU": {"used": 250, "available": 15552},
+            "MUX2_LUT5": {"used": 40, "available": 10368},
             "RAM16SDP4": {"used": 50, "available": 648},
             "DFF": {"used": 800, "available": 15552},
             "BSRAM": {"used": 10, "available": 46},
@@ -80,10 +84,13 @@ def test_pnr_resources_extracts_alu_and_lutram(tmp_path: Path) -> None:
 
     res, fmax, _ = extract_pnr_resources(p)
     assert res["LUT4"] == 1000
+    assert res["SLOTS_ARE_COMBINED"] == 1
+    assert "PURE_LUT" not in res
     assert res["ALU"] == 250
     assert res["ALU_CAP"] == 15552
+    assert res["WIDE_MUX"] == 40
     assert res["LUTRAM"] == 50
     assert res["LUTRAM_SLOTS"] == 200
     assert res["LUTRAM_CAP"] == 648
-    assert _compute_logic_slots(res) == 1450
+    assert _compute_logic_slots(res) == 1000
     assert fmax == 60.0
