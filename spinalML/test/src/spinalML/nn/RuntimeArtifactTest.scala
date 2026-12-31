@@ -21,4 +21,12 @@ class RuntimeArtifactTest extends AnyFunSuite {
     assert(RuntimeArtifact.resolveWeightBaseAddr(0x10000L, 150528L, 0x100000L) == 0x100000L)
     assert(RuntimeArtifact.resolveWeightBaseAddr(0x80000L, 4096L, 0x20000L) == 0x20000L)
   }
+
+  test("validateNoSpillOverlap accepts disjoint regions and rejects overlap") {
+    RuntimeArtifact.validateNoSpillOverlap(0x40000L, 1461376L, 0x04000000L)
+    RuntimeArtifact.validateNoSpillOverlap(0x40000L, 1461376L, 0L) // no spill region
+    intercept[IllegalArgumentException] {
+      RuntimeArtifact.validateNoSpillOverlap(0x40000L, 0x400000L, 0x100000L)
+    }
+  }
 }

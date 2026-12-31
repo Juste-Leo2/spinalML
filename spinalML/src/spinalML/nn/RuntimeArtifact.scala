@@ -77,6 +77,16 @@ object RuntimeArtifact {
     else ((imgEnd + RegionAlignBytes - 1L) / RegionAlignBytes) * RegionAlignBytes
   }
 
+  /** Fails loudly if the packed weight region overlaps the DDR spill region. */
+  def validateNoSpillOverlap(weightBaseAddr: Long, weightBytes: Long, spillBaseAddr: Long): Unit = {
+    if (spillBaseAddr > 0L) {
+      require(
+        weightBaseAddr + weightBytes <= spillBaseAddr,
+        f"weight region [0x$weightBaseAddr%X..0x${weightBaseAddr + weightBytes}%X) overlaps spillBase 0x$spillBaseAddr%X"
+      )
+    }
+  }
+
   def fromAccelerator(
     modelName: String,
     acc: Accelerator[_],
@@ -100,12 +110,7 @@ object RuntimeArtifact {
     val wBytes     = acc.backend.weightBytesFit
     val spillBase  = acc.memory.spillBase.getOrElse(0L)
     val effWBase   = resolveWeightBaseAddr(imgBaseAddr, inBytes, weightBaseAddr)
-    if (spillBase > 0L) {
-      require(
-        effWBase + wBytes <= spillBase,
-        f"weight region [0x$effWBase%X..0x${effWBase + wBytes}%X) overlaps spillBase 0x$spillBase%X"
-      )
-    }
+    validateNoSpillOverlap(effWBase, wBytes, spillBase)
 
     RuntimeArtifactSpec(
       modelName = modelName,

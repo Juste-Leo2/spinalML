@@ -21,3 +21,10 @@ def test_detect_model_parameters_falls_back_to_out_channels(tmp_path: Path) -> N
         encoding="utf-8",
     )
     assert detect_model_parameters(model)["out_count"] == 1000
+
+
+def test_detect_model_parameters_falls_back_on_invalid_config_json(tmp_path: Path) -> None:
+    model = tmp_path / "Model.scala"
+    model.write_text("val fc = Linear(128, outFeatures = 10)\n", encoding="utf-8")
+    (tmp_path / "config.json").write_text("{not valid json", encoding="utf-8")
+    assert detect_model_parameters(model)["out_count"] == 10
