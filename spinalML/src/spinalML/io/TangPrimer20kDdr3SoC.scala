@@ -38,7 +38,8 @@ class TangPrimer20kDdr3SoC[T <: Data](
   val socClkFreq: BigInt = BigInt(40500000),
   val useHostPll: Boolean = true,
   val enableDiagProbes: Boolean = false,
-  val pllDevice: String = "GW2A-18C"
+  val pllDevice: String = "GW2A-18C",
+  val useBramFifoCc: Boolean = true
 ) extends Component {
   noIoPrefix()
 
@@ -165,6 +166,7 @@ class TangPrimer20kDdr3SoC[T <: Data](
         pushClock = hostClockDomain,
         popClock  = ddr3.controllerClockDomain
       )
+      if (useBramFifoCc) wCc.ram.addAttribute("ram_style", "block")
       wCc.io.push       <> axiToBurst.io.burst.wdata
       ddr3.io.bus.wdata <> wCc.io.pop
 
@@ -174,6 +176,7 @@ class TangPrimer20kDdr3SoC[T <: Data](
         pushClock = ddr3.controllerClockDomain,
         popClock  = hostClockDomain
       )
+      if (useBramFifoCc) rCc.ram.addAttribute("ram_style", "block")
       rCc.io.push              <> ddr3.io.bus.rdata
       axiToBurst.io.burst.rdata <> rCc.io.pop
     } else {
