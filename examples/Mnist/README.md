@@ -46,16 +46,16 @@ Synthesized using **Yosys** (`synth_gowin -family gw2a`) and placed & routed via
 
 | Resource | Used | Capacity | Utilization | Status |
 | :--- | :---: | :---: | :---: | :---: |
-| **Logic Slots (LUT4+ALU+RAM16)** | **6,628** | 20,736 | **32.0 %** | OK |
-| **Registers (FF)** | **3,525** | 15,552 | **22.7 %** | OK |
+| **Logic Slots (LUT4+ALU+RAM16)** | **6,714** | 20,736 | **32.4 %** | OK |
+| **Registers (FF)** | **3,536** | 15,552 | **22.7 %** | OK |
 | **Block RAM (BSRAM)** | **32** | 46 | **69.6 %** | OK |
-| **DSP (MULT)** | **22** | 48 | **45.8 %** (`22 MULT18X18`, `1 MULT9X9`) | OK |
+| **DSP (MULT)** | **23** | 48 | **47.9 %** | OK |
 
-*Measured from `python cli/main.py build examples/Mnist/Model.scala --board tang-primer-20k` (`GemmFolded` no-DDR `UartSoC`, 64-bit AXI + 4,096-word `BramAdapter`, `nextpnr` final; plus 2,980 ALU, 537 Wide MUX, 93 RAM16SDP4), verified `--selftest-only` bit-exact on hardware (`max|dLogit| = 0.0000`).*
+*Measured from `python cli/main.py build examples/Mnist/Model.scala --board tang-primer-20k` (`GemmFolded` no-DDR `UartSoC`, 64-bit AXI + 4,096-word `BramAdapter`, `nextpnr` final; plus 3,018 ALU, 545 Wide MUX, 93 RAM16SDP4), verified `--selftest-only` bit-exact on hardware (`max|dLogit| = 0.0000`).*
 
 #### Timing & Performance Summary (BRAM)
 - **Target Clock**: **40.50 MHz** (from 27.00 MHz board crystal via `GowinHostPll`)
-- **Estimated Fmax**: **59.57 MHz** (`hostPll.io_clkout`, Timing constraints MET, +19.07 MHz slack)
+- **Estimated Fmax**: **65.02 MHz** (`hostPll.io_clkout`, Timing constraints MET, +24.52 MHz slack)
 - **Bitstream Size**: **7,093.4 KiB** (`top.fs`)
 - **Runtime Artifacts**: `config.json` (883 B) + `weights.bin` (2,360 B), uploaded over UART at 1,500,000 baud (`img_base_addr = 0x10000`, `weight_base_addr = 0x20000`).
 
