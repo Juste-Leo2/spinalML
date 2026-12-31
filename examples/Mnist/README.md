@@ -8,7 +8,7 @@ It features:
 3. A **Gradio web interface with Canvas** ([`inference.py`](inference.py)) to draw digits with a mouse or stylus in real time (plus a deterministic `--selftest-only` CLI check).
 4. A **real-time UART host client** streaming drawings to on-chip FPGA BRAM and running a bit-exact side-by-side comparison against a local NumPy W4A8 RNE replica.
 
-![SpinalML MNIST Hardware vs Software Inference Demo](example.png)
+![SpinalML MNIST Hardware vs Software Inference Demo](demo.gif)
 
 ---
 
