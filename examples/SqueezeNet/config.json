@@ -1,0 +1,45 @@
+{
+  "format": "spinalml/v1",
+  "generator": "spinalML",
+  "model_name": "squeezenet1.0-12-int8",
+  "engine": "gemm_folded",
+  "target": "tang-primer-20k-ddr3",
+  "artifacts": {
+    "bitstream": "squeezenet1.0-12-int8.fs",
+    "model": "model.bin"
+  },
+  "memory": {
+    "axi_data_bits": 128,
+    "img_base_addr": "0x00010000",
+    "weight_base_addr": "0x00040000",
+    "weight_bytes": 1461376,
+    "instr_offset_bytes": 1391488,
+    "instr_bytes": 69888,
+    "spill_base_addr": "0x04000000",
+    "spill_bytes": 4371040
+  },
+  "uart": {
+    "protocol_version": 1,
+    "baudrate": 1500000
+  },
+  "io": {
+    "input": {
+      "shape": [224, 224, 3],
+      "layout": "HWC",
+      "dtype": "I8",
+      "scale": 1.0,
+      "zero_point": 0,
+      "bytes": 150528
+    },
+    "output": {
+      "shape": [1, 1, 1000],
+      "dtype": "I8",
+      "scale": 1.8477184772491455,
+      "zero_point": 0,
+      "bytes": 1000
+    }
+  },
+  "csr_init": {
+    "dequant_scale_0x30": null
+  }
+}
