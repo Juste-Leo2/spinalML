@@ -568,10 +568,6 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
   val bsTempBias  = Reg(Bits(32 bits)) init (0)
   val dmaWPhase   = Reg(UInt(2 bits)) init (0) // 0: idle, 1: weights, 2: padding-drain, 3: bias+scale
 
-  // Helper: write assembled W word (handling optional 4b->8b expansion if mixed model)
-  val wAssembled = Bits(wWordBits bits)
-  for (i <- 0 until w32PerWord) wAssembled(i * 32, 32 bits) := wWordBuf(i)
-
   // Pre-clear weight DMA counters while idle so axiReader.io.cmd.fire need not drive biasMem0 indices
   when(!dmaWActive) {
     wSub32Cnt := 0
@@ -770,6 +766,50 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
   val wChunkCnt     = Reg(UInt(log2Up(axiChunksPerBeat max 2) bits)) init (0)
   val wBufValid     = RegInit(False)
   val loadSkipCnt   = Reg(UInt(log2Up(axiChunksPerBeat max 2) bits)) init (0)
+
+  // Shared 32-bit word serializer & AXI write-beat accumulator (reused by spillStore and emitOutput)
+  val wWord32Comb    = Bits(32 bits)
+  val wBaseKComb     = (a32Cnt.resize(log2Up(macK + 1)) * U(32 / elemBits)).resize(log2Up(macK max 2))
+  for (i <- 0 until (32 / elemBits)) wWord32Comb(i * elemBits, elemBits bits) := wordBuf((wBaseKComb + U(i)).resized)
+  val wChunkPushEn   = Bool()
+  val wChunkPushLast = Bool()
+  wChunkPushEn   := False
+  wChunkPushLast := False
+  if (axiChunksPerBeat > 1) {
+    when(wChunkPushEn) {
+      for (c <- 0 until axiChunksPerBeat) {
+        when(wChunkCnt === U(c)) {
+          wAxiBuf(c * 32, 32 bits) := wWord32Comb
+          wAxiStrb(c * 4, 4 bits)  := B(0xF, 4 bits)
+        }
+      }
+      when(wChunkCnt === U(axiChunksPerBeat - 1) || wChunkPushLast) {
+        wChunkCnt := 0
+        wBufValid := True
+      } otherwise {
+        wChunkCnt := wChunkCnt + 1
+      }
+    }
+  }
+
+  // Shared spill DMA address/beat calculation (reused by stateExecSpillStore and stateExecSpillLoad)
+  val hasAnySpill      = hasSpillStore || hasSpillLoad
+  val spillIsLoadSel   = Bool()
+  spillIsLoadSel      := False
+  val spillPrimaryAddr = if (hasAnySpill) Mux(spillIsLoadSel, io.inputDdrAddr, io.outputDdrAddr) else null
+  val spillBaseDdr     = if (hasAnySpill) Mux(instrReg.vpuSubOp(0), spillPrimaryAddr, io.spillDdrAddr) else null
+  val spillRawOff      = if (hasAnySpill) (spillBaseDdr + instrReg.wDdrOffset.resize(axiConfig.addressWidth)).resize(axiConfig.addressWidth) else null
+  val spillHeadSkip32  = if (hasAnySpill) (if (axiChunksPerBeat == 1) U(0, 1 bit) else (spillRawOff >> 2).resize(log2Up(axiChunksPerBeat))) else null
+  val spillAlignedAddr = if (hasAnySpill) (spillRawOff >> log2Up(axiBytes)) << log2Up(axiBytes) else null
+  val spillAligned32   = if (hasAnySpill) (instrReg.totalWords * U(a32PerWord)).resize(20 bits) else null
+  val spillTotal32     = if (!hasAnySpill) null else if (!inDenseUnpack) spillAligned32 else {
+    val inCChunks  = (inChannels + macK - 1) / macK
+    val inPixels   = if (inCChunks == 1) instrReg.totalWords else (instrReg.totalWords / U(inCChunks)).resize(sramAddrW + 1)
+    val denseBytes = (inPixels * U(inChannels * (elemBits / 8))).resize(22 bits)
+    val dense32    = ((denseBytes +^ U(3)) >> 2).resize(20 bits)
+    Mux(spillIsLoadSel && instrReg.vpuSubOp(0), dense32, spillAligned32)
+  }
+  val spillTotalBeats  = if (hasAnySpill) ((spillTotal32 +^ spillHeadSkip32.resize(20 bits) +^ U(axiChunksPerBeat - 1)) / U(axiChunksPerBeat)).resize(17 bits) else null
 
   val fsm = new StateMachine {
     val stateIdle: State = new State with EntryPoint {
@@ -1945,18 +1985,13 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
     val stateExecSpillStore: State = if (!hasSpillStore) null else new State {
       whenIsActive {
         val targetWords = instrReg.totalWords
-        val baseDdr     = Mux(instrReg.vpuSubOp(0), io.outputDdrAddr, io.spillDdrAddr)
-        val rawOff      = (baseDdr + instrReg.wDdrOffset.resize(axiConfig.addressWidth)).resize(axiConfig.addressWidth)
-        val headSkip32  = if (axiChunksPerBeat == 1) U(0, 1 bit) else (rawOff >> 2).resize(log2Up(axiChunksPerBeat))
-        val alignedAddr = (rawOff >> log2Up(axiBytes)) << log2Up(axiBytes)
-        val total32     = (targetWords * U(a32PerWord)).resize(20 bits)
-        val totalBeats  = ((total32 +^ headSkip32.resize(20 bits) +^ U(axiChunksPerBeat - 1)) / U(axiChunksPerBeat)).resize(17 bits)
+        spillIsLoadSel := False
         when(spillStorePhase === 0) {
           axiWriter.io.cmd.valid         := True
-          axiWriter.io.cmd.payload.addr  := alignedAddr.resize(axiConfig.addressWidth)
-          axiWriter.io.cmd.payload.beats := totalBeats
+          axiWriter.io.cmd.payload.addr  := spillAlignedAddr.resize(axiConfig.addressWidth)
+          axiWriter.io.cmd.payload.beats := spillTotalBeats
           when(axiWriter.io.cmd.fire) {
-            wChunkCnt       := headSkip32.resized
+            wChunkCnt       := spillHeadSkip32.resized
             wAxiBuf         := 0
             wAxiStrb        := 0
             spillStorePhase := 1
@@ -1984,12 +2019,9 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
           a32Cnt          := 0
           spillStorePhase := 3
         } elsewhen(spillStorePhase === 3) {
-          val word32 = Bits(32 bits)
-          val baseK  = (a32Cnt.resize(log2Up(macK + 1)) * U(32 / elemBits)).resize(log2Up(macK max 2))
-          for (i <- 0 until (32 / elemBits)) word32(i * elemBits, elemBits bits) := wordBuf((baseK + U(i)).resized)
           if (axiChunksPerBeat == 1) {
             axiWriter.io.data.valid   := True
-            axiWriter.io.data.payload := word32
+            axiWriter.io.data.payload := wWord32Comb
             when(axiWriter.io.data.fire) {
               when(a32Cnt === U(a32PerWord - 1)) {
                 val nc = cntA + 1
@@ -2000,19 +2032,8 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
               }
             }
           } else {
-            for (c <- 0 until axiChunksPerBeat) {
-              when(wChunkCnt === U(c)) {
-                wAxiBuf(c * 32, 32 bits) := word32
-                wAxiStrb(c * 4, 4 bits)  := B(0xF, 4 bits)
-              }
-            }
-            val isLastWordChunk = (cntA === (targetWords - 1).resized) && (a32Cnt === U(a32PerWord - 1))
-            when(wChunkCnt === U(axiChunksPerBeat - 1) || isLastWordChunk) {
-              wChunkCnt := 0
-              wBufValid := True
-            } otherwise {
-              wChunkCnt := wChunkCnt + 1
-            }
+            wChunkPushEn   := True
+            wChunkPushLast := (cntA === (targetWords - 1).resized) && (a32Cnt === U(a32PerWord - 1))
             when(a32Cnt === U(a32PerWord - 1)) {
               cntA            := cntA + 1
               spillStorePhase := 1
@@ -2032,26 +2053,13 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
     val stateExecSpillLoad: State = if (!hasSpillLoad) null else new State {
       whenIsActive {
         val isDensePrim = if (inDenseUnpack) instrReg.vpuSubOp(0) else False
-        val baseDdr     = Mux(instrReg.vpuSubOp(0), io.inputDdrAddr, io.spillDdrAddr)
-        val rawOff      = (baseDdr + instrReg.wDdrOffset.resize(axiConfig.addressWidth)).resize(axiConfig.addressWidth)
-        val headSkip32  = if (axiChunksPerBeat == 1) U(0, 1 bit) else (rawOff >> 2).resize(log2Up(axiChunksPerBeat))
-        val alignedAddr = (rawOff >> log2Up(axiBytes)) << log2Up(axiBytes)
-        val total32     = if (!inDenseUnpack) {
-          (instrReg.totalWords * U(a32PerWord)).resize(20 bits)
-        } else {
-          val inCChunks  = (inChannels + macK - 1) / macK
-          val inPixels   = if (inCChunks == 1) instrReg.totalWords else (instrReg.totalWords / U(inCChunks)).resize(sramAddrW + 1)
-          val denseBytes = (inPixels * U(inChannels * (elemBits / 8))).resize(22 bits)
-          val dense32    = ((denseBytes +^ U(3)) >> 2).resize(20 bits)
-          Mux(isDensePrim, dense32, (instrReg.totalWords * U(a32PerWord)).resize(20 bits))
-        }
-        val totalBeats  = ((total32 +^ headSkip32.resize(20 bits) +^ U(axiChunksPerBeat - 1)) / U(axiChunksPerBeat)).resize(17 bits)
+        spillIsLoadSel := True
         when(spillLoadPhase === 0) {
           axiReader.io.cmd.valid         := !rBufValid
-          axiReader.io.cmd.payload.addr  := alignedAddr.resize(axiConfig.addressWidth)
-          axiReader.io.cmd.payload.beats := totalBeats
+          axiReader.io.cmd.payload.addr  := spillAlignedAddr.resize(axiConfig.addressWidth)
+          axiReader.io.cmd.payload.beats := spillTotalBeats
           when(axiReader.io.cmd.fire) {
-            loadSkipCnt    := headSkip32.resized
+            loadSkipCnt    := spillHeadSkip32.resized
             spillLoadPhase := 1
           }
         } otherwise {
@@ -2220,13 +2228,9 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
             a32Cnt    := 0
             emitPhase := 3
           } elsewhen(emitPhase === 3) {
-            val word32 = Bits(32 bits)
-            val baseK  = (a32Cnt.resize(log2Up(macK + 1)) * U(32 / elemBits)).resize(log2Up(macK max 2))
-            for (i <- 0 until (32 / elemBits)) word32(i * elemBits, elemBits bits) := wordBuf((baseK + U(i)).resized)
-            val nextAxi = wAxiBuf
             if (axiChunksPerBeat == 1) {
               axiWriter.io.data.valid   := True
-              axiWriter.io.data.payload := word32
+              axiWriter.io.data.payload := wWord32Comb
               when(axiWriter.io.data.fire) {
                 when(a32Cnt === U(a32PerWord - 1)) {
                   val nc = cntA + 1
@@ -2237,18 +2241,8 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
                 }
               }
             } else {
-              for (c <- 0 until axiChunksPerBeat) {
-                when(wChunkCnt === U(c)) {
-                  wAxiBuf(c * 32, 32 bits) := word32
-                }
-              }
-              val isLastWordChunk = (cntA === (targetWords - 1).resized) && (a32Cnt === U(a32PerWord - 1))
-              when(wChunkCnt === U(axiChunksPerBeat - 1) || isLastWordChunk) {
-                wChunkCnt := 0
-                wBufValid := True
-              } otherwise {
-                wChunkCnt := wChunkCnt + 1
-              }
+              wChunkPushEn   := True
+              wChunkPushLast := (cntA === (targetWords - 1).resized) && (a32Cnt === U(a32PerWord - 1))
               when(a32Cnt === U(a32PerWord - 1)) {
                 val nc = cntA + 1
                 cntA := nc
