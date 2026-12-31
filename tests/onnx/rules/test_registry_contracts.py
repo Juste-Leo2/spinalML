@@ -214,3 +214,28 @@ def test_quantize_layers_i8_respects_dag_parents(tmp_path: Path):
     # Without layer_parents, legacy sequential fallback chains layer 1 from layer 0.
     q_seq = quantize_layers_i8(cg.layer_weights, input_scale=in_scale)
     assert q_seq[1].in_scale == pytest.approx(q_seq[0].out_scale)
+
+
+def test_codegen_memory_spec_conditional_on_ddr(tmp_path: Path):
+    from spinalml_cli.onnx_bridge import generate_model_scala
+
+    x = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])
+    y = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])
+    path = save_model(
+        tmp_path,
+        "relu_ddr_mem",
+        [helper.make_node("Relu", ["x"], ["y"])],
+        [x],
+        [y],
+    )
+    ir, weights, _ = load_and_canonicalize(path)
+
+    cg_ddr = generate_model_scala(ir, weights=weights, has_ddr=True, spill_base=0x04000000)
+    assert "MemorySpec(spillBase = Some(0x04000000L))" in cg_ddr.scala_code
+
+    cg_custom = generate_model_scala(ir, weights=weights, has_ddr=True, spill_base=0x08000000)
+    assert "MemorySpec(spillBase = Some(0x08000000L))" in cg_custom.scala_code
+
+    cg_noddr = generate_model_scala(ir, weights=weights, has_ddr=False)
+    assert "MemorySpec.default" in cg_noddr.scala_code
+    assert "spillBase" not in cg_noddr.scala_code

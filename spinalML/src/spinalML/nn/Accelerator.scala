@@ -63,7 +63,8 @@ class Accelerator[T <: Data](
       paramsByLayer = foldedParams,
       engineConfig = engineConfig,
       axiConfig = axiConfig,
-      layerInputs = effInputs
+      layerInputs = effInputs,
+      hasDdr = memory.spillBase.isDefined
     )
   } else null
 

@@ -22,7 +22,8 @@ case class FoldedAcceleratorBackend[T <: Data](
   engineConfig: EngineConfig,
   axiConfig: Axi4Config,
   accBits: Int = 32,
-  layerInputs: Seq[Seq[Int]] = Nil
+  layerInputs: Seq[Seq[Int]] = Nil,
+  hasDdr: Boolean = false
 ) extends Component with AcceleratorBackend {
 
   val plan: FoldedPlan = FoldedPlanner.plan(
@@ -33,7 +34,8 @@ case class FoldedAcceleratorBackend[T <: Data](
     engineCfg = engineConfig,
     axiDataWidth = axiConfig.dataWidth,
     accBits = accBits,
-    layerInputs = layerInputs
+    layerInputs = layerInputs,
+    hasDdr = hasDdr
   )
 
   private val prof          = plan.hwProfile

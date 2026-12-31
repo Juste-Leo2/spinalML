@@ -4,11 +4,11 @@ This example demonstrates a complete, end-to-end Machine Learning accelerator fo
 
 It features:
 1. A **hardware neural network accelerator in Scala** ([`Model.scala`](Model.scala)) using the bounded-area `GemmFolded` engine (`EngineConfig.GemmFolded.tang20kCompact`).
-2. A **pre-compiled no-DDR bitstream** ([`top.fs`](top.fs)) and runtime bundle ([`config.json`](config.json) + [`weights.bin`](weights.bin), 6,304 bytes) ready to flash directly to your Tang Primer 20K board.
+2. A **pre-compiled no-DDR bitstream** ([`top.fs`](top.fs)) and runtime bundle ([`config.json`](config.json) + [`weights.bin`](weights.bin), 2,360 bytes) ready to flash directly to your Tang Primer 20K board.
 3. A **Gradio web interface with Canvas** ([`inference.py`](inference.py)) to draw digits with a mouse or stylus in real time (plus a deterministic `--selftest-only` CLI check).
 4. A **real-time UART host client** streaming drawings to on-chip FPGA BRAM and running a bit-exact side-by-side comparison against a local NumPy W4A8 RNE replica.
 
-![SpinalML MNIST Hardware vs Software Inference Demo](example.png)
+![SpinalML MNIST Hardware vs Software Inference Demo](demo.gif)
 
 ---
 
@@ -30,11 +30,11 @@ flowchart LR
 > [!NOTE]
 > The accelerator outputs raw **INT8 (`I8`) logits** with fixed scale `0.25` (RNE post-quantization rounding). Softmax probability normalization is computed on the host side in [`inference.py`](inference.py), which matches the FPGA hardware bit-for-bit (`max|dLogit| = 0.0000` on selftest).
 
-- **Bounded-Area `GemmFolded` Engine**: One time-multiplexed `GemmEngine` (`macN=4, macK=4`) + `AddrGen2D` + `PostQuant` + `VectorSfuCore` executes both Conv2D and Linear passes while storing activations and weights in on-chip BRAM (`6,304` bytes packed in `weights.bin`).
+- **Bounded-Area `GemmFolded` Engine**: One time-multiplexed `GemmEngine` (`macN=4, macK=4`) + `AddrGen2D` + `PostQuant` + `VectorSfuCore` executes both Conv2D and Linear passes while storing activations and weights in on-chip BRAM (`2,360` bytes packed in `weights.bin`).
 - **Bit-Exact W4A8 Pipeline**: Hardware and the host NumPy replica share the exact `I8` activations, `I4` weights, and round-to-nearest-even (`RNE`) requantization shifts, giving `0.0000` logit delta across all 10 classes.
 
 > [!TIP]
-> **Model Capacity & Accuracy:** This accelerator is an ultra-compact network (only 2 convolution channels, 6,304 bytes total in `weights.bin`) designed to fit comfortably in on-chip FPGA BRAM without external DRAM. Clear, centered digits on the canvas yield the best predictions.
+> **Model Capacity & Accuracy:** This accelerator is an ultra-compact network (only 2 convolution channels, 2,360 bytes total in `weights.bin`) designed to fit comfortably in on-chip FPGA BRAM without external DRAM. Clear, centered digits on the canvas yield the best predictions.
 
 ---
 
@@ -46,18 +46,18 @@ Synthesized using **Yosys** (`synth_gowin -family gw2a`) and placed & routed via
 
 | Resource | Used | Capacity | Utilization | Status |
 | :--- | :---: | :---: | :---: | :---: |
-| **Logic (LUT4)** | **7,465** | 20,736 | **36.0 %** | OK |
-| **Registers (FF)** | **3,624** | 15,552 | **23.3 %** | OK |
+| **Logic Slots (LUT4+ALU+RAM16)** | **6,628** | 20,736 | **32.0 %** | OK |
+| **Registers (FF)** | **3,525** | 15,552 | **22.7 %** | OK |
 | **Block RAM (BSRAM)** | **32** | 46 | **69.6 %** | OK |
 | **DSP (MULT)** | **22** | 48 | **45.8 %** (`22 MULT18X18`, `1 MULT9X9`) | OK |
 
-*Measured from `python cli/main.py build examples/Mnist/Model.scala --board tang-primer-20k` (`GemmFolded` no-DDR `UartSoC`, 64-bit AXI + 4,096-word `BramAdapter`, `pnr_report.json`; plus 3,314 ALU, 93 RAM16SDP4, 622 MUX2_LUT5, 22 MUX2_LUT6, 3 MUX2_LUT7, 1 rPLL), verified `--selftest-only` + 40/40 burst bit-exact on hardware (`67.05 FPS`, `max|dLogit| = 0.0000`).*
+*Measured from `python cli/main.py build examples/Mnist/Model.scala --board tang-primer-20k` (`GemmFolded` no-DDR `UartSoC`, 64-bit AXI + 4,096-word `BramAdapter`, `nextpnr` final; plus 2,980 ALU, 537 Wide MUX, 93 RAM16SDP4), verified `--selftest-only` bit-exact on hardware (`max|dLogit| = 0.0000`).*
 
 #### Timing & Performance Summary (BRAM)
 - **Target Clock**: **40.50 MHz** (from 27.00 MHz board crystal via `GowinHostPll`)
-- **Estimated Fmax**: **65.24 MHz** (`hostPll.io_clkout`, Timing constraints MET, +24.74 MHz slack)
+- **Estimated Fmax**: **59.57 MHz** (`hostPll.io_clkout`, Timing constraints MET, +19.07 MHz slack)
 - **Bitstream Size**: **7,093.4 KiB** (`top.fs`)
-- **Runtime Artifacts**: `config.json` (883 B) + `weights.bin` (6,304 B), uploaded over UART at 1,500,000 baud (`img_base_addr = 0x10000`, `weight_base_addr = 0x20000`).
+- **Runtime Artifacts**: `config.json` (883 B) + `weights.bin` (2,360 B), uploaded over UART at 1,500,000 baud (`img_base_addr = 0x10000`, `weight_base_addr = 0x20000`).
 
 ### Tang Primer 20K DDR3 (Optional External 128 MB DDR3, `--board tang-primer-20k-ddr3`)
 

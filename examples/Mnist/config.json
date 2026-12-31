@@ -12,7 +12,7 @@
     "axi_data_bits": 64,
     "img_base_addr": "0x00010000",
     "weight_base_addr": "0x00020000",
-    "weight_bytes": 6304,
+    "weight_bytes": 2360,
     "spill_base_addr": "0x00000000",
     "spill_bytes": 0
   },

@@ -18,11 +18,21 @@ case class FoldedPlan(
   passes: Seq[FoldedPassDesc],
   totalBlobBytes: Int,
   totalSpillBytes: Int = 0,
-  inputInDdr: Boolean = false
+  inputInDdr: Boolean = false,
+  instrDdrOffsetBytes: Int = 0,
+  instrBytes: Int = 0,
+  instrStrideBytes: Int = 0,
+  streamInstrFromDdr: Boolean = false
 ) {
-  /** Pack all trained weights, biases, scale multipliers, and LayerNorm parameters into a DDR-ready byte blob. */
-  def buildWeightBlob(paramsByLayer: Map[Int, FoldedLayerParams], axiDataWidth: Int): Array[Byte] =
-    FoldedWeightPacker.pack(hwProfile, passes, totalBlobBytes, paramsByLayer, axiDataWidth)
+  /** Pack all trained weights, biases, scale multipliers, LayerNorm params, and optional DDR3 instructions into `model.bin`. */
+  def buildWeightBlob(paramsByLayer: Map[Int, FoldedLayerParams], axiDataWidth: Int): Array[Byte] = {
+    val instrSection = if (streamInstrFromDdr && passes.nonEmpty) {
+      val fields  = FoldedInstrCodec.layout(this)
+      val encoded = passes.map(p => FoldedInstrCodec.encodePass(p, this, fields))
+      Some((instrDdrOffsetBytes, instrStrideBytes, encoded))
+    } else None
+    FoldedWeightPacker.pack(hwProfile, passes, totalBlobBytes, paramsByLayer, axiDataWidth, instrSection)
+  }
 }
 
 /**
@@ -30,6 +40,9 @@ case class FoldedPlan(
  * into tiled, memory-allocated [[FoldedPlan]] instructions.
  */
 object FoldedPlanner {
+
+  /** Auto-stream instructions from DDR3 when a DDR region exists and pass count exceeds this threshold. */
+  val DdrInstrThreshold: Int = 64
 
   private def alignUp(v: Int, align: Int): Int = ((v + align - 1) / align) * align
 
@@ -141,7 +154,8 @@ object FoldedPlanner {
     axiDataWidth: Int,
     accBits: Int = 32,
     logBase: Double = Math.E,
-    layerInputs: Seq[Seq[Int]] = Nil
+    layerInputs: Seq[Seq[Int]] = Nil,
+    hasDdr: Boolean = false
   ): FoldedPlan = {
     require(engineCfg.mode == EngineMode.GemmFolded, "FoldedPlanner requires EngineMode.GemmFolded")
     val effInputs = if (layerInputs.nonEmpty) layerInputs else DagGraph.fromSequential(inputShape, modelSpec).layerInputs
@@ -149,7 +163,7 @@ object FoldedPlanner {
     val prevGlobal = GlobalData.get
     if (prevGlobal == null) GlobalData.reset(SpinalConfig())
     try {
-      planImpl(dataType, inputShape, modelSpec, effInputs, paramsByLayer, engineCfg, axiDataWidth, accBits, logBase)
+      planImpl(dataType, inputShape, modelSpec, effInputs, paramsByLayer, engineCfg, axiDataWidth, accBits, logBase, hasDdr)
     } finally {
       if (prevGlobal == null) GlobalData.set(null)
     }
@@ -987,7 +1001,8 @@ object FoldedPlanner {
     engineCfg: EngineConfig,
     axiDataWidth: Int,
     accBits: Int,
-    logBase: Double
+    logBase: Double,
+    hasDdr: Boolean
   ): FoldedPlan = {
     val dt       = dataType()
     val isFloat  = dt.isInstanceOf[FloatML]
@@ -1023,7 +1038,7 @@ object FoldedPlanner {
     scheduler.scheduleAll(inWords)
 
     val profile = features.buildProfile(expBits, mantBits, scheduler.passes.toSeq, scheduler.spillUsed)
-    FoldedPlan(
+    val basePlan = FoldedPlan(
       inputShape = inputShape,
       inputBaseWord = scheduler.nodeWordAddrs(0),
       inputWords = inWords,
@@ -1036,6 +1051,35 @@ object FoldedPlanner {
       totalSpillBytes = scheduler.spillCursor,
       inputInDdr = inputInDdr
     )
+    resolveInstrLayout(basePlan, engineCfg.streamInstrFromDdr, hasDdr, axiBytes)
+  }
+
+  private def resolveInstrLayout(
+    basePlan: FoldedPlan,
+    overrideOpt: Option[Boolean],
+    hasDdr: Boolean,
+    axiBytes: Int
+  ): FoldedPlan = {
+    val useDdrInstr = overrideOpt.getOrElse(hasDdr && basePlan.passes.length > DdrInstrThreshold)
+    if (!useDdrInstr || basePlan.passes.isEmpty) return basePlan
+
+    val instrOff = alignUp(basePlan.totalBlobBytes, axiBytes)
+    var candidate = basePlan
+    var stride = 0
+    var bytes = 0
+    for (_ <- 0 until 2) {
+      val bits = FoldedInstrCodec.totalBits(candidate)
+      stride = alignUp((bits + 7) / 8, axiBytes) max axiBytes
+      bytes = basePlan.passes.length * stride
+      candidate = basePlan.copy(
+        totalBlobBytes = instrOff + bytes,
+        instrDdrOffsetBytes = instrOff,
+        instrBytes = bytes,
+        instrStrideBytes = stride,
+        streamInstrFromDdr = true
+      )
+    }
+    candidate
   }
 
   private def isFusedReluAt(

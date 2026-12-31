@@ -117,7 +117,7 @@ object BundleExportRunner {{
     try:
         shutil.copy2(model_scala, tmp_model)
         tmp_runner.write_text(runner_code, encoding="utf-8")
-        console.print("[bold cyan]Packing weights.bin + config.json via Scala FoldedWeightPacker...[/]")
+        console.print("[bold cyan]Packing model.bin + config.json via Scala FoldedWeightPacker...[/]")
         cmd = [
             str(mill_bin),
             "-j", "1",
@@ -221,6 +221,19 @@ def run_onnx_import(
     if out_dir is not None:
         resolved_out = out_dir if out_dir.is_absolute() else (Path.cwd() / out_dir).resolve()
 
+    has_ddr = False
+    spill_base = 0x04000000
+    if not check_only:
+        try:
+            ddr_cfg = load_board_config(board).get("memory", {}).get("ddr", {})
+            has_ddr = bool(ddr_cfg.get("present", False))
+            if has_ddr and ddr_cfg.get("size_bytes"):
+                base_addr = int(str(ddr_cfg.get("base", "0x0")), 16)
+                spill_base = base_addr + (int(ddr_cfg["size_bytes"]) // 2)
+        except Exception as exc:
+            console.print(f"[bold red]Error loading board '{board}' memory config:[/] {exc}")
+            return 1
+
     req = {
         "model": str(resolved_model),
         "engine": engine,
@@ -232,6 +245,8 @@ def run_onnx_import(
         "codegen": (resolved_out is not None) and (not check_only),
         "shape_inference": not no_shape_inference,
         "stem": resolved_model.stem,
+        "has_ddr": has_ddr,
+        "spill_base": spill_base,
     }
     script = r"""
 import json, sys
@@ -268,6 +283,8 @@ if req["out_dir"]:
             class_name="Model",
             dtype=req["dtype"],
             engine=eng_arg,
+            has_ddr=bool(req["has_ddr"]),
+            spill_base=int(req["spill_base"]),
         )
         scala_path = out_d / "Model.scala"
         scala_path.write_text(cg.scala_code, encoding="utf-8")
@@ -346,7 +363,7 @@ print(json.dumps({
         if rc_pack != 0:
             return rc_pack
         artifacts["config"] = str(resolved_out / "config.json")
-        artifacts["weights_bin"] = str(resolved_out / "weights.bin")
+        artifacts["model_bin"] = str(resolved_out / "model.bin")
 
     if as_json:
         print(json.dumps(payload, indent=2))

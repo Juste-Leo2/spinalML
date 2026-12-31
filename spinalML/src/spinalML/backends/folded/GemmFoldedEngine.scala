@@ -323,15 +323,20 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
     s"FoldedInstrCodec bit-width mismatch: codec=$instrBits vs FoldedHwInstr=${instrReg.getBitsWidth}"
   )
 
-  private val instrInitContent: Seq[Bits] =
-    (if (plan.passes.nonEmpty) plan.passes.map(p => B(FoldedInstrCodec.encodePass(p, plan, instrLayout), instrBits bits))
-     else Seq(B(0, instrBits bits)))
-
-  val instrRom = Mem(Bits(instrBits bits), initialContent = instrInitContent)
-  val instrRomAddr = UInt(log2Up(nPasses max 2) bits)
-  val instrRomEn = Bool()
-  instrRomEn := False
-  val instrRomData = instrRom.readSync(instrRomAddr, enable = instrRomEn)
+  val instrRom = if (!plan.streamInstrFromDdr) {
+    val initContent: Seq[Bits] =
+      if (plan.passes.nonEmpty) plan.passes.map(p => B(FoldedInstrCodec.encodePass(p, plan, instrLayout), instrBits bits))
+      else Seq(B(0, instrBits bits))
+    Mem(Bits(instrBits bits), initialContent = initContent)
+  } else null
+  val instrRomAddr = if (!plan.streamInstrFromDdr) UInt(log2Up(nPasses max 2) bits) else null
+  val instrRomEn   = if (!plan.streamInstrFromDdr) Bool() else null
+  if (!plan.streamInstrFromDdr) instrRomEn := False
+  val instrRomData = if (!plan.streamInstrFromDdr) instrRom.readSync(instrRomAddr, enable = instrRomEn) else null
+  private val instrStride = if (plan.streamInstrFromDdr) plan.instrStrideBytes else 0
+  private val instrBeats  = if (plan.streamInstrFromDdr) (instrStride / axiBytes) else 0
+  private val instr32s    = if (plan.streamInstrFromDdr) (instrStride / 4) else 0
+  val instrFetchBuf = if (plan.streamInstrFromDdr) Reg(Bits(instrBits bits)) init (0) else null
 
   // ===========================================================================
   // 2. Shared BSRAM Memories (SRAM_A + Ping-Pong SRAM_W0/W1 + Bias/Scale tables)
@@ -520,7 +525,7 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
   // 5. Master Sequencer & Ping-Pong W Loader
   // ===========================================================================
   val pc          = Reg(UInt(pcW bits)) init (0)
-  instrRomAddr := pc.resized
+  if (!plan.streamInstrFromDdr) instrRomAddr := pc.resized
   val wLoadedMask = Vec(RegInit(False), 2)
   val wBankOffset = Vec(Reg(UInt(log2Up((plan.totalBlobBytes max 64) + 1) bits)) init (0), 2)
   val dmaWActive  = RegInit(False)
@@ -690,14 +695,25 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
   val tileNormM     = RegInit(False)
   val gemmPhase     = Reg(UInt(3 bits)) init (5)
   val loadPhase     = Reg(UInt(2 bits)) init (0)
-  val vpuAluPhase   = Reg(UInt(3 bits)) init (0)
-  val vpuSfuPhase   = Reg(UInt(3 bits)) init (0)
-  val poolPhase     = Reg(UInt(3 bits)) init (0)
-  val lnLoadPhase   = Reg(UInt(2 bits)) init (0)
-  val rowNormPhase  = Reg(UInt(3 bits)) init (0)
-  val compactPhase  = Reg(UInt(2 bits)) init (0)
-  val concatPhase   = Reg(UInt(2 bits)) init (0)
-  val spillStorePhase = Reg(UInt(3 bits)) init (0)
+  val hasVpuAlu      = plan.passes.exists(_.isInstanceOf[VpuAluPassDesc])
+  val hasVpuSfu      = plan.passes.exists(_.isInstanceOf[VpuSfuPassDesc])
+  val hasGlobalAvg   = plan.passes.exists(_.isInstanceOf[GlobalAvgPassDesc])
+  val hasPool2d      = plan.passes.exists(_.isInstanceOf[Pool2dPassDesc])
+  val hasLayerNorm   = plan.passes.exists { case r: RowNormPassDesc => r.isLayerNorm; case _ => false }
+  val hasRowNorm     = plan.passes.exists(_.isInstanceOf[RowNormPassDesc])
+  val hasCompact     = plan.passes.exists(_.isInstanceOf[CompactFlattenPassDesc])
+  val hasConcat      = plan.passes.exists(_.isInstanceOf[ConcatPassDesc])
+  val hasAxis0Concat = plan.passes.exists { case c: ConcatPassDesc => !c.isChannelAxis; case _ => false }
+  val hasSpillStore  = plan.passes.exists { case s: DmaSpillPassDesc => s.isStore; case _ => false }
+  val hasSpillLoad   = plan.passes.exists { case s: DmaSpillPassDesc => !s.isStore; case _ => false }
+  val vpuAluPhase     = if (hasVpuAlu) Reg(UInt(3 bits)) init (0) else null
+  val vpuSfuPhase     = if (hasVpuSfu) Reg(UInt(3 bits)) init (0) else null
+  val poolPhase       = if (hasPool2d || hasGlobalAvg) Reg(UInt(3 bits)) init (0) else null
+  val lnLoadPhase     = if (hasLayerNorm) Reg(UInt(2 bits)) init (0) else null
+  val rowNormPhase    = if (hasRowNorm) Reg(UInt(3 bits)) init (0) else null
+  val compactPhase    = if (hasCompact) Reg(UInt(2 bits)) init (0) else null
+  val concatPhase     = if (hasConcat) Reg(UInt(2 bits)) init (0) else null
+  val spillStorePhase = if (hasSpillStore) Reg(UInt(3 bits)) init (0) else null
   val spillLoadPhase  = Reg(UInt(2 bits)) init (0)
   val emitPhase     = Reg(UInt(3 bits)) init (0)
   val tileHasNextK  = RegInit(False)
@@ -711,10 +727,9 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
   val a32BufCap     = (a32PerWord max axiChunksPerBeat max 2)
   val a32Buf        = Vec(Reg(Bits(32 bits)) init (0), a32BufCap)
   val a32Cnt        = Reg(UInt(log2Up(a32BufCap + 1) bits)) init (0)
-  val inChannels    = if (plan.inputShape.length >= 2) plan.inputShape.last else plan.inputShape.headOption.getOrElse(1)
-  val inDenseUnpack = (inChannels % macK) != 0
-  val hasGlobalAvg  = plan.passes.exists(_.isInstanceOf[GlobalAvgPassDesc])
-  val gapAccReg     = if (hasGlobalAvg) Reg(SInt(32 bits)) init (0) else null
+  val inChannels     = if (plan.inputShape.length >= 2) plan.inputShape.last else plan.inputShape.headOption.getOrElse(1)
+  val inDenseUnpack  = (inChannels % macK) != 0
+  val gapAccReg      = if (hasGlobalAvg) Reg(SInt(32 bits)) init (0) else null
   val inDenseElems  = plan.inputShape.product
   val elemsPer32    = 32 / elemBits
   val inElemSub     = if (inDenseUnpack) Reg(UInt(log2Up(elemsPer32 max 2) bits)) init (0) else null
@@ -735,7 +750,7 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
         when(io.start) {
           pc := 0
           wLoadedMask.foreach(_ := False)
-          cntA := 0; a32Cnt := 0; loadPhase := 0
+          cntA := 0; a32Cnt := 0; loadPhase := 0; spillLoadPhase := 0
           if (inDenseUnpack) {
             inElemSub := 0; inChanCnt := 0; inSubK := 0; inElemDone := 0
             inWordBuf.foreach(_ := 0)
@@ -869,8 +884,46 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
           cntA := 0; a32Cnt := 0; wChunkCnt := 0; wBufValid := False; wAxiBuf := 0; emitPhase := 0
           goto(stateEmitOutput)
         } otherwise {
-          instrRomEn := True
-          goto(stateDecodeInstr)
+          if (!plan.streamInstrFromDdr) {
+            instrRomEn := True
+            goto(stateDecodeInstr)
+          } else {
+            val addrW = axiConfig.addressWidth
+            val fetchAddr = (io.weightDdrAddr + U(plan.instrDdrOffsetBytes, addrW bits) +
+              (pc.resize(addrW) * U(instrStride, addrW bits)).resize(addrW)).resize(addrW)
+            when(spillLoadPhase === 0) {
+              axiReader.io.cmd.valid         := !rBufValid
+              axiReader.io.cmd.payload.addr  := fetchAddr
+              axiReader.io.cmd.payload.beats := U(instrBeats, 17 bits)
+              when(axiReader.io.cmd.fire) {
+                cntA           := 0
+                spillLoadPhase := 1
+              }
+            } elsewhen(spillLoadPhase === 1) {
+              read32Stream.ready := True
+              when(read32Stream.fire) {
+                for (c <- 0 until instr32s) {
+                  val lo = c * 32
+                  if (lo < instrBits) {
+                    val w = (instrBits - lo) min 32
+                    when(cntA === U(c)) {
+                      instrFetchBuf(lo, w bits) := read32Stream.payload(0, w bits)
+                    }
+                  }
+                }
+                val nc = cntA + 1
+                cntA := nc
+                when(nc === U(instr32s)) { spillLoadPhase := 2 }
+              }
+            } otherwise {
+              when(axiReader.io.cmd.ready) {
+                rBufValid      := False
+                rChunkIdx      := 0
+                spillLoadPhase := 0
+                goto(stateDecodeInstr)
+              }
+            }
+          }
         }
       }
     }
@@ -884,8 +937,15 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
         tileNStart := 0; tileMStart := 0; tileKt := 0; tileKOff := 0
         tileYOut := 0; tileXOut := 0; tileC := 0; tileKx := 0; tileKy := 0
         tileNormK := False; tileNormM := False
-        vpuAluPhase := 0; vpuSfuPhase := 0; poolPhase := 0; lnLoadPhase := 0; rowNormPhase := 0
-        compactPhase := 0; concatPhase := 0; spillStorePhase := 0; spillLoadPhase := 0
+        if (hasVpuAlu) vpuAluPhase := 0
+        if (hasVpuSfu) vpuSfuPhase := 0
+        if (hasPool2d || hasGlobalAvg) poolPhase := 0
+        if (hasLayerNorm) lnLoadPhase := 0
+        if (hasRowNorm) rowNormPhase := 0
+        if (hasCompact) compactPhase := 0
+        if (hasConcat) concatPhase := 0
+        if (hasSpillStore) spillStorePhase := 0
+        spillLoadPhase := 0
         poolY := 0; poolX := 0; poolCC := 0; poolKy := 0; poolKx := 0
         vpuRowIdx := 0; catOutPos := 0; catInPos := 0
         wChunkCnt := 0; wBufValid := False; wAxiBuf := 0; wAxiStrb := 0; loadSkipCnt := 0
@@ -893,20 +953,21 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
           inElemSub := 0; inChanCnt := 0; inSubK := 0; inWordBuf.foreach(_ := 0)
         }
 
-        instrReg.assignFromBits(instrRomData)
-        val opcode = instrRomData(0, 4 bits).asUInt
+        val instrBitsSrc = if (plan.streamInstrFromDdr) instrFetchBuf else instrRomData
+        instrReg.assignFromBits(instrBitsSrc)
+        val opcode = instrBitsSrc(0, 4 bits).asUInt
         switch(opcode) {
-          is(FoldedOpcode.GEMM)         { goto(stateExecGemm) }
-          is(FoldedOpcode.VPU_ALU)      { goto(stateExecVpuAlu) }
-          is(FoldedOpcode.VPU_SFU)      { goto(stateExecVpuSfu) }
-          is(FoldedOpcode.POOL2D)       { goto(stateExecPool2d) }
-          is(FoldedOpcode.SOFTMAX)      { goto(stateExecRowNorm) }
-          is(FoldedOpcode.LAYERNORM)    { goto(stateExecLnLoadParam) }
-          is(FoldedOpcode.COMPACT_FLAT) { goto(stateExecCompact) }
-          is(FoldedOpcode.DMA_STORE_A)  { goto(stateExecSpillStore) }
-          is(FoldedOpcode.DMA_LOAD_A)   { goto(stateExecSpillLoad) }
-          is(FoldedOpcode.CONCAT)       { goto(stateExecConcat) }
-          if (hasGlobalAvg) { is(FoldedOpcode.GLOBAL_AVG) { goto(stateExecGlobalAvg) } }
+          is(FoldedOpcode.GEMM)                            { goto(stateExecGemm) }
+          if (hasVpuAlu)     { is(FoldedOpcode.VPU_ALU)      { goto(stateExecVpuAlu) } }
+          if (hasVpuSfu)     { is(FoldedOpcode.VPU_SFU)      { goto(stateExecVpuSfu) } }
+          if (hasPool2d)     { is(FoldedOpcode.POOL2D)       { goto(stateExecPool2d) } }
+          if (hasRowNorm)    { is(FoldedOpcode.SOFTMAX)      { goto(stateExecRowNorm) } }
+          if (hasLayerNorm)  { is(FoldedOpcode.LAYERNORM)    { goto(stateExecLnLoadParam) } }
+          if (hasCompact)    { is(FoldedOpcode.COMPACT_FLAT) { goto(stateExecCompact) } }
+          if (hasSpillStore) { is(FoldedOpcode.DMA_STORE_A)  { goto(stateExecSpillStore) } }
+          if (hasSpillLoad)  { is(FoldedOpcode.DMA_LOAD_A)   { goto(stateExecSpillLoad) } }
+          if (hasConcat)     { is(FoldedOpcode.CONCAT)       { goto(stateExecConcat) } }
+          if (hasGlobalAvg)  { is(FoldedOpcode.GLOBAL_AVG)   { goto(stateExecGlobalAvg) } }
         }
       }
     }
@@ -1180,7 +1241,7 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
     // -------------------------------------------------------------------------
     // VPU ALU (Add / Relu / LeakyReLU / Abs / Mul / Sub) across SRAM_A words
     // -------------------------------------------------------------------------
-    val stateExecVpuAlu: State = new State {
+    val stateExecVpuAlu: State = if (!hasVpuAlu) null else new State {
       whenIsActive {
         vpuOpt.foreach { vpu =>
           val isBinary = (if (prof.vecCfg.aluCfg.has(VecAluOp.Add)) instrReg.vpuSubOp === prof.vecCfg.aluCfg.opIndex(VecAluOp.Add) else False) ||
@@ -1265,7 +1326,7 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
     // -------------------------------------------------------------------------
     // VPU SFU (Sigmoid / Tanh / Exp / Log / Sqrt) across SRAM_A words
     // -------------------------------------------------------------------------
-    val stateExecVpuSfu: State = new State {
+    val stateExecVpuSfu: State = if (!hasVpuSfu) null else new State {
       whenIsActive {
         vpuOpt.foreach { vpu =>
           val subsPerWord = macK / vecLanes
@@ -1439,7 +1500,7 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
     // -------------------------------------------------------------------------
     // POOL2D / POOL1D directly over SRAM_A via ReducePool (zero LineBuffer2D)
     // -------------------------------------------------------------------------
-    val stateExecPool2d: State = new State {
+    val stateExecPool2d: State = if (!hasPool2d) null else new State {
       whenIsActive {
         vpuOpt.foreach { vpu =>
           val subsPerWord = macK / vecLanes
@@ -1539,7 +1600,7 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
     // -------------------------------------------------------------------------
     // LayerNorm parameter loader (gamma, beta from DDR -> VectorSfuCore)
     // -------------------------------------------------------------------------
-    val stateExecLnLoadParam: State = new State {
+    val stateExecLnLoadParam: State = if (!hasLayerNorm) null else new State {
       whenIsActive {
         vpuOpt.foreach { vpu =>
           val halfBytes  = vecLanes * (elemBits / 8)
@@ -1604,7 +1665,7 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
     // -------------------------------------------------------------------------
     // Softmax / LayerNorm execution over rows in SRAM_A
     // -------------------------------------------------------------------------
-    val stateExecRowNorm: State = new State {
+    val stateExecRowNorm: State = if (!hasRowNorm) null else new State {
       whenIsActive {
         vpuOpt.foreach { vpu =>
           val subsPerWord = macK / vecLanes
@@ -1694,7 +1755,7 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
     // -------------------------------------------------------------------------
     // COMPACT_FLAT: Repacks (H*W, C) sparse words into dense flat (1, H*W*C) words
     // -------------------------------------------------------------------------
-    val stateExecCompact: State = new State {
+    val stateExecCompact: State = if (!hasCompact) null else new State {
       whenIsActive {
         val subsPerWord = macK / vecLanes
         val totalElems  = (instrReg.totalWords.resize(16) * instrReg.curCols.resize(16)).resize(16)
@@ -1749,9 +1810,9 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
     // -------------------------------------------------------------------------
     // CONCAT: axis=0 (2-cycle word copy) or last/channel axis (exact lane pack)
     // -------------------------------------------------------------------------
-    val stateExecConcat: State = new State {
+    val stateExecConcat: State = if (!hasConcat) null else new State {
       whenIsActive {
-        val isCh = instrReg.vpuSubOp === 1
+        val isCh = if (hasAxis0Concat) instrReg.vpuSubOp === 1 else True
         when(!isCh) {
           // axis=0: copy totalWords from aBaseWord then dstRowStride words from srcBBaseWord
           val readingB = poolKy =/= 0
@@ -1850,7 +1911,7 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
     // -------------------------------------------------------------------------
     // Spill DMA (SRAM_A <-> DDR scratch)
     // -------------------------------------------------------------------------
-    val stateExecSpillStore: State = new State {
+    val stateExecSpillStore: State = if (!hasSpillStore) null else new State {
       whenIsActive {
         val targetWords = instrReg.totalWords
         val baseDdr     = Mux(instrReg.vpuSubOp(0), io.outputDdrAddr, io.spillDdrAddr)
@@ -1937,7 +1998,7 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
       }
     }
 
-    val stateExecSpillLoad: State = new State {
+    val stateExecSpillLoad: State = if (!hasSpillLoad) null else new State {
       whenIsActive {
         val isDensePrim = if (inDenseUnpack) instrReg.vpuSubOp(0) else False
         val baseDdr     = Mux(instrReg.vpuSubOp(0), io.inputDdrAddr, io.spillDdrAddr)
@@ -2064,9 +2125,10 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
             }
           }
           when(spillLoadPhase === 2 && axiReader.io.cmd.ready) {
-            rBufValid := False
-            rChunkIdx := 0
-            pc := pc + 1
+            rBufValid      := False
+            rChunkIdx      := 0
+            spillLoadPhase := 0
+            pc             := pc + 1
             goto(stateFetchInstr)
           }
         }

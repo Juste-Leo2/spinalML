@@ -57,7 +57,8 @@ class FpgaUartClient:
         self.out_scale = float(cfg["io"]["output"]["scale"])
         self.in_scale = _resolve_input_scale(bundle_dir, cfg)
         self.baud = int(baud_override if baud_override is not None else cfg["uart"]["baudrate"])
-        weights_blob = (bundle_dir / cfg["artifacts"]["weights"]).read_bytes()
+        blob_name = cfg["artifacts"].get("model") or cfg["artifacts"]["weights"]
+        weights_blob = (bundle_dir / blob_name).read_bytes()
 
         self.ser = serial.Serial(port=port, baudrate=self.baud, timeout=2.0, write_timeout=2.0)
         self.ser.reset_input_buffer()

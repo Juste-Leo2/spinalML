@@ -138,14 +138,68 @@ BRAM_CELL_TYPES = frozenset({
     "SB_RAM40_4K", "DP16KD", "RAMB18E1", "RAMB36E1",
 })
 
+# Physical LUT-slot footprint per distributed-RAM primitive across FPGA families.
+LUTRAM_SLOT_COSTS: Dict[str, int] = {
+    "RAM16SDP4": 4,
+    "RAM16SDP2": 2,
+    "RAM16SDP1": 1,
+    "RAM16S4": 4,
+    "RAM16S2": 2,
+    "RAM16S1": 1,
+    "TRELLIS_DPR16X4": 2,
+    "RAM32X1D": 2,
+    "RAM32M": 4,
+    "RAM64X1D": 4,
+}
+
+# Wide-MUX primitive names across FPGA families (informative sub-row only).
+WIDE_MUX_CELL_TYPES = frozenset({
+    "MUX2_LUT5", "MUX2_LUT6", "MUX2_LUT7", "MUX2_LUT8",
+    "PFUMX", "L6MUX21", "MUXF7", "MUXF8",
+})
+
+
+def _compute_logic_slots(resources: Dict[str, int]) -> int:
+    """Computes unified logic-slot usage without double-counting when nextpnr already combines ALU/LUTRAM."""
+    if resources.get("SLOTS_ARE_COMBINED", 0):
+        return resources.get("LUT4", resources.get("LUT", 0))
+    return (
+        resources.get("LUT4", resources.get("LUT", 0))
+        + resources.get("ALU", 0)
+        + resources.get("LUTRAM_SLOTS", 0)
+    )
+
+
+def _accumulate_yosys_cell(ctype: str, res: Dict[str, float]) -> None:
+    if ctype == "ALU":
+        res["ALU"] += 1
+    elif ctype in LUTRAM_SLOT_COSTS:
+        res["LUTRAM"] += 1
+        res["LUTRAM_SLOTS"] += LUTRAM_SLOT_COSTS[ctype]
+    elif ctype in WIDE_MUX_CELL_TYPES:
+        res["WIDE_MUX"] += 1
+    elif ctype in ("LUT1", "LUT2", "LUT3", "LUT4", "SB_LUT4") or ctype.startswith("LUT"):
+        res["LUT4"] += 1
+    elif ctype.startswith("DFF") or ctype.startswith("FD") or ctype.startswith("SB_DFF"):
+        res["FF"] += 1
+    elif ctype in BRAM_CELL_TYPES:
+        res["BRAM"] += 2 if ctype == "RAMB36E1" else 1
+    elif "MULT" in ctype or "DSP" in ctype:
+        res["DSP"] += 0.5 if ctype == "MULT9X9" else 1
+
+
 def extract_yosys_resources(synth_json_path: Path, top_module: str) -> Dict[str, int]:
     """
     Extracts cell utilization from Yosys JSON netlist (synth.json).
-    Accurately sums LUTs, FFs, BRAMs, and DSPs across all modules or top module.
+    Separates pure LUTs, ALU/carry cells, wide MUXes, and distributed RAM (LUTRAM) when present.
     """
-    res = {"LUT4": 0, "FF": 0, "BRAM": 0, "DSP": 0}
+    res: Dict[str, float] = {
+        "LUT4": 0, "PURE_LUT": 0, "ALU": 0, "WIDE_MUX": 0,
+        "LUTRAM": 0, "LUTRAM_SLOTS": 0, "SLOTS_ARE_COMBINED": 0,
+        "FF": 0, "BRAM": 0, "DSP": 0,
+    }
     if not synth_json_path.exists():
-        return res
+        return {k: int(v) for k, v in res.items()}
 
     try:
         with open(synth_json_path, "r", encoding="utf-8") as f:
@@ -153,24 +207,13 @@ def extract_yosys_resources(synth_json_path: Path, top_module: str) -> Dict[str,
 
         modules = data.get("modules", {})
         top_data = modules.get(top_module) or modules.get(f"\\{top_module}") or (list(modules.values())[0] if modules else {})
-        cells = top_data.get("cells", {})
-
-        for _, c_info in cells.items():
-            ctype = c_info.get("type", "")
-            if ctype in ("LUT1", "LUT2", "LUT3", "LUT4", "SB_LUT4") or ctype.startswith("LUT") or ctype == "ALU":
-                res["LUT4"] += 1
-            elif ctype.startswith("DFF") or ctype.startswith("FD") or ctype.startswith("SB_DFF"):
-                res["FF"] += 1
-            elif ctype in BRAM_CELL_TYPES:
-                res["BRAM"] += 2 if ctype == "RAMB36E1" else 1
-            elif "MULT" in ctype or "DSP" in ctype:
-                res["DSP"] += 0.5 if ctype == "MULT9X9" else 1
-
-        res["DSP"] = int(round(res["DSP"]))
+        for c_info in top_data.get("cells", {}).values():
+            _accumulate_yosys_cell(c_info.get("type", ""), res)
+        res["PURE_LUT"] = res["LUT4"]
     except Exception:
         pass
 
-    return res
+    return {k: int(round(v)) for k, v in res.items()}
 
 def extract_pnr_resources(pnr_report_path: Path) -> Tuple[Dict[str, int], Optional[float], List[Dict[str, Any]]]:
     """
@@ -190,8 +233,12 @@ def extract_pnr_resources(pnr_report_path: Path) -> Tuple[Dict[str, int], Option
 
             if "LUT4" in util:
                 res["LUT4"] = util["LUT4"].get("used", 0)
+                res["SLOTS_ARE_COMBINED"] = 1
             elif "LUT" in util:
                 res["LUT4"] = util["LUT"].get("used", 0)
+                res["SLOTS_ARE_COMBINED"] = 0
+
+            res.pop("PURE_LUT", None)
 
             if "DFF" in util:
                 res["FF"] = util["DFF"].get("used", 0)
@@ -202,6 +249,31 @@ def extract_pnr_resources(pnr_report_path: Path) -> Tuple[Dict[str, int], Option
                 res["BRAM"] = util["BSRAM"].get("used", 0)
             elif "BRAM" in util:
                 res["BRAM"] = util["BRAM"].get("used", 0)
+
+            if "ALU" in util:
+                res["ALU"] = util["ALU"].get("used", 0)
+                if "available" in util["ALU"]:
+                    res["ALU_CAP"] = util["ALU"]["available"]
+
+            wide_mux_used = sum(util[t].get("used", 0) for t in WIDE_MUX_CELL_TYPES if t in util)
+            if wide_mux_used > 0:
+                res["WIDE_MUX"] = wide_mux_used
+
+            lutram_used = 0
+            lutram_slots = 0
+            lutram_cap = 0
+            for ram_type, slot_cost in LUTRAM_SLOT_COSTS.items():
+                if ram_type in util:
+                    entry = util[ram_type]
+                    used = entry.get("used", 0)
+                    lutram_used += used
+                    lutram_slots += used * slot_cost
+                    lutram_cap = max(lutram_cap, entry.get("available", 0))
+            if lutram_used > 0 or lutram_cap > 0:
+                res["LUTRAM"] = lutram_used
+                res["LUTRAM_SLOTS"] = lutram_slots
+                if lutram_cap > 0:
+                    res["LUTRAM_CAP"] = lutram_cap
 
             dsp_total = 0.0
             if "MULT18X18" in util:
@@ -346,15 +418,47 @@ def format_progress_bar(used: int, capacity: int, width: int = 10) -> str:
     bar = "█" * filled + "░" * (width - filled)
     return f"{pct:5.1f} % [{bar}]"
 
+def _build_logic_subrows(resources: Dict[str, int]) -> List[Tuple[str, int, str]]:
+    """Builds informative sub-rows for logic breakdown (empty for simple LUT-only FPGAs)."""
+    items: List[Tuple[str, int, str]] = []
+    if not resources.get("SLOTS_ARE_COMBINED", 0) and resources.get("PURE_LUT", 0) > 0:
+        items.append(("Pure LUTs", resources["PURE_LUT"], "included"))
+    if resources.get("ALU", 0) > 0:
+        cap = resources.get("ALU_CAP", 0)
+        note = f"of {cap:,}" if cap > 0 else "included"
+        items.append(("Carry (ALU)", resources["ALU"], note))
+    if resources.get("WIDE_MUX", 0) > 0:
+        items.append(("Wide MUX", resources["WIDE_MUX"], "mux cells"))
+    if resources.get("LUTRAM", 0) > 0:
+        cap = resources.get("LUTRAM_CAP", 0)
+        slots = resources.get("LUTRAM_SLOTS", 0)
+        if cap > 0:
+            note = f"of {cap:,} ({slots:,} slots)" if slots > 0 else f"of {cap:,}"
+        else:
+            note = f"{slots:,} slots incl." if slots > 0 else "included"
+        items.append(("Dist. RAM", resources["LUTRAM"], note))
+    if len(items) == 1 and items[0][0] == "Pure LUTs":
+        return []
+    return items
+
+
+def _add_capacity_row(table: Table, name: str, used: int, cap: int) -> None:
+    if cap > 0:
+        pct = (used / cap) * 100
+        bar = format_progress_bar(used, cap, width=8)
+        status = "[bold red]OVER[/bold red]" if pct > 100 else ("[bold yellow]WARN[/bold yellow]" if pct > 85 else "[bold green]OK[/bold green]")
+        table.add_row(name, f"{used:,}", f"{cap:,}", bar, status)
+    else:
+        table.add_row(name, f"{used:,}", "N/A", f"{used:,}", "[green]OK[/green]")
+
+
 def render_resource_table(title: str, board_cfg: Dict[str, Any], resources: Dict[str, int]) -> None:
-    """Renders a compact Rich utilization table for Yosys intermediate or nextpnr final reports."""
+    """Renders a unified, FPGA-generic Rich utilization table for Yosys and nextpnr reports."""
     limits = board_cfg.get("limits", {})
-    rows = [
-        ("Logic (LUT4)", resources.get("LUT4", resources.get("LUT", 0)), limits.get("lut", 0)),
-        ("Registers (FF)", resources.get("FF", resources.get("DFF", 0)), limits.get("ff", 0)),
-        ("Block RAM", resources.get("BRAM", resources.get("BSRAM", 0)), limits.get("bram", 0)),
-        ("DSP (MULT)", resources.get("DSP", resources.get("MULT", 0)), limits.get("dsp", 0)),
-    ]
+    lut_cap = limits.get("lut", 0)
+    slots_used = _compute_logic_slots(resources)
+    subrows = _build_logic_subrows(resources)
+    slots_label = "Logic Slots" if (resources.get("SLOTS_ARE_COMBINED", 0) or not subrows) else "Logic Slots (est.)"
 
     table = Table(title=title, show_header=True, header_style="bold magenta", padding=(0, 1))
     table.add_column("Resource", style="cyan", no_wrap=True)
@@ -363,19 +467,14 @@ def render_resource_table(title: str, board_cfg: Dict[str, Any], resources: Dict
     table.add_column("Utilization", no_wrap=True)
     table.add_column("Status", justify="center", no_wrap=True)
 
-    for name, used, cap in rows:
-        if cap > 0:
-            pct = (used / cap) * 100
-            bar = format_progress_bar(used, cap, width=8)
-            if pct > 100:
-                status = "[bold red]OVER[/bold red]"
-            elif pct > 85:
-                status = "[bold yellow]WARN[/bold yellow]"
-            else:
-                status = "[bold green]OK[/bold green]"
-            table.add_row(name, f"{used:,}", f"{cap:,}", bar, status)
-        else:
-            table.add_row(name, f"{used:,}", "N/A", f"{used:,}", "[green]OK[/green]")
+    _add_capacity_row(table, slots_label, slots_used, lut_cap)
+    for idx, (label, used, note) in enumerate(subrows):
+        branch = "└─" if idx == len(subrows) - 1 else "├─"
+        table.add_row(f"[dim]  {branch} {label}[/dim]", f"[dim]{used:,}[/dim]", "[dim]-[/dim]", f"[dim]{note}[/dim]", "[dim]-[/dim]")
+
+    _add_capacity_row(table, "Registers (FF)", resources.get("FF", resources.get("DFF", 0)), limits.get("ff", 0))
+    _add_capacity_row(table, "Block RAM", resources.get("BRAM", resources.get("BSRAM", 0)), limits.get("bram", 0))
+    _add_capacity_row(table, "DSP (MULT)", resources.get("DSP", resources.get("MULT", 0)), limits.get("dsp", 0))
     console.print(table)
 
 
@@ -387,7 +486,7 @@ def check_synth_limits(board_cfg: Dict[str, Any], resources: Dict[str, int], ign
         ("DSP (MULT)", resources.get("DSP", 0), limits.get("dsp", 0)),
     ]
     soft_checks = [
-        ("Logic (LUT4)", resources.get("LUT4", 0), limits.get("lut", 0)),
+        ("Logic Slots (est.)", _compute_logic_slots(resources), limits.get("lut", 0)),
         ("Registers (FF)", resources.get("FF", 0), limits.get("ff", 0)),
     ]
     for label, used, cap in soft_checks:
@@ -824,11 +923,20 @@ def _execute_nextpnr(
         )
 
         pnr_lut_regex = re.compile(r'^\s*Info:\s+LUT4:\s+(\d+)\s*/\s*(\d+)')
+        pnr_alu_regex = re.compile(r'^\s*Info:\s+ALU:\s+(\d+)\s*/\s*(\d+)')
+        pnr_lutram_regex = re.compile(
+            r'^\s*Info:\s+(' + '|'.join(LUTRAM_SLOT_COSTS.keys()) + r'):\s+(\d+)\s*/\s*(\d+)'
+        )
         pnr_dff_regex = re.compile(r'^\s*Info:\s+DFF[RE]*:\s+(\d+)\s*/\s*(\d+)')
         pnr_bsram_regex = re.compile(r'^\s*Info:\s+BSRAM:\s+(\d+)\s*/\s*(\d+)')
         pnr_dsp_regex = re.compile(r'^\s*Info:\s+MULT\w*:\s+(\d+)\s*/\s*(\d+)')
         fmax_regex = re.compile(r'Max frequency for clock.*:\s*([\d\.]+)\s*MHz')
 
+        pnr_wide_mux_regex = re.compile(
+            r'^\s*Info:\s+(' + '|'.join(sorted(WIDE_MUX_CELL_TYPES)) + r'):\s+(\d+)\s*/\s*(\d+)'
+        )
+        pnr_lutram_seen: Dict[str, int] = {}
+        pnr_mux_seen: Dict[str, int] = {}
         for line in proc.stdout:
             log_file.write(line)
             if "Packing" in line:
@@ -843,6 +951,23 @@ def _execute_nextpnr(
             m_lut = pnr_lut_regex.search(line)
             if m_lut:
                 resources["LUT4"] = int(m_lut.group(1))
+                resources["SLOTS_ARE_COMBINED"] = 1
+                resources.pop("PURE_LUT", None)
+            m_alu = pnr_alu_regex.search(line)
+            if m_alu:
+                resources["ALU"] = int(m_alu.group(1))
+                resources["ALU_CAP"] = int(m_alu.group(2))
+            m_mux = pnr_wide_mux_regex.search(line)
+            if m_mux:
+                pnr_mux_seen[m_mux.group(1)] = int(m_mux.group(2))
+                resources["WIDE_MUX"] = sum(pnr_mux_seen.values())
+            m_ram = pnr_lutram_regex.search(line)
+            if m_ram:
+                ram_type, used_s, cap_s = m_ram.group(1), int(m_ram.group(2)), int(m_ram.group(3))
+                pnr_lutram_seen[ram_type] = used_s
+                resources["LUTRAM"] = sum(pnr_lutram_seen.values())
+                resources["LUTRAM_SLOTS"] = sum(u * LUTRAM_SLOT_COSTS[t] for t, u in pnr_lutram_seen.items())
+                resources["LUTRAM_CAP"] = max(resources.get("LUTRAM_CAP", 0), cap_s)
             m_dff = pnr_dff_regex.search(line)
             if m_dff:
                 resources["FF"] = int(m_dff.group(1))

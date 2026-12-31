@@ -434,7 +434,7 @@ class FoldedMultiTopologyTest extends AnyFunSuite {
     )
   }
 
-  test("RuntimeArtifact: exports clean config.json and weights.bin for both GemmFolded and Dataflow") {
+  test("RuntimeArtifact: exports clean config.json and model.bin for both GemmFolded and Dataflow") {
     val axiCfg = Axi4Config(addressWidth = 32, dataWidth = 128, idWidth = 4)
     val tmpDir = Files.createTempDirectory("spinalml-artifact-test")
     try {
@@ -455,10 +455,13 @@ class FoldedMultiTopologyTest extends AnyFunSuite {
       val foldedDir = tmpDir.resolve("folded")
       val cfgPath   = RuntimeArtifact.exportFoldedBundle(foldedDir, "tiny_cnn", foldedAcc, fParams, outputScale = 0.25)
       val cfgStr    = new String(Files.readAllBytes(cfgPath), StandardCharsets.UTF_8)
-      val wBytes    = Files.readAllBytes(foldedDir.resolve("weights.bin"))
+      val wBytes    = Files.readAllBytes(foldedDir.resolve("model.bin"))
       assert(cfgStr.contains(""""format": "spinalml/v1""""))
       assert(cfgStr.contains(""""engine": "gemm_folded""""))
       assert(cfgStr.contains(""""bitstream": "tiny_cnn.fs""""))
+      assert(cfgStr.contains(""""model": "model.bin""""))
+      assert(cfgStr.contains(""""instr_offset_bytes":"""))
+      assert(cfgStr.contains(""""instr_bytes":"""))
       assert(cfgStr.contains(""""scale": 0.25"""))
       assert(cfgStr.contains(""""dequant_scale_0x30": null"""))
       assert(wBytes.length == foldedAcc.foldedBackend.plan.totalBlobBytes)

@@ -180,22 +180,11 @@ case class AddrGen2D[T <: Data](
     (ixSigned < 0) ||
     (ixSigned >= cmdReg.wIn.resize(coordW - 1).intoSInt)
 
-  // Multiplier-free address calculation: compute candidate sums in parallel with isNextRow/kIsZero mux selects
-  val convSumCurCur   = (xyBaseAddrReg + kAddrOffReg).resize(addrW)
-  val convSumCurZero  = (xyBaseAddrReg + kStartOffReg).resize(addrW)
-  val convSumNextCur  = (nextXyBaseAddrReg + kAddrOffReg).resize(addrW)
-  val convSumNextZero = (nextXyBaseAddrReg + kStartOffReg).resize(addrW)
-  val convAddr = Mux(
-    isNextRow,
-    Mux(kIsZero, convSumNextZero, convSumNextCur),
-    Mux(kIsZero, convSumCurZero, convSumCurCur)
-  )
-  val linSumCur  = (linRowAddrReg + io.aPort.kChunk.resize(addrW)).resize(addrW)
-  val linSumNext = (nextLinRowAddrReg + io.aPort.kChunk.resize(addrW)).resize(addrW)
-  val linearAddr = Mux(isNextRow, linSumNext, linSumCur)
-
-  val effOob  = !cmdReg.isLinear && convOob
-  val effAddr = Mux(cmdReg.isLinear, linearAddr, convAddr)
+  // Single shared addrW-bit adder for both Conv2D (xyBase + kAddrOff) and Linear (linRow + kChunk)
+  val baseForAdd = Mux(cmdReg.isLinear, effLinRowAddr, effXyBaseAddr)
+  val offForAdd  = Mux(cmdReg.isLinear, io.aPort.kChunk.resize(addrW), effKAddrOff)
+  val effOob     = !cmdReg.isLinear && convOob
+  val effAddr    = (baseForAdd + offForAdd).resize(addrW)
 
   io.memAddr := effAddr
   io.memEn   := io.aPort.valid && !effOob
@@ -266,9 +255,10 @@ case class AddrGen2D[T <: Data](
     val x0S       = ((io.cmd.xOutStart * sW).resize(coordW - 1).intoSInt + negPL).resize(coordW)
     val sHWords   = (sH * wpr).resize(addrW)
     val sWChunks  = (sW * cc).resize(addrW)
+    val negPTAddr = (U(0, addrW bits) - (io.cmd.padTop * wpr).resize(addrW)).resize(addrW)
     val negPLAddr = (U(0, addrW bits) - (io.cmd.padLeft * cc).resize(addrW)).resize(addrW)
-    val y0Addr    = (io.cmd.baseAddr + (y0S.resize(addrW).asUInt * wpr.resize(addrW)).resize(addrW)).resize(addrW)
-    val x0Addr    = (x0S.resize(addrW).asUInt * cc.resize(addrW)).resize(addrW)
+    val y0Addr    = (io.cmd.baseAddr + (io.cmd.yOutStart * sHWords).resize(addrW) + negPTAddr).resize(addrW)
+    val x0Addr    = ((io.cmd.xOutStart * sWChunks).resize(addrW) + negPLAddr).resize(addrW)
     val ky0Addr   = (io.cmd.kyStart * wpr).resize(addrW)
     val kr0Addr   = ((io.cmd.kxStart * cc).resize(addrW) + io.cmd.cStart.resize(addrW)).resize(addrW)
     val k0Off     = (ky0Addr + kr0Addr).resize(addrW)
