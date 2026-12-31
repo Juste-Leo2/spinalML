@@ -344,10 +344,18 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
   val sramA = Mem(Vec(Bits(elemBits bits), macK), prof.sramAWords)
   val sramW0 = Mem(Vec(Vec(Bits(wBits bits), macK), macN), wDepth)
   val sramW1 = Mem(Vec(Vec(Bits(wBits bits), macK), macN), wDepth)
-  val biasMem0 = Mem(Bits(32 bits), prof.maxBiasEntries)
-  val mulMem0  = Mem(Bits(32 bits), prof.maxBiasEntries)
-  val biasMem1 = Mem(Bits(32 bits), prof.maxBiasEntries)
-  val mulMem1  = Mem(Bits(32 bits), prof.maxBiasEntries)
+  val useBramBiasMul = plan.useBramBiasMul && (vecLanes == 1)
+  private val bmEntryW = log2Up(prof.maxBiasEntries max 2)
+  private val bmAddrW  = bmEntryW + 1
+  val biasMulMem = if (useBramBiasMul) {
+    val m = Mem(Bits(64 bits), prof.maxBiasEntries * 2)
+    m.addAttribute("ram_style", "block")
+    m
+  } else null
+  val biasMem0 = if (!useBramBiasMul) Mem(Bits(32 bits), prof.maxBiasEntries) else null
+  val mulMem0  = if (!useBramBiasMul) Mem(Bits(32 bits), prof.maxBiasEntries) else null
+  val biasMem1 = if (!useBramBiasMul) Mem(Bits(32 bits), prof.maxBiasEntries) else null
+  val mulMem1  = if (!useBramBiasMul) Mem(Bits(32 bits), prof.maxBiasEntries) else null
 
   // Single read & write port muxes on SRAM_A (GEMM phase 3 uses a dedicated 1-FF 2:1 mux for timing)
   val aRdEn          = Bool()
@@ -405,11 +413,19 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
   // Per-channel bias & scale lookup synchronized with gemm.io.out beats
   val pqColW = log2Up(cfg.maxTileN + 1)
   val pqCol  = Reg(UInt(pqColW bits)) init (0)
+  val pqNextColComb = UInt(pqColW bits)
+  val pqNc = (pqCol +^ U(vecLanes)).resize(pqColW + 1)
+  pqNextColComb := Mux(pqNc >= packer.io.curCols.resize(pqColW + 1), U(0, pqColW bits), pqNc.resize(pqColW))
   when(gemm.io.cmd.fire) { pqCol := 0 }
-  when(gemm.io.out.fire) {
-    val nc = (pqCol +^ U(vecLanes)).resize(pqColW + 1)
-    pqCol := Mux(nc >= packer.io.curCols.resize(pqColW + 1), U(0, pqColW bits), nc.resize(pqColW))
-  }
+  when(gemm.io.out.fire) { pqCol := pqNextColComb }
+
+  val tileBank = RegInit(False)
+  val bmRdData = if (useBramBiasMul) {
+    val bmRdBank = Mux(gemm.io.cmd.fire, tileBank, activeBank)
+    val bmRdCol  = Mux(gemm.io.cmd.fire, U(0, bmEntryW bits), pqNextColComb.resize(bmEntryW))
+    val bmRdAddr = (bmRdBank.asUInt ## bmRdCol).asUInt.resize(bmAddrW)
+    biasMulMem.readSync(bmRdAddr, enable = gemm.io.cmd.fire || gemm.io.out.fire)
+  } else null
 
   val postQuantOut = Stream(Vec(Bits(elemBits bits), vecLanes))
 
@@ -429,9 +445,13 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
     if (prof.postQuantCfg.enableZeroPointOut) pq.io.params.zpOut     := instrReg.zpOut
 
     for (l <- 0 until vecLanes) {
-      val ch = (pqCol +^ U(l)).resize(log2Up(prof.maxBiasEntries max 2))
-      val bRaw = Mux(activeBank, biasMem1.readAsync(ch), biasMem0.readAsync(ch))
-      val mRaw = Mux(activeBank, mulMem1.readAsync(ch), mulMem0.readAsync(ch))
+      val (bRaw, mRaw) = if (useBramBiasMul) {
+        (bmRdData(63 downto 32), bmRdData(31 downto 0))
+      } else {
+        val ch = (pqCol +^ U(l)).resize(bmEntryW)
+        (Mux(activeBank, biasMem1.readAsync(ch), biasMem0.readAsync(ch)),
+         Mux(activeBank, mulMem1.readAsync(ch), mulMem0.readAsync(ch)))
+      }
       if (l == 0) pq.io.params.shift := mRaw(mulShift, shiftBits bits).asUInt
       if (prof.postQuantCfg.enableBias)    pq.io.bias(l)     := bRaw.asSInt.resized
       if (prof.postQuantCfg.enableRequant) pq.io.scaleMul(l) := mRaw(0, prof.postQuantCfg.multBits bits).asUInt
@@ -446,8 +466,12 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
     if (prof.postQuantCfg.enableBias) pqf.io.biasEn := instrReg.biasEn
     if (prof.postQuantCfg.enableRelu) pqf.io.reluEn := instrReg.reluEn
     for (l <- 0 until vecLanes) {
-      val ch = (pqCol +^ U(l)).resize(log2Up(prof.maxBiasEntries max 2))
-      val bRaw = Mux(activeBank, biasMem1.readAsync(ch), biasMem0.readAsync(ch))
+      val bRaw = if (useBramBiasMul) {
+        bmRdData(63 downto 32)
+      } else {
+        val ch = (pqCol +^ U(l)).resize(bmEntryW)
+        Mux(activeBank, biasMem1.readAsync(ch), biasMem0.readAsync(ch))
+      }
       if (prof.postQuantCfg.enableBias) pqf.io.bias(l).assignFromBits(bRaw(elemBits - 1 downto 0))
       pqf.io.in.payload(l).assignFromBits(gemm.io.out.payload(l).asBits)
     }
@@ -615,12 +639,17 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
       } otherwise {
         bsSubCnt := False
         val mulVal = read32Stream.payload
-        when(!dmaWBank) {
-          biasMem0.write(bsIdxCnt.resized, bsTempBias)
-          mulMem0.write(bsIdxCnt.resized, mulVal)
-        } otherwise {
-          biasMem1.write(bsIdxCnt.resized, bsTempBias)
-          mulMem1.write(bsIdxCnt.resized, mulVal)
+        if (useBramBiasMul) {
+          val bmWrAddr = (dmaWBank.asUInt ## bsIdxCnt.resize(bmEntryW)).asUInt.resize(bmAddrW)
+          biasMulMem.write(bmWrAddr, bsTempBias ## mulVal)
+        } else {
+          when(!dmaWBank) {
+            biasMem0.write(bsIdxCnt.resized, bsTempBias)
+            mulMem0.write(bsIdxCnt.resized, mulVal)
+          } otherwise {
+            biasMem1.write(bsIdxCnt.resized, bsTempBias)
+            mulMem1.write(bsIdxCnt.resized, mulVal)
+          }
         }
         val nextBs = bsIdxCnt + 1
         bsIdxCnt := nextBs
@@ -681,7 +710,6 @@ case class GemmFoldedEngine[T <: Data, TAcc <: Data](
   val tileMStart    = Reg(UInt(mTotW bits)) init (0)
   val tileKt        = Reg(UInt(kTilesW bits)) init (0)
   val tileKOff      = Reg(UInt(totalChunksW bits)) init (0)
-  val tileBank        = RegInit(False)
   val tileWDdrOff     = Reg(UInt(ddrOffW bits)) init (0)
   val tileNBaseDdrOff = Reg(UInt(ddrOffW bits)) init (0)
   val tileABaseWord = Reg(UInt(sramAddrW bits)) init (0)

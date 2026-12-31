@@ -22,7 +22,8 @@ case class FoldedPlan(
   instrDdrOffsetBytes: Int = 0,
   instrBytes: Int = 0,
   instrStrideBytes: Int = 0,
-  streamInstrFromDdr: Boolean = false
+  streamInstrFromDdr: Boolean = false,
+  useBramBiasMul: Boolean = false
 ) {
   /** Pack all trained weights, biases, scale multipliers, LayerNorm params, and optional DDR3 instructions into `model.bin`. */
   def buildWeightBlob(paramsByLayer: Map[Int, FoldedLayerParams], axiDataWidth: Int): Array[Byte] = {
@@ -1049,7 +1050,8 @@ object FoldedPlanner {
       passes = scheduler.passes.toSeq,
       totalBlobBytes = scheduler.ddrCursor,
       totalSpillBytes = scheduler.spillCursor,
-      inputInDdr = inputInDdr
+      inputInDdr = inputInDdr,
+      useBramBiasMul = engineCfg.useBramBiasMul.getOrElse(hasDdr && engineCfg.vecLanes == 1)
     )
     resolveInstrLayout(basePlan, engineCfg.streamInstrFromDdr, hasDdr, axiBytes)
   }
