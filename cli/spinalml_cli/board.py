@@ -200,27 +200,43 @@ def resolve_constraints_file(board_cfg: Dict[str, Any], override_cst: Optional[U
 
 def detect_model_parameters(scala_file: Path) -> Dict[str, Any]:
     """
-    Introspects a Scala model file to detect model parameters:
-    - outCount: via outFeatures or outCount
+    Introspects a Scala model file (and sibling config.json if present) to detect:
+    - outCount: config.json io.output.bytes, else last outFeatures / outCount / outChannels
     - wordWidth: via dataWidth in Axi4Config
     """
     detected: Dict[str, Any] = {}
     if not scala_file.exists():
         return detected
 
+    # Prefer bundle metadata (handles fully-convolutional models, GlobalAvgPool, etc.)
+    cfg_path = scala_file.parent / "config.json"
+    if cfg_path.exists():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            out_bytes = cfg.get("io", {}).get("output", {}).get("bytes")
+            if isinstance(out_bytes, int) and out_bytes > 0:
+                detected["out_count"] = out_bytes
+        except Exception:
+            pass
+
     try:
         content = scala_file.read_text(encoding="utf-8", errors="ignore")
     except Exception:
         return detected
 
-    # Detect outFeatures from the final layer (e.g. Linear(..., outFeatures = 10))
-    out_matches = re.findall(r'outFeatures\s*=\s*(\d+)', content)
-    if out_matches:
-        detected["out_count"] = int(out_matches[-1])
-    else:
-        m_out = re.search(r'outCount\s*=\s*(\d+)', content)
-        if m_out:
-            detected["out_count"] = int(m_out.group(1))
+    # Fallback regex detection from final layer when no config.json output count is present
+    if "out_count" not in detected:
+        out_matches = re.findall(r'outFeatures\s*=\s*(\d+)', content)
+        if out_matches:
+            detected["out_count"] = int(out_matches[-1])
+        else:
+            m_out = re.search(r'outCount\s*=\s*(\d+)', content)
+            if m_out:
+                detected["out_count"] = int(m_out.group(1))
+            else:
+                ch_matches = re.findall(r'outChannels\s*=\s*(\d+)', content)
+                if ch_matches:
+                    detected["out_count"] = int(ch_matches[-1])
 
     # Detect AXI dataWidth (e.g. dataWidth = 64 or dataWidth = 32)
     m_data = re.search(r'dataWidth\s*=\s*(\d+)', content)

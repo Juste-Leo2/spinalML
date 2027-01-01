@@ -22,7 +22,8 @@ case class FoldedPlan(
   instrDdrOffsetBytes: Int = 0,
   instrBytes: Int = 0,
   instrStrideBytes: Int = 0,
-  streamInstrFromDdr: Boolean = false
+  streamInstrFromDdr: Boolean = false,
+  useBramBiasMul: Boolean = false
 ) {
   /** Pack all trained weights, biases, scale multipliers, LayerNorm params, and optional DDR3 instructions into `model.bin`. */
   def buildWeightBlob(paramsByLayer: Map[Int, FoldedLayerParams], axiDataWidth: Int): Array[Byte] = {
@@ -404,10 +405,52 @@ object FoldedPlanner {
       maxRows     = maxRows max (shIn.dropRight(1).product max 1)
     }
 
+    private case class VpuPassBounds(
+      aluOps: Set[VecAluOp],
+      sfuFuncs: Set[SfuFunc],
+      redOps: Set[ReduceOpKind],
+      maxRows: Int,
+      nonPow2Avg: Boolean,
+      avgMulBits: Int,
+      avgShift: Int
+    )
+
+    private def collectVpuPassBounds(passes: Seq[FoldedPassDesc]): VpuPassBounds = {
+      val aSet = scala.collection.mutable.LinkedHashSet[VecAluOp]()
+      val sSet = scala.collection.mutable.LinkedHashSet[SfuFunc]()
+      val rSet = scala.collection.mutable.LinkedHashSet[ReduceOpKind]()
+      var rows = 1
+      var nonPow2 = false
+      var mulBits = 1
+      var shift   = 8
+      def recordAvg(avgMul: BigInt, avgShift: Int): Unit = {
+        if (avgMul != BigInt(0)) {
+          nonPow2 = true
+          mulBits = mulBits max (avgMul.bitLength max 1)
+        }
+        shift = shift max avgShift
+      }
+      passes.foreach {
+        case a: VpuAluPassDesc  => aSet += a.op; rows = rows max a.totalWords
+        case s: VpuSfuPassDesc  => sSet += s.func; rows = rows max s.totalWords
+        case p: Pool2dPassDesc  =>
+          rSet += (if (p.isAvg) ReduceOpKind.Sum else ReduceOpKind.Max)
+          if (p.isAvg) recordAvg(p.avgMul, p.avgShift)
+        case r: RowNormPassDesc =>
+          rows = rows max r.numRows
+          if (r.isLayerNorm) recordAvg(r.avgMul, r.log2Elems)
+        case _ =>
+      }
+      VpuPassBounds(aSet.toSet, sSet.toSet, rSet.toSet, rows, nonPow2, mulBits, shift)
+    }
+
+    private def resolveOps[T](prune: Boolean, scanned: Seq[T], used: Set[T], hasRowNorm: Boolean, fallback: Seq[T]): Seq[T] =
+      if (!prune) (if (scanned.nonEmpty) scanned else fallback)
+      else if (used.nonEmpty) used.toSeq
+      else if (hasRowNorm) Seq.empty
+      else fallback
+
     def buildProfile(expBits: Int, mantBits: Int, passes: Seq[FoldedPassDesc], spillUsed: Boolean): FoldedHwProfile = {
-      val effAluOps   = if (aluOps.nonEmpty) aluOps.toSeq else Seq(VecAluOp.Add)
-      val effSfuFuncs = if (sfuFuncs.nonEmpty) sfuFuncs.toSeq else Seq(SfuFunc.Exp)
-      val effRedOps   = if (reduceOps.nonEmpty) reduceOps.toSeq else Seq(ReduceOpKind.Max)
       val needVpu = passes.exists {
         case _: VpuAluPassDesc | _: VpuSfuPassDesc | _: Pool2dPassDesc | _: RowNormPassDesc => true
         case _ => false
@@ -428,38 +471,27 @@ object FoldedPlanner {
         enableRelu = needRelu || !engineCfg.pruneUnusedOps,
         enableZeroPointOut = false, outFmts = Seq(QuantFmt.I8), rounding = engineCfg.rounding
       )
-      // Size ReducePoolUnit non-pow2 divider strictly from passes executed by VectorSfuCore;
-      // streamed GlobalAvgPassDesc runs outside VectorSfuCore with its own constant params.
-      var vpuNonPow2Avg = false
-      var vpuAvgMulBits = 1
-      var vpuAvgShift   = 8
-      for (p <- passes) p match {
-        case ap: Pool2dPassDesc if ap.isAvg =>
-          if (ap.avgMul != BigInt(0)) {
-            vpuNonPow2Avg = true
-            vpuAvgMulBits = vpuAvgMulBits max (ap.avgMul.bitLength max 1)
-          }
-          vpuAvgShift = vpuAvgShift max ap.avgShift
-        case rn: RowNormPassDesc if rn.isLayerNorm =>
-          if (rn.avgMul != BigInt(0)) {
-            vpuNonPow2Avg = true
-            vpuAvgMulBits = vpuAvgMulBits max (rn.avgMul.bitLength max 1)
-          }
-          vpuAvgShift = vpuAvgShift max rn.log2Elems
-        case _ =>
-      }
+      // Size VectorSfuCore strictly from passes actually executed by VectorSfuCore
+      // (ignores fused Conv+ReLU and streamed GlobalAvgPassDesc when pruneUnusedOps=true).
+      val vb = collectVpuPassBounds(passes)
+      val hasRn       = enLayerNorm || enSoftmax
+      val effAluOps   = resolveOps(engineCfg.pruneUnusedOps, aluOps.toSeq, vb.aluOps, hasRn, Seq(VecAluOp.Add))
+      val effSfuFuncs = resolveOps(engineCfg.pruneUnusedOps, sfuFuncs.toSeq, vb.sfuFuncs, hasRn, Seq(SfuFunc.Exp))
+      val effRedOps   = resolveOps(engineCfg.pruneUnusedOps, reduceOps.toSeq, vb.redOps, hasRn, Seq(ReduceOpKind.Max))
+      val effMaxRows  = if (engineCfg.pruneUnusedOps) vb.maxRows else maxRows
+
       val vecCfg = VectorSfuCoreConfig(
-        vecLanes = vecLanes, maxRowElems = maxRowElems, maxRows = maxRows max 2, maxLogWindow = maxLogWindow,
+        vecLanes = vecLanes, maxRowElems = maxRowElems, maxRows = effMaxRows max 2, maxLogWindow = maxLogWindow,
         enabledAluOps = effAluOps, enabledSfuFuncs = effSfuFuncs, enabledReduceKinds = effRedOps,
         enableSoftmax = enSoftmax || !engineCfg.pruneUnusedOps,
         enableLayerNorm = enLayerNorm || !engineCfg.pruneUnusedOps,
-        enableNonPow2Avg = vpuNonPow2Avg, avgMulBits = vpuAvgMulBits, maxAvgShift = vpuAvgShift,
+        enableNonPow2Avg = vb.nonPow2Avg, avgMulBits = vb.avgMulBits, maxAvgShift = vb.avgShift,
         logBase = logBase, rounding = engineCfg.rounding, dspConfig = engineCfg.dspConfig
       )
       FoldedHwProfile(
         engineCfg = engineCfg, elemBits = elemBits, accBits = accBits,
         isFloat = isFloat, expBits = expBits, mantBits = mantBits, wStorageBits = wStorageBits,
-        sramAWords = sramAWords, maxBiasEntries = maxBias, maxRowElems = maxRowElems, maxRows = maxRows,
+        sramAWords = sramAWords, maxBiasEntries = maxBias, maxRowElems = maxRowElems, maxRows = effMaxRows,
         maxLogWindow = maxLogWindow, addrCfg = addrCfg, postQuantCfg = pqCfg, vecCfg = vecCfg,
         needW4 = needW4, needVpu = needVpu, needPool2d = needPool2d, needCompact = needCompact,
         needSpillDma = spillUsed, needBiasScaleLoad = needBias || needRequant, needLnParamLoad = enLayerNorm
@@ -1049,7 +1081,8 @@ object FoldedPlanner {
       passes = scheduler.passes.toSeq,
       totalBlobBytes = scheduler.ddrCursor,
       totalSpillBytes = scheduler.spillCursor,
-      inputInDdr = inputInDdr
+      inputInDdr = inputInDdr,
+      useBramBiasMul = engineCfg.useBramBiasMul.getOrElse(hasDdr && engineCfg.vecLanes == 1)
     )
     resolveInstrLayout(basePlan, engineCfg.streamInstrFromDdr, hasDdr, axiBytes)
   }

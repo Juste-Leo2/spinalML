@@ -64,6 +64,29 @@ object RuntimeArtifact {
     }
   }
 
+  private val RegionAlignBytes: Long = 0x10000L // 64 KiB alignment boundary
+
+  /** Ensures `weightBaseAddr` never overlaps `[imgBaseAddr, imgBaseAddr + inputBytes)`. */
+  def resolveWeightBaseAddr(
+    imgBaseAddr: Long,
+    inputBytes: Long,
+    preferredWeightBase: Long = 0x20000L
+  ): Long = {
+    val imgEnd = imgBaseAddr + inputBytes
+    if (preferredWeightBase >= imgEnd || preferredWeightBase < imgBaseAddr) preferredWeightBase
+    else ((imgEnd + RegionAlignBytes - 1L) / RegionAlignBytes) * RegionAlignBytes
+  }
+
+  /** Fails loudly if the packed weight region overlaps the DDR spill region. */
+  def validateNoSpillOverlap(weightBaseAddr: Long, weightBytes: Long, spillBaseAddr: Long): Unit = {
+    if (spillBaseAddr > 0L) {
+      require(
+        weightBaseAddr + weightBytes <= spillBaseAddr,
+        f"weight region [0x$weightBaseAddr%X..0x${weightBaseAddr + weightBytes}%X) overlaps spillBase 0x$spillBaseAddr%X"
+      )
+    }
+  }
+
   def fromAccelerator(
     modelName: String,
     acc: Accelerator[_],
@@ -83,6 +106,11 @@ object RuntimeArtifact {
     val inElemB    = (inDt.getBitsWidth + 7) / 8
     val outElemB   = (outDt.getBitsWidth + 7) / 8
     val dscale     = if (!isFolded && acc.initialScaleBits != 0) Some(acc.initialScaleBits) else None
+    val inBytes    = acc.inputShape.product.toLong * inElemB.toLong
+    val wBytes     = acc.backend.weightBytesFit
+    val spillBase  = acc.memory.spillBase.getOrElse(0L)
+    val effWBase   = resolveWeightBaseAddr(imgBaseAddr, inBytes, weightBaseAddr)
+    validateNoSpillOverlap(effWBase, wBytes, spillBase)
 
     RuntimeArtifactSpec(
       modelName = modelName,
@@ -91,17 +119,17 @@ object RuntimeArtifact {
       bitstreamFile = bitstreamFile.getOrElse(s"$modelName.fs"),
       axiDataBits = acc.axiConfig.dataWidth,
       imgBaseAddr = imgBaseAddr,
-      weightBaseAddr = weightBaseAddr,
-      weightBytes = acc.backend.weightBytesFit,
+      weightBaseAddr = effWBase,
+      weightBytes = wBytes,
       instrOffsetBytes = if (isFolded) acc.foldedBackend.plan.instrDdrOffsetBytes.toLong else 0L,
       instrBytes = if (isFolded) acc.foldedBackend.plan.instrBytes.toLong else 0L,
-      spillBaseAddr = acc.memory.spillBase.getOrElse(0L),
+      spillBaseAddr = spillBase,
       spillBytes = acc.backend.spillBytesFit,
       inputShape = acc.inputShape,
       inputDtype = dtypeName(inDt),
       inputScale = inputScale,
       inputZeroPoint = inputZeroPoint,
-      inputBytes = acc.inputShape.product.toLong * inElemB.toLong,
+      inputBytes = inBytes,
       outputShape = acc.backend.outShapeEff,
       outputDtype = dtypeName(outDt),
       outputScale = outputScale,

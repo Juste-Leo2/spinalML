@@ -89,10 +89,8 @@ def get_os_arch() -> str:
         if "arm" in machine or "aarch64" in machine:
             return "linux-arm64"
         return "linux-x64"
-    elif system == "darwin":
-        if "arm" in machine or "aarch64" in machine:
-            return "darwin-arm64"
-        return "darwin-x64"
+    elif system == "darwin" and ("arm" in machine or "aarch64" in machine):
+        return "darwin-arm64"
     
     raise ValueError(f"Unsupported OS/Arch combination: {system}/{machine}")
 

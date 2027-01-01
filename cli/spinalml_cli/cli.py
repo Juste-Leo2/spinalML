@@ -9,7 +9,7 @@ from typing import List, Optional
 from pathlib import Path
 
 from .config import DEFAULT_BOARD, DEFAULT_DDR_BOARD, load_config, get_bin_path, get_project_root, get_active_framework_root
-from .installer import ensure_initial_setup, setup_tools
+from .installer import ensure_initial_setup, ensure_uv, setup_tools
 from .compile_flow import resolve_rounding as _resolve_rounding
 
 class _SpinalMLGroup(typer.core.TyperGroup):
@@ -102,7 +102,9 @@ def clean_cache(
 
 def run_tool(tool_name: str, args: List[str], exit_on_error: bool = True) -> int:
     """Helper to run an installed tool and pass along arguments."""
-    if tool_name not in ("uv", "uvx"):
+    if tool_name in ("uv", "uvx"):
+        ensure_uv()
+    else:
         ensure_initial_setup()
     bin_path = get_bin_path(tool_name)
     
@@ -727,7 +729,8 @@ def build(
     no_dsp: bool = typer.Option(False, "--no-dsp", help="Disable hardware DSP block inference in synthesis (forces all arithmetic to LUTs)"),
     rounding: Optional[str] = typer.Option(None, "--rounding", help="Narrowing rounding policy for elaboration: 'rne' (default, unbiased) or 'trunc' (legacy bit-exact). If omitted, SPINALML_ROUNDING is kept, then RNE"),
     engine: Optional[str] = typer.Option(None, "--engine", help="Engine execution mode override ('dataflow', 'folded-compact', 'folded-fast')"),
-    ignore_limits: bool = typer.Option(False, "--ignore-limits", help="Proceed to nextpnr even if Yosys BRAM/DSP estimates exceed board capacity")
+    ignore_limits: bool = typer.Option(False, "--ignore-limits", help="Proceed to nextpnr even if Yosys BRAM/DSP estimates exceed board capacity"),
+    skip_yosys: bool = typer.Option(False, "--skip-yosys", help="Reuse existing <out>/synth.json (skip Scala compile & Yosys synthesis)")
 ):
     """
     Synthesize, place & route and package FPGA bitstream (Yosys -> nextpnr -> gowin_pack).
@@ -753,7 +756,8 @@ def build(
         no_dsp=no_dsp,
         rounding=rounding,
         engine=engine,
-        ignore_limits=ignore_limits
+        ignore_limits=ignore_limits,
+        skip_yosys=skip_yosys
     )
     if code != 0:
         raise typer.Exit(code=code)

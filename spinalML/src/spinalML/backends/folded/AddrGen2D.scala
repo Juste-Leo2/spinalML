@@ -78,12 +78,13 @@ case class AddrGen2D[T <: Data](
 ) extends Component {
 
   val io = new Bundle {
-    val cmdStart = in(Bool())
-    val cmd      = in(AddrGen2DCmd(addrCfg))
-    val aPort    = slave(GemmAReadPort(dataType, gemmCfg))
-    val memAddr  = out(UInt(addrCfg.memAddrW bits))
-    val memEn    = out(Bool())
-    val memData  = in(Vec(dataType, gemmCfg.macK))
+    val cmdStart   = in(Bool())
+    val cmd        = in(AddrGen2DCmd(addrCfg))
+    val setupReady = out(Bool())
+    val aPort      = slave(GemmAReadPort(dataType, gemmCfg))
+    val memAddr    = out(UInt(addrCfg.memAddrW bits))
+    val memEn      = out(Bool())
+    val memData    = in(Vec(dataType, gemmCfg.macK))
   }
 
   private val rowW   = log2Up(gemmCfg.maxTileM max 2)
@@ -112,6 +113,8 @@ case class AddrGen2D[T <: Data](
   cmdReg.kStart.init(0)
 
   val active      = RegInit(False)
+  val setupStep   = Reg(UInt(4 bits)) init (0)
+  io.setupReady  := (setupStep === 0)
   val latchedRow  = Reg(UInt(rowW bits)) init (0)
   val xOutReg     = Reg(UInt(addrCfg.wOutW bits)) init (0)
   val yOutReg     = Reg(UInt(addrCfg.hOutW bits)) init (0)
@@ -194,6 +197,28 @@ case class AddrGen2D[T <: Data](
   val zeroVec  = Vec(dataType().getZero, gemmCfg.macK)
   io.aPort.data := Mux(oobDelay, zeroVec, io.memData)
 
+  // Shared next-(x, y) advance logic reused by both steady-state aPort.valid and final setup step.
+  def updateNextXY(
+    curX: UInt,
+    curY: UInt,
+    curXS: SInt,
+    curYS: SInt,
+    curXAddr: UInt,
+    curYAddr: UInt
+  ): Unit = {
+    val xNextStep = (curX +^ U(1)).resize(addrCfg.wOutW + 1)
+    val wrapX     = xNextStep >= cmdReg.wOut.resize(addrCfg.wOutW + 1)
+    nextXOutReg        := Mux(wrapX, U(0, addrCfg.wOutW bits), xNextStep.resize(addrCfg.wOutW))
+    nextYOutReg        := Mux(wrapX, (curY + 1).resize(addrCfg.hOutW), curY)
+    nextXBaseSignedReg := Mux(wrapX, negPadLeftReg, (curXS + cmdReg.strideW.resize(coordW - 1).intoSInt).resize(coordW))
+    nextYBaseSignedReg := Mux(wrapX, (curYS + cmdReg.strideH.resize(coordW - 1).intoSInt).resize(coordW), curYS)
+    val nxAddr = Mux(wrapX, padLeftAddrReg, (curXAddr + strideWChunksReg).resize(addrW))
+    val nyAddr = Mux(wrapX, (curYAddr + strideHWordsReg).resize(addrW), curYAddr)
+    nextXBaseAddrReg  := nxAddr
+    nextYBaseAddrReg  := nyAddr
+    nextXyBaseAddrReg := (nyAddr + nxAddr).resize(addrW)
+  }
+
   // Incremental updates when aPort fires (adders only)
   when(io.aPort.valid) {
     latchedRow     := io.aPort.row
@@ -206,19 +231,7 @@ case class AddrGen2D[T <: Data](
     xyBaseAddrReg  := effXyBaseAddr
     linRowAddrReg  := effLinRowAddr
 
-    val xNextStep = (effX +^ U(1)).resize(addrCfg.wOutW + 1)
-    val wrapX     = xNextStep >= cmdReg.wOut.resize(addrCfg.wOutW + 1)
-
-    nextXOutReg        := Mux(wrapX, U(0, addrCfg.wOutW bits), xNextStep.resize(addrCfg.wOutW))
-    nextYOutReg        := Mux(wrapX, (effY + 1).resize(addrCfg.hOutW), effY)
-    nextXBaseSignedReg := Mux(wrapX, negPadLeftReg, (effXBaseSigned + cmdReg.strideW.resize(coordW - 1).intoSInt).resize(coordW))
-    nextYBaseSignedReg := Mux(wrapX, (effYBaseSigned + cmdReg.strideH.resize(coordW - 1).intoSInt).resize(coordW), effYBaseSigned)
-
-    val nxAddr = Mux(wrapX, padLeftAddrReg, (effXBaseAddr + strideWChunksReg).resize(addrW))
-    val nyAddr = Mux(wrapX, (effYBaseAddr + strideHWordsReg).resize(addrW), effYBaseAddr)
-    nextXBaseAddrReg  := nxAddr
-    nextYBaseAddrReg  := nyAddr
-    nextXyBaseAddrReg := (nyAddr + nxAddr).resize(addrW)
+    updateNextXY(effX, effY, effXBaseSigned, effYBaseSigned, effXBaseAddr, effYBaseAddr)
     nextLinRowAddrReg := (effLinRowAddr + cmdReg.cChunks.resize(addrW)).resize(addrW)
 
     val cNextStep = (effC +^ U(1)).resize(addrCfg.cChunkW + 1)
@@ -236,7 +249,48 @@ case class AddrGen2D[T <: Data](
     kyOffAddrReg := Mux(kRowWrap, nextKyOff, effKyOffAddr)
   }
 
-  // Command init takes precedence on tile start (always 1+ cycle before first aPort.valid)
+  // Single shared multiplier for multi-cycle Conv2D cmdStart setup (0 cycles overhead for Linear)
+  val mulA = UInt(addrW bits)
+  val mulB = UInt(addrW bits)
+  mulA := 0; mulB := 0
+  val mulRes = (mulA * mulB).resize(addrW)
+
+  switch(setupStep) {
+    is(1)  { mulA := cmdReg.strideH.resized;   mulB := cmdReg.wordsPerRow.resized; strideHWordsReg  := mulRes; setupStep := 2 }
+    is(2)  { mulA := cmdReg.strideW.resized;   mulB := cmdReg.cChunks.resized;     strideWChunksReg := mulRes; setupStep := 3 }
+    is(3)  { mulA := cmdReg.padTop.resized;    mulB := cmdReg.wordsPerRow.resized; yBaseAddrReg     := (cmdReg.baseAddr - mulRes).resize(addrW); setupStep := 4 }
+    is(4)  { mulA := cmdReg.padLeft.resized;   mulB := cmdReg.cChunks.resized;     padLeftAddrReg   := (U(0, addrW bits) - mulRes).resize(addrW); setupStep := 5 }
+    is(5)  { mulA := cmdReg.yOutStart.resized; mulB := strideHWordsReg;            yBaseAddrReg     := (yBaseAddrReg + mulRes).resize(addrW); setupStep := 6 }
+    is(6)  { mulA := cmdReg.xOutStart.resized; mulB := strideWChunksReg;           xBaseAddrReg     := (padLeftAddrReg + mulRes).resize(addrW); setupStep := 7 }
+    is(7)  { mulA := cmdReg.kyStart.resized;   mulB := cmdReg.wordsPerRow.resized; kyStartAddrReg   := mulRes; kyOffAddrReg := mulRes; setupStep := 8 }
+    is(8) {
+      mulA := cmdReg.kxStart.resized
+      mulB := cmdReg.cChunks.resized
+      val k0Off = (kyStartAddrReg + mulRes + cmdReg.cStart.resize(addrW)).resize(addrW)
+      kStartOffReg := k0Off
+      kAddrOffReg  := k0Off
+      setupStep    := 9
+    }
+    is(9) {
+      mulA := cmdReg.yOutStart.resized
+      mulB := cmdReg.strideH.resized
+      yBaseSignedReg := (yBaseSignedReg + mulRes.resize(coordW - 1).intoSInt).resize(coordW)
+      setupStep      := 10
+    }
+    is(10) {
+      mulA := cmdReg.xOutStart.resized
+      mulB := cmdReg.strideW.resized
+      xBaseSignedReg := (xBaseSignedReg + mulRes.resize(coordW - 1).intoSInt).resize(coordW)
+      xyBaseAddrReg  := (yBaseAddrReg + xBaseAddrReg).resize(addrW)
+      setupStep      := 11
+    }
+    is(11) {
+      updateNextXY(xOutReg, yOutReg, xBaseSignedReg, yBaseSignedReg, xBaseAddrReg, yBaseAddrReg)
+      setupStep := 0
+    }
+  }
+
+  // Command init takes precedence on tile start
   when(io.cmdStart) {
     cmdReg     := io.cmd
     active     := True
@@ -244,57 +298,18 @@ case class AddrGen2D[T <: Data](
     xOutReg    := io.cmd.xOutStart
     yOutReg    := io.cmd.yOutStart
 
-    val sH  = io.cmd.strideH
-    val sW  = io.cmd.strideW
-    val cc  = io.cmd.cChunks
-    val wpr = io.cmd.wordsPerRow
-
-    val negPL     = (-(io.cmd.padLeft.resize(coordW - 1).intoSInt)).resize(coordW)
-    val negPT     = (-(io.cmd.padTop.resize(coordW - 1).intoSInt)).resize(coordW)
-    val y0S       = ((io.cmd.yOutStart * sH).resize(coordW - 1).intoSInt + negPT).resize(coordW)
-    val x0S       = ((io.cmd.xOutStart * sW).resize(coordW - 1).intoSInt + negPL).resize(coordW)
-    val sHWords   = (sH * wpr).resize(addrW)
-    val sWChunks  = (sW * cc).resize(addrW)
-    val negPTAddr = (U(0, addrW bits) - (io.cmd.padTop * wpr).resize(addrW)).resize(addrW)
-    val negPLAddr = (U(0, addrW bits) - (io.cmd.padLeft * cc).resize(addrW)).resize(addrW)
-    val y0Addr    = (io.cmd.baseAddr + (io.cmd.yOutStart * sHWords).resize(addrW) + negPTAddr).resize(addrW)
-    val x0Addr    = ((io.cmd.xOutStart * sWChunks).resize(addrW) + negPLAddr).resize(addrW)
-    val ky0Addr   = (io.cmd.kyStart * wpr).resize(addrW)
-    val kr0Addr   = ((io.cmd.kxStart * cc).resize(addrW) + io.cmd.cStart.resize(addrW)).resize(addrW)
-    val k0Off     = (ky0Addr + kr0Addr).resize(addrW)
-    val lin0      = (io.cmd.baseAddr + io.cmd.kStart.resize(addrW)).resize(addrW)
+    val negPL = (-(io.cmd.padLeft.resize(coordW - 1).intoSInt)).resize(coordW)
+    val negPT = (-(io.cmd.padTop.resize(coordW - 1).intoSInt)).resize(coordW)
+    val lin0  = (io.cmd.baseAddr + io.cmd.kStart.resize(addrW)).resize(addrW)
 
     negPadLeftReg     := negPL
-    yBaseSignedReg    := y0S
-    xBaseSignedReg    := x0S
-    strideHWordsReg   := sHWords
-    strideWChunksReg  := sWChunks
-    padLeftAddrReg    := negPLAddr
-    kyStartAddrReg    := ky0Addr
-    kStartOffReg      := k0Off
-    yBaseAddrReg      := y0Addr
-    xBaseAddrReg      := x0Addr
-    xyBaseAddrReg     := (y0Addr + x0Addr).resize(addrW)
+    yBaseSignedReg    := negPT
+    xBaseSignedReg    := negPL
     linRowAddrReg     := lin0
-    nextLinRowAddrReg := (lin0 + cc.resize(addrW)).resize(addrW)
-
-    val x0Next = (io.cmd.xOutStart +^ U(1)).resize(addrCfg.wOutW + 1)
-    val wrap0  = x0Next >= io.cmd.wOut.resize(addrCfg.wOutW + 1)
-    nextXOutReg        := Mux(wrap0, U(0, addrCfg.wOutW bits), x0Next.resize(addrCfg.wOutW))
-    nextYOutReg        := Mux(wrap0, (io.cmd.yOutStart + 1).resize(addrCfg.hOutW), io.cmd.yOutStart)
-    nextXBaseSignedReg := Mux(wrap0, negPL, (x0S + sW.resize(coordW - 1).intoSInt).resize(coordW))
-    nextYBaseSignedReg := Mux(wrap0, (y0S + sH.resize(coordW - 1).intoSInt).resize(coordW), y0S)
-
-    val nx0 = Mux(wrap0, negPLAddr, (x0Addr + sWChunks).resize(addrW))
-    val ny0 = Mux(wrap0, (y0Addr + sHWords).resize(addrW), y0Addr)
-    nextXBaseAddrReg  := nx0
-    nextYBaseAddrReg  := ny0
-    nextXyBaseAddrReg := (ny0 + nx0).resize(addrW)
-
-    cCntReg      := io.cmd.cStart
-    kxCntReg     := io.cmd.kxStart
-    kyCntReg     := io.cmd.kyStart
-    kyOffAddrReg := ky0Addr
-    kAddrOffReg  := k0Off
+    nextLinRowAddrReg := (lin0 + io.cmd.cChunks.resize(addrW)).resize(addrW)
+    cCntReg           := io.cmd.cStart
+    kxCntReg          := io.cmd.kxStart
+    kyCntReg          := io.cmd.kyStart
+    setupStep         := Mux(io.cmd.isLinear, U(0, 4 bits), U(1, 4 bits))
   }
 }

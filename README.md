@@ -54,7 +54,7 @@ flowchart LR
 
 ### Option A: Standalone CLI Binary (Recommended)
 
-Single-file executables for **Windows**, **Linux (x64 & ARM64)**, and **macOS** are available on [**GitHub Releases**](https://github.com/Juste-Leo2/spinalML/releases) (requires ~2-3 GB free disk space; tools are auto-provisioned into `~/.spinalml_tools` on first run).
+Single-file executables for **Windows** and **Linux (x64 & ARM64)** are available on [**GitHub Releases**](https://github.com/Juste-Leo2/spinalML/releases) (requires ~2-3 GB free disk space; tools are auto-provisioned into `~/.spinalml_tools` on first run).
 
 ```bash
 # Download a sample model (no git clone required)

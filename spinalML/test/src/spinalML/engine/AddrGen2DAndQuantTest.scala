@@ -79,8 +79,24 @@ case class AddrGenQuantHarness(
   val postQ   = PostQuant(pqCfg)
   val packer  = PostQuantWordPacker(gemmCfg.macK, pqCfg.vecLanes, 8, maxCols = gemmCfg.maxTileN)
 
-  gemm.io.cmd <> io.cmd
-  addrGen.io.cmdStart := gemm.io.cmd.fire
+  val agSetupPending = RegInit(False)
+  val agSetupStarted = RegInit(False)
+  val agStartPulse   = io.cmd.valid && !agSetupStarted && !agSetupPending && gemm.io.cmd.ready
+  when(agStartPulse) {
+    agSetupPending := True
+    agSetupStarted := True
+  }
+  when(agSetupPending && addrGen.io.setupReady) {
+    agSetupPending := False
+  }
+  val gemmCanFire = io.cmd.valid && agSetupStarted && !agSetupPending && addrGen.io.setupReady
+  gemm.io.cmd.valid   := gemmCanFire
+  gemm.io.cmd.payload := io.cmd.payload
+  io.cmd.ready        := gemmCanFire && gemm.io.cmd.ready
+  when(gemm.io.cmd.fire) {
+    agSetupStarted := False
+  }
+  addrGen.io.cmdStart := agStartPulse
   addrGen.io.cmd      := io.addrCmd
   addrGen.io.aPort    <> gemm.io.aPort
 
