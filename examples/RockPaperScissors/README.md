@@ -24,33 +24,67 @@ Bundle: tang-primer-20k-ddr3, 1,500,000 baud, weights.bin = 232,064 B, DDR3 spil
 
 ## Quick Start
 
-Create and activate a virtual environment, then install dependencies:
+Create a local Python 3.11 environment, install dependencies, flash the pre-compiled bitstream, and run the live camera demo using SpinalML's managed `uv` (no activation needed). Replace `COM4` with your serial port (e.g. `COM8` on Windows, `/dev/ttyUSB0` on Linux, or `/dev/cu.usbserial-*` on macOS).
 
 ```bash
-python -m venv .venv
+spinalml uv venv -p 3.11
 ```
 
 ```bash
-source .venv/bin/activate  # Windows PowerShell: .\.venv\Scripts\Activate.ps1
+spinalml uv pip install -r examples/RockPaperScissors/requirements.txt
 ```
 
 ```bash
-pip install -r examples/RockPaperScissors/requirements.txt
+spinalml flash examples/RockPaperScissors/top.fs --board tang-primer-20k-ddr3
 ```
 
-Flash the pre-compiled bitstream and run the live camera demo:
+```bash
+spinalml uv run examples/RockPaperScissors/live_webcam.py --fpga COM4 --camera 0
+```
+
+Press `R` (or pass `--record-mp4`) to record `demo.mp4`. Omit `--fpga COM4` to run `rps_int8.onnx` on CPU.
+
+<details>
+<summary>Running from source (<code>python cli/main.py</code>)</summary>
+
+```bash
+python cli/main.py uv venv -p 3.11
+```
+
+```bash
+python cli/main.py uv pip install -r examples/RockPaperScissors/requirements.txt
+```
 
 ```bash
 python cli/main.py flash examples/RockPaperScissors/top.fs --board tang-primer-20k-ddr3
 ```
 
 ```bash
-python examples/RockPaperScissors/live_webcam.py --fpga COM4 --camera 0
+python cli/main.py uv run examples/RockPaperScissors/live_webcam.py --fpga COM4 --camera 0
 ```
 
-Press `R` (or pass `--record-mp4`) to record `demo.mp4`. Omit `--fpga COM4` to run `rps_int8.onnx` on CPU.
+</details>
 
 ## Rebuild From `rps_int8.onnx`
+
+```bash
+spinalml import examples/RockPaperScissors/rps_int8.onnx -o out/rps --pack --package examples.RockPaperScissors --board tang-primer-20k-ddr3
+```
+
+```bash
+spinalml build out/rps/Model.scala --board tang-primer-20k-ddr3 -o out/rps/hw
+```
+
+```bash
+spinalml flash out/rps/hw/top.fs --board tang-primer-20k-ddr3
+```
+
+```bash
+spinalml uv run examples/RockPaperScissors/live_webcam.py --fpga COM4 --bundle out/rps --camera 0
+```
+
+<details>
+<summary>Running from source (<code>python cli/main.py</code>)</summary>
 
 ```bash
 python cli/main.py import examples/RockPaperScissors/rps_int8.onnx -o out/rps --pack --package examples.RockPaperScissors --board tang-primer-20k-ddr3
@@ -65,19 +99,48 @@ python cli/main.py flash out/rps/hw/top.fs --board tang-primer-20k-ddr3
 ```
 
 ```bash
-python examples/RockPaperScissors/live_webcam.py --fpga COM4 --bundle out/rps --camera 0
+python cli/main.py uv run examples/RockPaperScissors/live_webcam.py --fpga COM4 --bundle out/rps --camera 0
 ```
+
+</details>
 
 ## Retrain From Scratch (Optional)
 
+Install the extra training dependencies in addition to `requirements.txt`:
+
 ```bash
-python examples/RockPaperScissors/capture_rps.py --camera 0
+spinalml uv pip install torch mediapipe onnx onnxscript
 ```
 
 ```bash
-python examples/RockPaperScissors/train_rps.py
+spinalml uv run examples/RockPaperScissors/capture_rps.py --camera 0
 ```
 
 ```bash
-python examples/RockPaperScissors/quantize_onnx.py
+spinalml uv run examples/RockPaperScissors/train_rps.py
 ```
+
+```bash
+spinalml uv run examples/RockPaperScissors/quantize_onnx.py
+```
+
+<details>
+<summary>Running from source (<code>python cli/main.py</code>)</summary>
+
+```bash
+python cli/main.py uv pip install torch mediapipe onnx onnxscript
+```
+
+```bash
+python cli/main.py uv run examples/RockPaperScissors/capture_rps.py --camera 0
+```
+
+```bash
+python cli/main.py uv run examples/RockPaperScissors/train_rps.py
+```
+
+```bash
+python cli/main.py uv run examples/RockPaperScissors/quantize_onnx.py
+```
+
+</details>

@@ -1,159 +1,104 @@
-# MNIST Hardware Accelerator on Sipeed Tang Primer 20K
+# MNIST on Tang Primer 20K (On-Chip BRAM)
 
-This example demonstrates a complete, end-to-end Machine Learning accelerator for handwritten digit recognition (**MNIST**) synthesized and deployed on the **Sipeed Tang Primer 20K** FPGA (Gowin GW2A-18C) without external DDR3.
-
-It features:
-1. A **hardware neural network accelerator in Scala** ([`Model.scala`](Model.scala)) using the bounded-area `GemmFolded` engine (`EngineConfig.GemmFolded.tang20kCompact`).
-2. A **pre-compiled no-DDR bitstream** ([`top.fs`](top.fs)) and runtime bundle ([`config.json`](config.json) + [`weights.bin`](weights.bin), 2,360 bytes) ready to flash directly to your Tang Primer 20K board.
-3. A **Gradio web interface with Canvas** ([`inference.py`](inference.py)) to draw digits with a mouse or stylus in real time (plus a deterministic `--selftest-only` CLI check).
-4. A **real-time UART host client** streaming drawings to on-chip FPGA BRAM and running a bit-exact side-by-side comparison against a local NumPy W4A8 RNE replica.
+Handwritten digit recognition (`0–9`) running on a Sipeed Tang Primer 20K (`GW2A-18C`) without external DDR3, with a live Gradio drawing canvas comparing the FPGA output bit-for-bit against a local NumPy W4A8 reference.
 
 ![SpinalML MNIST Hardware vs Software Inference Demo](demo.gif)
 
----
+## Model & Hardware Stats
 
-## 1. Network Architecture (W4A8 Mixed-Precision)
+- **Architecture**: `28×28` `I8` input → `Conv2D(1→2, 5×5, W4A8)` → `ReLU` → `MaxPool2D(2×2)` → `Flatten(288)` → `Linear(288→10, W4A8)` → `10` raw `I8` logits (`scale = 0.25`, host softmax)
+- **Bundle**: `tang-primer-20k` (no DDR3), `1,500,000` baud, `weights.bin = 2,360 B`, `top.fs = 7,093.4 KiB`, verified `--selftest-only` bit-exact (`max|dLogit| = 0.0000`)
 
-The accelerator implements a compact, hardware-optimized Convolutional Neural Network tailored for edge FPGAs:
+| Resource | Used | Capacity | Utilization |
+| :--- | :---: | :---: | :---: |
+| Logic Slots (LUT4+ALU+RAM16) | 6,714 | 20,736 | 32.4% |
+| Registers (FF) | 3,536 | 15,552 | 22.7% |
+| Block RAM (BSRAM) | 32 | 46 | 69.6% |
+| DSP (MULT) | 23 | 48 | 47.9% |
 
-```mermaid
-flowchart LR
-    A["Input<br/>28x28 (I8)"] --> B["Conv2D<br/>1->2, 5x5 (W4A8)"]
-    B --> C["ReLU"]
-    C --> D["MaxPool2D<br/>2x2, stride 2"]
-    D --> E["Flatten<br/>(288, I8)"]
-    E --> F["Linear<br/>288->10 (W4A8)"]
-    F --> G["Logits Output<br/>10x I8 (scale=0.25)"]
-```
+| Clock Domain | Target | Max (nextpnr) | Margin |
+| :--- | :---: | :---: | :---: |
+| SoC (`hostPll.io_clkout`) | 40.50 MHz | 65.02 MHz | +24.52 MHz |
 
+## Quick Start
 
-> [!NOTE]
-> The accelerator outputs raw **INT8 (`I8`) logits** with fixed scale `0.25` (RNE post-quantization rounding). Softmax probability normalization is computed on the host side in [`inference.py`](inference.py), which matches the FPGA hardware bit-for-bit (`max|dLogit| = 0.0000` on selftest).
-
-- **Bounded-Area `GemmFolded` Engine**: One time-multiplexed `GemmEngine` (`macN=4, macK=4`) + `AddrGen2D` + `PostQuant` + `VectorSfuCore` executes both Conv2D and Linear passes while storing activations and weights in on-chip BRAM (`2,360` bytes packed in `weights.bin`).
-- **Bit-Exact W4A8 Pipeline**: Hardware and the host NumPy replica share the exact `I8` activations, `I4` weights, and round-to-nearest-even (`RNE`) requantization shifts, giving `0.0000` logit delta across all 10 classes.
-
-> [!TIP]
-> **Model Capacity & Accuracy:** This accelerator is an ultra-compact network (only 2 convolution channels, 2,360 bytes total in `weights.bin`) designed to fit comfortably in on-chip FPGA BRAM without external DRAM. Clear, centered digits on the canvas yield the best predictions.
-
----
-
-## 2. Hardware Resource Utilization (Tang Primer 20K)
-
-Synthesized using **Yosys** (`synth_gowin -family gw2a`) and placed & routed via **nextpnr-himbaechel** (`GW2A-LV18PG256C8/I7`, `GW2A-18C`):
-
-### Tang Primer 20K (On-Chip BRAM, `--board tang-primer-20k`)
-
-| Resource | Used | Capacity | Utilization | Status |
-| :--- | :---: | :---: | :---: | :---: |
-| **Logic Slots (LUT4+ALU+RAM16)** | **6,714** | 20,736 | **32.4 %** | OK |
-| **Registers (FF)** | **3,536** | 15,552 | **22.7 %** | OK |
-| **Block RAM (BSRAM)** | **32** | 46 | **69.6 %** | OK |
-| **DSP (MULT)** | **23** | 48 | **47.9 %** | OK |
-
-*Measured from `python cli/main.py build examples/Mnist/Model.scala --board tang-primer-20k` (`GemmFolded` no-DDR `UartSoC`, 64-bit AXI + 4,096-word `BramAdapter`, `nextpnr` final; plus 3,018 ALU, 545 Wide MUX, 93 RAM16SDP4), verified `--selftest-only` bit-exact on hardware (`max|dLogit| = 0.0000`).*
-
-#### Timing & Performance Summary (BRAM)
-- **Target Clock**: **40.50 MHz** (from 27.00 MHz board crystal via `GowinHostPll`)
-- **Estimated Fmax**: **65.02 MHz** (`hostPll.io_clkout`, Timing constraints MET, +24.52 MHz slack)
-- **Bitstream Size**: **7,093.4 KiB** (`top.fs`)
-- **Runtime Artifacts**: `config.json` (883 B) + `weights.bin` (2,360 B), uploaded over UART at 1,500,000 baud (`img_base_addr = 0x10000`, `weight_base_addr = 0x20000`).
-
-### Tang Primer 20K DDR3 (Optional External 128 MB DDR3, `--board tang-primer-20k-ddr3`)
-
-| Resource | Used | Capacity | Utilization | Status |
-| :--- | :---: | :---: | :---: | :---: |
-| **Logic (LUT4)** | **12,285** | 20,736 | **59.2 %** | OK |
-| **Registers (FF)** | **6,060** | 15,552 | **39.0 %** | OK |
-| **Block RAM (BSRAM)** | **16** | 46 | **34.8 %** | OK |
-| **DSP (MULT)** | **24** | 48 | **50.0 %** (`22 MULT18X18`, `3 MULT9X9`) | OK |
-
-*Measured from `python cli/main.py build examples/Mnist/Model.scala --board tang-primer-20k-ddr3` (128-bit `Ddr3Lite` controller, async `hostPll.io_clkout` **72.39 MHz** vs 40.50 MHz target (+31.89 MHz slack) / `io_pclk` **102.35 MHz** vs 75.94 MHz / `io_fclk` **623.83 MHz** vs 303.77 MHz; plus 3,736 ALU, 239 RAM16SDP4, 721 MUX2_LUT5, 31 MUX2_LUT6, 12 MUX2_LUT7, 4 MUX2_LUT8, 2 rPLL, 1 DLL, 2 DQS; `7,093.4 KiB` bitstream), verified `--selftest-only --128` + 40/40 burst bit-exact on hardware (`67.23 FPS`, `max|dLogit| = 0.0000`).*
-
----
-
-## 3. Installation & Python Environment Setup
-
-> [!IMPORTANT]
-> **Create a Python virtual environment for the demo/UI:** `cli/main.py` automatically bootstraps its own isolated CLI/toolchain environment, whereas [`inference.py`](inference.py) needs a user Python environment with Gradio, NumPy, PySerial, and Pillow (`examples/Mnist/requirements.txt`). Create and activate a `.venv` at the repository root before running the demo.
-
-On Windows (PowerShell):
-
-```powershell
-# From the repository root (spinalML):
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -r examples/Mnist/requirements.txt
-```
-
-On Linux / macOS:
+Create a local Python 3.11 environment and install dependencies using SpinalML's managed `uv` (no activation needed). Replace `COM4` with your serial port (e.g. `COM8` on Windows, `/dev/ttyUSB0` on Linux, or `/dev/cu.usbserial-*` on macOS).
 
 ```bash
-# From the repository root (spinalML):
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r examples/Mnist/requirements.txt
+spinalml uv venv -p 3.11
 ```
 
-*(With `uv`: `uv venv` then `uv pip install -r examples/Mnist/requirements.txt` after activating `.venv`.)*
+```bash
+spinalml uv pip install -r examples/Mnist/requirements.txt
+```
 
----
+```bash
+spinalml flash examples/Mnist/top.fs --board tang-primer-20k
+```
 
-## 4. Flash or Build the Hardware Accelerator
+```bash
+spinalml uv run examples/Mnist/inference.py --port COM4
+```
 
-From the root of the `spinalML` repository:
+Open **`http://127.0.0.1:7860`**, click **"Connect & Load Weights"**, and draw any digit (`0–9`).
 
-### Option A: Flash Pre-compiled Bitstream (Fastest)
+<details>
+<summary>Running from source (<code>python cli/main.py</code>)</summary>
 
-A pre-compiled no-DDR BRAM bitstream [`examples/Mnist/top.fs`](top.fs) (40.50 MHz) is included directly in this folder. Flash it to volatile SRAM (`--sram`, default) on your Tang Primer 20K:
+```bash
+python cli/main.py uv venv -p 3.11
+```
+
+```bash
+python cli/main.py uv pip install -r examples/Mnist/requirements.txt
+```
 
 ```bash
 python cli/main.py flash examples/Mnist/top.fs --board tang-primer-20k
 ```
 
----
+```bash
+python cli/main.py uv run examples/Mnist/inference.py --port COM4
+```
 
-### Option B: Synthesize and Build from Source
+</details>
 
-If you want to re-synthesize the hardware design using Yosys and nextpnr (you can also override the SoC PLL frequency with `--clk`, e.g. `--clk 27M`):
+## Self-Test (Optional)
+
+Run a deterministic bit-exact check on digit `3` without launching Gradio:
 
 ```bash
-# Classic on-chip BRAM target (40.50 MHz via GowinHostPll by default):
+spinalml uv run examples/Mnist/inference.py --selftest-only --port COM4
+```
+
+<details>
+<summary>Running from source (<code>python cli/main.py</code>)</summary>
+
+```bash
+python cli/main.py uv run examples/Mnist/inference.py --selftest-only --port COM4
+```
+
+</details>
+
+## Rebuild From Scratch
+
+```bash
+spinalml build examples/Mnist/Model.scala --board tang-primer-20k
+```
+
+```bash
+spinalml flash hw_build/tang-primer-20k/top.fs --board tang-primer-20k
+```
+
+<details>
+<summary>Running from source (<code>python cli/main.py</code>)</summary>
+
+```bash
 python cli/main.py build examples/Mnist/Model.scala --board tang-primer-20k
+```
+
+```bash
 python cli/main.py flash hw_build/tang-primer-20k/top.fs --board tang-primer-20k
-
-# External DDR3 target (tang-primer-20k-ddr3, 40.50 MHz host + 75.94 MHz DDR3):
-python cli/main.py build examples/Mnist/Model.scala --board tang-primer-20k-ddr3
-python cli/main.py flash hw_build/tang-primer-20k-ddr3/top.fs --board tang-primer-20k-ddr3 --sram
 ```
 
----
-
-## 5. Run the Interactive Web Demo or CLI Self-Test
-
-With your `.venv` activated from the repository root (replace `COM4` with your board serial port, e.g. `COM8` on Windows or `/dev/ttyUSB0` on Linux):
-
-### Self-Test (Bit-Exact Hardware vs NumPy Check on Digit `3`)
-
-```bash
-# Classic BRAM bitstream (examples/Mnist/top.fs or hw_build/tang-primer-20k/top.fs):
-python examples/Mnist/inference.py --selftest-only --port COM4
-
-# External DDR3 bitstream (add --128 for 128-bit AXI4 alignment):
-python examples/Mnist/inference.py --selftest-only --port COM4 --128
-```
-
-### Gradio Web Drawing Interface
-
-```bash
-# Classic BRAM bitstream:
-python examples/Mnist/inference.py --port COM4
-
-# External DDR3 bitstream:
-python examples/Mnist/inference.py --port COM4 --128
-```
-
-1. Open your browser at **`http://127.0.0.1:7860`**.
-2. Confirm your FPGA serial port (e.g. `COM4` on Windows or `/dev/ttyUSB0` on Linux).
-3. Click **"Connect & Load Weights"** to initialize communication and upload `weights.bin` into FPGA memory.
-4. Draw any digit (0-9) on the canvas: the physical Tang Primer 20K FPGA and the NumPy W4A8 reference will classify your drawing side-by-side in real time!
+</details>

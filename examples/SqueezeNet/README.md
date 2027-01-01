@@ -28,35 +28,84 @@ Model source: [`onnxmodelzoo/squeezenet1.0-12-int8`](https://huggingface.co/onnx
 
 ## Quick Start
 
-Install dependencies:
+Create a local Python 3.11 environment and install dependencies using SpinalML's managed `uv` (no activation needed). Replace `COM4` with your serial port (e.g. `COM8` on Windows, `/dev/ttyUSB0` on Linux, or `/dev/cu.usbserial-*` on macOS).
 
 ```bash
-pip install -r examples/SqueezeNet/requirements.txt
+spinalml uv venv -p 3.11
 ```
 
-Flash the pre-compiled bitstream to SRAM:
-
 ```bash
-python cli/main.py flash examples/SqueezeNet/top.fs --board tang-primer-20k-ddr3
+spinalml uv pip install -r examples/SqueezeNet/requirements.txt
 ```
 
-Launch the Gradio web demo (uploads `model.bin` once at startup):
+```bash
+spinalml flash examples/SqueezeNet/top.fs --board tang-primer-20k-ddr3
+```
 
 ```bash
-python examples/SqueezeNet/inference.py --fpga COM4
+spinalml uv run examples/SqueezeNet/inference.py --fpga COM4
 ```
 
 Omit `--fpga COM4` to run the ONNX Runtime CPU reference only. For a single headless image test:
 
 ```bash
-python examples/SqueezeNet/inference.py --fpga COM4 --image path/to/photo.jpg
+spinalml uv run examples/SqueezeNet/inference.py --fpga COM4 --image path/to/photo.jpg
 ```
+
+<details>
+<summary>Running from source (<code>python cli/main.py</code>)</summary>
+
+```bash
+python cli/main.py uv venv -p 3.11
+```
+
+```bash
+python cli/main.py uv pip install -r examples/SqueezeNet/requirements.txt
+```
+
+```bash
+python cli/main.py flash examples/SqueezeNet/top.fs --board tang-primer-20k-ddr3
+```
+
+```bash
+python cli/main.py uv run examples/SqueezeNet/inference.py --fpga COM4
+```
+
+```bash
+python cli/main.py uv run examples/SqueezeNet/inference.py --fpga COM4 --image path/to/photo.jpg
+```
+
+</details>
 
 ## Rebuild From Scratch
 
 Download `squeezenet1.0-12-int8.onnx` from [Hugging Face](https://huggingface.co/onnxmodelzoo/squeezenet1.0-12-int8/resolve/main/squeezenet1.0-12-int8.onnx) (or reuse the cached copy under `tests/onnx/.cache/`), then:
 
 ```bash
+spinalml import tests/onnx/.cache/squeezenet1.0-12-int8.onnx -o out/squeezenet --pack --package examples.SqueezeNet --board tang-primer-20k-ddr3
+```
+
+```bash
+spinalml build out/squeezenet/Model.scala --board tang-primer-20k-ddr3 -o out/squeezenet/hw
+```
+
+```bash
+spinalml flash out/squeezenet/hw/top.fs --board tang-primer-20k-ddr3
+```
+
+<details>
+<summary>Running from source (<code>python cli/main.py</code>)</summary>
+
+```bash
 python cli/main.py import tests/onnx/.cache/squeezenet1.0-12-int8.onnx -o out/squeezenet --pack --package examples.SqueezeNet --board tang-primer-20k-ddr3
+```
+
+```bash
 python cli/main.py build out/squeezenet/Model.scala --board tang-primer-20k-ddr3 -o out/squeezenet/hw
 ```
+
+```bash
+python cli/main.py flash out/squeezenet/hw/top.fs --board tang-primer-20k-ddr3
+```
+
+</details>
