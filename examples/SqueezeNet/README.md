@@ -4,6 +4,8 @@ ImageNet-1k image classification (`1,000` classes) running on a Sipeed Tang Prim
 
 Model source: [`onnxmodelzoo/squeezenet1.0-12-int8`](https://huggingface.co/onnxmodelzoo/squeezenet1.0-12-int8) on Hugging Face ([direct ONNX download](https://huggingface.co/onnxmodelzoo/squeezenet1.0-12-int8/resolve/main/squeezenet1.0-12-int8.onnx)).
 
+![Tang Primer 20K SqueezeNet 1.0 INT8 Demo](demo.gif)
+
 ## Model & Hardware Stats
 
 - **Input**: `224×224×3` HWC `I8` (`150,528 B`, `input_scale = 1.077416`, `@ 0x00010000`)
