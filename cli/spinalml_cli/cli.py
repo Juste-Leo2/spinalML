@@ -9,7 +9,7 @@ from typing import List, Optional
 from pathlib import Path
 
 from .config import DEFAULT_BOARD, DEFAULT_DDR_BOARD, load_config, get_bin_path, get_project_root, get_active_framework_root
-from .installer import ensure_initial_setup, setup_tools
+from .installer import ensure_initial_setup, ensure_uv, setup_tools
 from .compile_flow import resolve_rounding as _resolve_rounding
 
 class _SpinalMLGroup(typer.core.TyperGroup):
@@ -102,7 +102,9 @@ def clean_cache(
 
 def run_tool(tool_name: str, args: List[str], exit_on_error: bool = True) -> int:
     """Helper to run an installed tool and pass along arguments."""
-    if tool_name not in ("uv", "uvx"):
+    if tool_name in ("uv", "uvx"):
+        ensure_uv()
+    else:
         ensure_initial_setup()
     bin_path = get_bin_path(tool_name)
     

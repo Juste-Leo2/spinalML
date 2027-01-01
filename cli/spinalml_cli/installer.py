@@ -75,6 +75,22 @@ def is_initial_setup_complete() -> bool:
     return bool(manifest.get("base_env"))
 
 
+def ensure_uv(debug: bool = False) -> None:
+    """Downloads only the managed uv/uvx binaries if missing (avoids full FPGA toolchain setup)."""
+    is_win = os.name == "nt"
+    if (TOOLS_DIR / ("uv.exe" if is_win else "uv")).exists():
+        return
+    from .config import get_uv_url, load_config
+    TOOLS_DIR.mkdir(parents=True, exist_ok=True)
+    if debug:
+        install_uv(get_uv_url(load_config()), debug=True)
+    else:
+        from rich.console import Console
+        c = Console()
+        c.print("[bold cyan]uv not found: installing managed uv/uvx...[/bold cyan]")
+        install_uv(get_uv_url(load_config()), debug=False, console=c)
+
+
 def ensure_initial_setup(debug: bool = False) -> None:
     """Automatically runs initial setup if base toolchain or Python env is missing."""
     if is_initial_setup_complete():
