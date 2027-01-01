@@ -57,25 +57,15 @@ flowchart LR
 Single-file executables for **Windows** and **Linux (x64 & ARM64)** are available on [**GitHub Releases**](https://github.com/Juste-Leo2/spinalML/releases) (requires ~2-3 GB free disk space; tools are auto-provisioned into `~/.spinalml_tools` on first run).
 
 ```bash
-# Download a sample model (no git clone required)
-curl -O https://raw.githubusercontent.com/Juste-Leo2/spinalML/main/tests/universal/Universal1DDemo.scala
-
-# 1. Bit-exact C++ simulation under Verilator
-spinalml test Universal1DDemo.scala
-
-# 2. Or import an ONNX model into Scala + quantized weights
-spinalml import model.onnx --calib calib.npy --pack --board tang-primer-20k
-
-# 3. Synthesize, place & route, and pack bitstream (example reference board)
-spinalml build Universal1DDemo.scala --board tang-primer-20k
-
-# 4. Flash bitstream to FPGA SRAM
-spinalml flash --board tang-primer-20k
+spinalml -h                                                # List commands and options
+spinalml import model.onnx --pack --board tang-primer-20k  # Import an ONNX model
 ```
+
+For end-to-end hardware demos (pre-compiled bitstreams included), see [**Examples**](#examples) below.
 
 ### Option B: From Source (Development)
 
-Requires **Python 3** - `cli/main.py` automatically bootstraps `uv`, Mill, and the open-source EDA toolchain on first run. Run `python cli/main.py -h` (or `spinalml -h`) for all commands and options.
+Requires **Python** - `cli/main.py` automatically bootstraps `uv`, Mill, and the open-source EDA toolchain on first run. Run `python cli/main.py -h` (or `spinalml -h`) for all commands and options.
 
 ```bash
 git clone https://github.com/Juste-Leo2/spinalML.git
