@@ -22,7 +22,7 @@ Handwritten digit recognition (`0–9`) running on a Sipeed Tang Primer 20K (`GW
 
 ## Quick Start
 
-Create a local Python 3.11 environment and install dependencies using SpinalML's managed `uv` (no activation needed). Replace `COM4` with your serial port (e.g. `COM8` on Windows, `/dev/ttyUSB0` on Linux, or `/dev/cu.usbserial-*` on macOS).
+Create a local Python 3.11 environment and install dependencies using SpinalML's managed `uv` (no activation needed). Replace `COM4` with your serial port (e.g. `COM8` on Windows or `/dev/ttyUSB0` on Linux).
 
 ```bash
 spinalml uv venv -p 3.11

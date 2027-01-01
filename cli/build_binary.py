@@ -21,10 +21,8 @@ def get_target_binary_name() -> str:
         if "arm" in machine or "aarch64" in machine:
             return "spinalml-linux-arm64"
         return "spinalml-linux-x64"
-    elif system == "darwin":
-        if "arm" in machine or "aarch64" in machine:
-            return "spinalml-darwin-arm64"
-        return "spinalml-darwin-x64"
+    elif system == "darwin" and ("arm" in machine or "aarch64" in machine):
+        return "spinalml-darwin-arm64"
     
     return "spinalml.exe" if system == "windows" else "spinalml"
 

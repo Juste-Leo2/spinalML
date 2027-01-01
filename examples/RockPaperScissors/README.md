@@ -24,7 +24,7 @@ Bundle: tang-primer-20k-ddr3, 1,500,000 baud, weights.bin = 232,064 B, DDR3 spil
 
 ## Quick Start
 
-Create a local Python 3.11 environment, install dependencies, flash the pre-compiled bitstream, and run the live camera demo using SpinalML's managed `uv` (no activation needed). Replace `COM4` with your serial port (e.g. `COM8` on Windows, `/dev/ttyUSB0` on Linux, or `/dev/cu.usbserial-*` on macOS).
+Create a local Python 3.11 environment, install dependencies, flash the pre-compiled bitstream, and run the live camera demo using SpinalML's managed `uv` (no activation needed). Replace `COM4` with your serial port (e.g. `COM8` on Windows or `/dev/ttyUSB0` on Linux).
 
 ```bash
 spinalml uv venv -p 3.11

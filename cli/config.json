@@ -4,8 +4,7 @@
       "windows-x64": "https://github.com/Juste-Leo2/spinalML-toolchain/releases/download/2026-12-30-0016-ddr3/oss-cad-suite-windows-x64-202612300016ddr3.tgz",
       "linux-x64": "https://github.com/Juste-Leo2/spinalML-toolchain/releases/download/2026-12-30-0016-ddr3/oss-cad-suite-linux-x64-202612300016ddr3.tgz",
       "linux-arm64": "https://github.com/Juste-Leo2/spinalML-toolchain/releases/download/2026-12-30-0016-ddr3/oss-cad-suite-linux-arm64-202612300016ddr3.tgz",
-      "darwin-arm64": "https://github.com/YosysHQ/oss-cad-suite-build/releases/download/2026-09-06/oss-cad-suite-darwin-arm64-20260906.tgz",
-      "darwin-x64": "https://github.com/YosysHQ/oss-cad-suite-build/releases/download/2026-09-06/oss-cad-suite-darwin-x64-20260906.tgz"
+      "darwin-arm64": "https://github.com/YosysHQ/oss-cad-suite-build/releases/download/2026-09-06/oss-cad-suite-darwin-arm64-20260906.tgz"
     },
     "mill": {
       "sh": "https://repo1.maven.org/maven2/com/lihaoyi/mill-dist/1.1.8/mill-dist-1.1.8-mill.sh",
@@ -24,8 +23,7 @@
       "windows-x64": "https://releases.astral.sh/github/uv/releases/download/0.12.18/uv-x86_64-pc-windows-msvc.zip",
       "linux-x64": "https://releases.astral.sh/github/uv/releases/download/0.12.18/uv-x86_64-unknown-linux-gnu.tar.gz",
       "linux-arm64": "https://releases.astral.sh/github/uv/releases/download/0.12.18/uv-aarch64-unknown-linux-gnu.tar.gz",
-      "darwin-arm64": "https://releases.astral.sh/github/uv/releases/download/0.12.18/uv-aarch64-apple-darwin.tar.gz",
-      "darwin-x64": "https://releases.astral.sh/github/uv/releases/download/0.12.18/uv-x86_64-apple-darwin.tar.gz"
+      "darwin-arm64": "https://releases.astral.sh/github/uv/releases/download/0.12.18/uv-aarch64-apple-darwin.tar.gz"
     }
   },
   "python_packages": {
